@@ -590,6 +590,17 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		n := len(preamble)
 		seq.Stmts = append(seq.Stmts[:n:n], append(captureCellSyncs, seq.Stmts[n:]...)...)
 	}
+	if fl.pkg != nil && fl.pkg.traceCaller {
+		// Insert push AFTER preamble (recoverPrologue must capture
+		// recoverOk before any Call) but BEFORE applyDeferPass rewrites
+		// the body into try/return paths (so n stays meaningful).
+		push := child.callerPushStmtLit(lit, name)
+		n := len(preamble) + len(captureCellSyncs)
+		if n > len(seq.Stmts) {
+			n = len(seq.Stmts)
+		}
+		seq.Stmts = append(seq.Stmts[:n:n], append([]ir.Stmt{push}, seq.Stmts[n:]...)...)
+	}
 	if child.hasDefer {
 		seq, err = child.applyDeferPass(seq)
 		if err != nil {

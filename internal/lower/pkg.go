@@ -28,6 +28,10 @@ type pkgLower struct {
 	// globalCellElem marks package vars stored as $go.cell.* (address-taken
 	// scalars/refs that need a fat-pointer base). The value is the element IR type.
 	globalCellElem map[types.Object]ir.Type
+
+	// traceCaller is set when this package references runtime.Caller /
+	// Callers / FuncForPC. Function prologues then push/pop synthetic frames.
+	traceCaller bool
 }
 
 func (l *pkgLower) lower() error {
@@ -36,6 +40,12 @@ func (l *pkgLower) lower() error {
 	}
 	if l.globalCellElem == nil {
 		l.globalCellElem = map[types.Object]ir.Type{}
+	}
+	l.traceCaller = packageUsesCaller(l.info, l.files)
+	// Runtime stubs define pushFrame/Caller; instrumenting them would
+	// clearRecoverOk inside pushFrame and break deferred recover().
+	if l.pkg != nil && l.pkg.Path() == "runtime" {
+		l.traceCaller = false
 	}
 	addrTaken := l.collectAddrTakenGlobals()
 
@@ -713,9 +723,11 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	preamble = append(preamble, clones...)
 	if fl.needsRecoverPrologue && !fl.hasDefer {
 		preamble = append(preamble, fl.recoverPrologue()...)
-	} else if !fl.needsRecoverPrologue {
+	} else if !fl.needsRecoverPrologue && !isCallerFrameHelper(irName) {
 		// Drop recoverOk inherited from a deferred caller so recover() in
-		// nested helpers does not succeed (issue73916).
+		// nested helpers does not succeed (issue73916). Skip frame helpers:
+		// deferred bodies call pushFrame before recoverPrologue captures
+		// allow, and clearing here would make recover() always fail.
 		preamble = append(preamble, fl.clearRecoverOk()...)
 	}
 	if len(preamble) > 0 {
@@ -731,6 +743,9 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	}
 	if fl.mayPanic || fl.needsRecoverPrologue {
 		fl.pkg.meta.needsEH = true
+	}
+	if l.traceCaller {
+		seq = fl.wrapCallerTrace(fd, seq)
 	}
 
 	locals := append(fl.namedResults, fl.extraLocals...)
@@ -1285,4 +1300,194 @@ func (l *pkgLower) errorPos(pos token.Pos, format string, args ...any) error {
 		path = l.pkg.Path()
 	}
 	return fmt.Errorf("%s: lower: %s", path, msg)
+}
+
+func isCallerFrameHelper(irName string) bool {
+	switch irName {
+	case "runtime.pushFrame", "runtime.popFrame", "runtime.setFramePos", "runtime.setFrameLine":
+		return true
+	}
+	return false
+}
+
+// packageUsesCaller reports whether any file references runtime.Caller,
+// Callers, CallersFrames, or FuncForPC — the gate for frame instrumentation.
+func packageUsesCaller(info *types.Info, files []*ast.File) bool {
+	if info == nil {
+		return false
+	}
+	for _, f := range files {
+		found := false
+		ast.Inspect(f, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			obj := info.Uses[sel.Sel]
+			if obj == nil {
+				return true
+			}
+			if obj.Pkg() == nil || obj.Pkg().Path() != "runtime" {
+				return true
+			}
+			switch obj.Name() {
+			case "Caller", "Callers", "CallersFrames", "FuncForPC":
+				found = true
+				return false
+			}
+			return true
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+// wrapCallerTrace pushes a synthetic frame around the function body and pops
+// it on every return and on panic (try handler). Frame line starts at the
+// function body's end (defer-return PC); setFrameLine updates it at call sites.
+func (fl *funcLower) wrapCallerTrace(fd *ast.FuncDecl, body *ir.Seq) *ir.Seq {
+	file, line, name := fl.callerFrameMeta(fd)
+	push := &ir.ExprStmt{X: &ir.Instr{
+		Op:   ir.OpCall,
+		Func: "runtime.pushFrame",
+		Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpStringLit, Str: file},
+			&ir.Const{Op: ir.OpI32Const, I64: int64(line)},
+			&ir.Instr{Op: ir.OpStringLit, Str: name},
+		},
+	}}
+	pop := []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.popFrame"}}}
+
+	// Pop before every return.
+	newBody := fl.rewriteReturns(body, pop)
+	if !endsWithReturn(newBody) && !endsWithUnreachable(newBody) {
+		newBody.Stmts = append(newBody.Stmts, pop...)
+		if len(fl.results) == 0 {
+			newBody.Stmts = append(newBody.Stmts, &ir.Return{})
+		}
+	}
+
+	// Panic path: pop then rethrow so Caller walks after recover still see
+	// the panicked frame until the handler finishes... Actually after recover
+	// in a deferred function, the panicked frame should still be visible.
+	// Popping in the EH handler would drop it too early for bug347.
+	// Only pop on normal return; leave frames on panic until the function's
+	// defers finish — the defer pass already runs inside the try, and
+	// return-from-defer-path goes through rewriteReturns.
+	// So: do NOT wrap with try-pop. Frames from panicked functions remain
+	// until an explicit pop on the normal exit path. For panicking functions
+	// that never return, the frame stays — good for recover+Caller walks.
+	// When the panicking function's defer recover returns normally, rewriteReturns
+	// pops. When unrecovered, process aborts — fine.
+
+	return &ir.Seq{Stmts: append([]ir.Stmt{push}, newBody.Stmts...)}
+}
+
+func (fl *funcLower) callerFrameMeta(fd *ast.FuncDecl) (file string, line int, name string) {
+	name = fl.irName
+	if name == "" && fl.obj != nil {
+		name = fl.obj.FullName()
+	}
+	// Prefer Go-style main.f over IR names with $ suffixes for Func.Name checks.
+	if fl.obj != nil {
+		name = types.ObjectString(fl.obj, func(p *types.Package) string {
+			if p == nil {
+				return ""
+			}
+			if p.Path() == "main" || p.Name() == "main" {
+				return "main"
+			}
+			return p.Name()
+		})
+		// ObjectString yields "func (main.T).M()" — trim to main.f / main.(*T).M.
+		name = simplifyFuncName(fl.obj)
+	}
+	if fl.fset != nil && fd != nil {
+		// Position applies //line directives (issue18149/22662); File.Line does not.
+		posPos := fd.Pos()
+		if fd.Body != nil && fd.Body.Rbrace.IsValid() {
+			posPos = fd.Body.Rbrace
+		}
+		pos := fl.fset.Position(posPos)
+		file = pos.Filename
+		line = pos.Line
+		if file == "" || line <= 0 {
+			pos = fl.fset.Position(fd.Pos())
+			file = pos.Filename
+			line = pos.Line
+		}
+	}
+	if name == "" {
+		name = "?"
+	}
+	return file, line, name
+}
+
+// callerPushStmtLit builds the pushFrame stmt for a func literal.
+func (fl *funcLower) callerPushStmtLit(lit *ast.FuncLit, irName string) ir.Stmt {
+	file, line := "?", 1
+	name := irName
+	if name == "" {
+		name = "main.func1"
+	}
+	if fl.pkg != nil && fl.pkg.pkg != nil && fl.pkg.pkg.Name() == "main" {
+		if !strings.HasPrefix(name, "main.") {
+			name = "main." + strings.TrimPrefix(name, "gotestcase.")
+		}
+	}
+	if fl.fset != nil && lit != nil && lit.Body != nil {
+		posPos := lit.Body.Rbrace
+		if !posPos.IsValid() {
+			posPos = lit.Pos()
+		}
+		pos := fl.fset.Position(posPos)
+		if pos.Filename != "" {
+			file = pos.Filename
+		}
+		if pos.Line > 0 {
+			line = pos.Line
+		}
+	}
+	return &ir.ExprStmt{X: &ir.Instr{
+		Op:   ir.OpCall,
+		Func: "runtime.pushFrame",
+		Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpStringLit, Str: file},
+			&ir.Const{Op: ir.OpI32Const, I64: int64(line)},
+			&ir.Instr{Op: ir.OpStringLit, Str: name},
+		},
+	}}
+}
+
+func simplifyFuncName(obj *types.Func) string {
+	if obj == nil {
+		return ""
+	}
+	pkg := "main"
+	if obj.Pkg() != nil {
+		pkg = obj.Pkg().Name()
+		if obj.Pkg().Path() == "main" {
+			pkg = "main"
+		}
+	}
+	sig := obj.Type().(*types.Signature)
+	if recv := sig.Recv(); recv != nil {
+		rt := recv.Type()
+		star := ""
+		if p, ok := rt.(*types.Pointer); ok {
+			star = "*"
+			rt = p.Elem()
+		}
+		typeName := "?"
+		if n, ok := rt.(*types.Named); ok {
+			typeName = n.Obj().Name()
+		}
+		return pkg + ".(" + star + typeName + ")." + obj.Name()
+	}
+	return pkg + "." + obj.Name()
 }

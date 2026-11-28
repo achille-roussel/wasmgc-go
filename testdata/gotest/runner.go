@@ -255,7 +255,13 @@ func compileAndRun(opts Options, c Case, src string, action Action) (stdout, std
 	}
 	defer os.RemoveAll(dir)
 
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
+	// Keep the original basename so runtime.Caller file checks like
+	// strings.Contains(file, "bug347.go") match (not a synthetic main.go).
+	srcName := filepath.Base(c.Path)
+	if srcName == "" || srcName == "." || srcName == "/" {
+		srcName = "main.go"
+	}
+	if err := os.WriteFile(filepath.Join(dir, srcName), []byte(src), 0o644); err != nil {
 		return "", "", 1, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gotestcase\n\ngo 1.27\n"), 0o644); err != nil {

@@ -225,8 +225,23 @@ func nameMatch(name, pat string) bool {
 	if pat == "" {
 		return true
 	}
+	// Support the common ^Name$ form used by go test -run. Full regexp is a
+	// follow-up; substring match remains for unanchored patterns.
+	exact := false
+	if len(pat) >= 2 && pat[0] == '^' {
+		pat = pat[1:]
+		exact = true
+	}
+	if exact && len(pat) > 0 && pat[len(pat)-1] == '$' {
+		pat = pat[:len(pat)-1]
+		return name == pat
+	}
 	if name == pat {
 		return true
+	}
+	if exact {
+		// Leading ^ without trailing $: prefix match.
+		return len(name) >= len(pat) && name[:len(pat)] == pat
 	}
 	return contains(name, pat)
 }

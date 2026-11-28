@@ -306,6 +306,49 @@ func segEndsWithTransfer(stmts []ast.Stmt) bool {
 }
 
 func (fl *funcLower) stmt(s ast.Stmt) ([]ir.Stmt, error) {
+	var prefix []ir.Stmt
+	if fl.pkg != nil && fl.pkg.traceCaller && fl.fset != nil && s != nil {
+		// Defer/go must not clobber the outer frame's return-PC line; the
+		// deferred body pushes its own frame. BranchStmt has no useful line.
+		switch s.(type) {
+		case *ast.DeferStmt, *ast.GoStmt, *ast.BranchStmt, *ast.EmptyStmt, *ast.DeclStmt:
+			// skip setFrameLine
+		default:
+			pos := fl.fset.Position(s.Pos())
+			// Select panic sites are attributed to the case clause (bug347).
+			if sel, ok := s.(*ast.SelectStmt); ok && sel.Body != nil {
+				for _, stmt := range sel.Body.List {
+					if cc, ok := stmt.(*ast.CommClause); ok && cc.Comm != nil {
+						if p := fl.fset.Position(cc.Comm.Pos()); p.Line > 0 {
+							pos = p
+							break
+						}
+					}
+				}
+			}
+			if pos.Line > 0 {
+				prefix = []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
+					Op:   ir.OpCall,
+					Func: "runtime.setFramePos",
+					Args: []ir.Expr{
+						&ir.Instr{Op: ir.OpStringLit, Str: pos.Filename},
+						&ir.Const{Op: ir.OpI32Const, I64: int64(pos.Line)},
+					},
+				}}}
+			}
+		}
+	}
+	stmts, err := fl.stmtInner(s)
+	if err != nil {
+		return nil, err
+	}
+	if len(prefix) == 0 {
+		return stmts, nil
+	}
+	return append(prefix, stmts...), nil
+}
+
+func (fl *funcLower) stmtInner(s ast.Stmt) ([]ir.Stmt, error) {
 	switch s := s.(type) {
 	case *ast.BlockStmt:
 		r, err := fl.stmtBlock(s)

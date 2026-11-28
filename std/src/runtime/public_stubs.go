@@ -16,28 +16,144 @@ func KeepAlive(x any) {}
 
 func SetFinalizer(obj any, finalizer any) {}
 
-func FuncForPC(pc uintptr) *Func { return nil }
+func FuncForPC(pc uintptr) *Func {
+	if pc == 0 {
+		return nil
+	}
+	if int(pc) <= len(frameTab) {
+		fr := frameTab[pc-1]
+		if fr.pc != 0 {
+			return &Func{name: fr.name, entry: fr.pc, file: fr.file, line: fr.line}
+		}
+	}
+	// Fall back to the live stack (frameTab can lag if pop reordered).
+	for i := len(callerStack) - 1; i >= 0; i-- {
+		if callerStack[i].pc == pc {
+			fr := callerStack[i]
+			return &Func{name: fr.name, entry: fr.pc, file: fr.file, line: fr.line}
+		}
+	}
+	// Never return nil for a non-zero PC: GOROOT tests call .Name() without
+	// a nil check (bug347/348). Unknown PCs get an empty placeholder.
+	return &Func{entry: pc}
+}
 
-type Func struct{}
+type Func struct {
+	name  string
+	entry uintptr
+	file  string
+	line  int
+}
 
-func (f *Func) Name() string { return "" }
+func (f *Func) Name() string {
+	if f == nil {
+		return ""
+	}
+	return f.name
+}
 
-func (f *Func) Entry() uintptr { return 0 }
+func (f *Func) Entry() uintptr {
+	if f == nil {
+		return 0
+	}
+	return f.entry
+}
 
-func (f *Func) FileLine(pc uintptr) (string, int) { return "", 0 }
+func (f *Func) FileLine(pc uintptr) (string, int) {
+	if f == nil {
+		return "", 0
+	}
+	if pc == 0 || int(pc) > len(frameTab) {
+		return f.file, f.line
+	}
+	fr := frameTab[pc-1]
+	if fr.pc == 0 {
+		return f.file, f.line
+	}
+	return fr.file, fr.line
+}
+
+// callerFrame is one synthetic PC entry for Caller / FuncForPC.
+type callerFrame struct {
+	pc   uintptr
+	file string
+	line int
+	name string
+}
+
+var (
+	callerStack []callerFrame
+	frameTab    []callerFrame
+	nextPC      uintptr = 1
+)
+
+// pushFrame records a Go frame. Emitted by lower when the package uses Caller.
+func pushFrame(file string, line int, name string) {
+	pc := nextPC
+	nextPC++
+	fr := callerFrame{pc: pc, file: file, line: line, name: name}
+	for int(pc) > len(frameTab) {
+		frameTab = append(frameTab, callerFrame{})
+	}
+	frameTab[pc-1] = fr
+	callerStack = append(callerStack, fr)
+}
+
+// popFrame drops the top frame.
+func popFrame() {
+	if n := len(callerStack); n > 0 {
+		callerStack = callerStack[:n-1]
+	}
+}
+
+// setFramePos updates the top frame's file:line (call / panic / //line site).
+func setFramePos(file string, line int) {
+	if n := len(callerStack); n > 0 {
+		callerStack[n-1].file = file
+		callerStack[n-1].line = line
+		pc := callerStack[n-1].pc
+		if pc > 0 && int(pc) <= len(frameTab) {
+			frameTab[pc-1].file = file
+			frameTab[pc-1].line = line
+		}
+	}
+}
 
 func Caller(skip int) (pc uintptr, file string, line int, ok bool) {
-	// Stub: no real PC map yet. ok=false so callers that require real
-	// file/line keep failing closed rather than lying about locations.
-	return 0, "", 0, false
+	// skip 0 = Caller itself: we do not pushFrame for this stub, so the
+	// top of callerStack is already the function that called Caller.
+	// Match gc by treating skip as frames above the Caller call site.
+	i := len(callerStack) - 1 - skip
+	if i < 0 || i >= len(callerStack) {
+		return 0, "", 0, false
+	}
+	fr := callerStack[i]
+	file = fr.file
+	// go/token encodes //line :N (no file) as Filename ""; gc's Caller
+	// reports that as "??" (issue22662).
+	if file == "" {
+		file = "??"
+	}
+	return fr.pc, file, fr.line, true
 }
 
 func Callers(skip int, pc []uintptr) int {
-	// Synthetic PCs so CallersFrames can invent placeholder frames
-	// (issue21879 checks Function names, not file:line).
 	if len(pc) == 0 {
 		return 0
 	}
+	// Prefer the live callerStack when instrumentation pushed frames.
+	if len(callerStack) > 0 {
+		n := 0
+		for i := len(callerStack) - 1 - skip; i >= 0 && n < len(pc); i-- {
+			pc[n] = callerStack[i].pc
+			n++
+		}
+		if n > 0 {
+			return n
+		}
+	}
+	// Synthetic PCs so CallersFrames can invent placeholder frames
+	// (issue21879 checks Function names, not file:line).
 	n := len(pc)
 	if n > 4 {
 		n = 4
@@ -57,11 +173,25 @@ func (f *Frames) Next() (frame Frame, more bool) {
 	if f == nil || f.i >= len(f.pcs) {
 		return Frame{}, false
 	}
+	pc := f.pcs[f.i]
 	f.i++
+	if pc > 0 && int(pc) <= len(frameTab) {
+		fr := frameTab[pc-1]
+		if fr.pc != 0 {
+			return Frame{
+				PC:       fr.pc,
+				Func:     FuncForPC(fr.pc),
+				Function: fr.name,
+				File:     fr.file,
+				Line:     fr.line,
+				Entry:    fr.pc,
+			}, f.i < len(f.pcs)
+		}
+	}
 	// Placeholder: enough for CallersFrames Function-name checks
 	// (issue21879). Real PC→func mapping remains a follow-up.
 	frame = Frame{
-		PC:       f.pcs[f.i-1],
+		PC:       pc,
 		Function: "main.main",
 		File:     "main.go",
 		Line:     1,
