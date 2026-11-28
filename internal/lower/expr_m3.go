@@ -606,9 +606,37 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 	if ty == nil {
 		ty, _ = fl.mapType(fl.typeOf(e))
 	}
+	// issue29504: bounds-check panics must report the '[' token's //line.
+	frameAtLbrack := fl.setFramePosAt(e.Lbrack)
 	panicIdx := func(lenEx ir.Expr) []ir.Stmt {
+		withFrame := func(body []ir.Stmt) []ir.Stmt {
+			if frameAtLbrack == nil {
+				return body
+			}
+			return append([]ir.Stmt{frameAtLbrack}, body...)
+		}
 		if idxIsI64 {
-			return fl.panicIfI64IndexOOB(idxI64, lenEx, idxUnsigned)
+			len64 := &ir.Instr{Op: ir.OpI64ExtendI32U, Args: []ir.Expr{lenEx}}
+			var oob ir.Expr
+			if idxUnsigned {
+				oob = &ir.Instr{Op: ir.OpI64GeU, Args: []ir.Expr{idxI64, len64}}
+			} else {
+				oob = &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
+					&ir.Instr{Op: ir.OpI64LtS, Args: []ir.Expr{idxI64, fl.i64const(0)}},
+					&ir.Instr{Op: ir.OpI64GeU, Args: []ir.Expr{idxI64, len64}},
+				}}
+			}
+			fn := "runtime.panicIndex"
+			if idxUnsigned {
+				fn = "runtime.panicIndexU"
+			}
+			return []ir.Stmt{&ir.If{
+				Cond: oob,
+				Then: &ir.Seq{Stmts: withFrame([]ir.Stmt{
+					&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: fn, Args: []ir.Expr{idxI64, lenEx}}},
+					&ir.Unreachable{},
+				})},
+			}}
 		}
 		idx64 := &ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}
 		if idxUnsigned {
@@ -620,10 +648,10 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 		}
 		return []ir.Stmt{&ir.If{
 			Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, lenEx}},
-			Then: &ir.Seq{Stmts: []ir.Stmt{
+			Then: &ir.Seq{Stmts: withFrame([]ir.Stmt{
 				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: fn, Args: []ir.Expr{idx64, lenEx}}},
 				&ir.Unreachable{},
-			}},
+			})},
 		}}
 	}
 	if isString(xt) {
@@ -928,6 +956,10 @@ func (fl *funcLower) sliceExpr(e *ast.SliceExpr, want ir.Type) (ir.Expr, []ir.St
 	}
 	boundV := fl.newVar("sbound", ir.TypeI32)
 	stmts = append(stmts, fl.assignVar(boundV, &ir.Instr{Op: boundOp, Args: []ir.Expr{base}}))
+	// issue29504: slice bound panics report the '[' token's //line.
+	if fr := fl.setFramePosAt(e.Lbrack); fr != nil {
+		stmts = append(stmts, fr)
+	}
 	if !hiExplicit {
 		hi32 = fl.useVar(boundV)
 		// Default hi is len (not cap) for 2-index; for 3-index without hi, also len.

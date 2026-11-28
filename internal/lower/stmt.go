@@ -305,6 +305,25 @@ func segEndsWithTransfer(stmts []ast.Stmt) bool {
 	return false
 }
 
+// setFramePosAt emits runtime.setFramePos for pos when Caller tracing is on.
+func (fl *funcLower) setFramePosAt(pos token.Pos) ir.Stmt {
+	if fl.pkg == nil || !fl.pkg.traceCaller || fl.fset == nil || !pos.IsValid() {
+		return nil
+	}
+	p := fl.fset.Position(pos)
+	if p.Line <= 0 {
+		return nil
+	}
+	return &ir.ExprStmt{X: &ir.Instr{
+		Op:   ir.OpCall,
+		Func: "runtime.setFramePos",
+		Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpStringLit, Str: p.Filename},
+			&ir.Const{Op: ir.OpI32Const, I64: int64(p.Line)},
+		},
+	}}
+}
+
 func (fl *funcLower) stmt(s ast.Stmt) ([]ir.Stmt, error) {
 	var prefix []ir.Stmt
 	if fl.pkg != nil && fl.pkg.traceCaller && fl.fset != nil && s != nil {
@@ -1811,12 +1830,34 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 				idx = &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{idx}}
 			}
 		}
+		frameAtLbrack := fl.setFramePosAt(lhs.Lbrack)
+		panicThen := func(call ir.Stmt) []ir.Stmt {
+			var then []ir.Stmt
+			if frameAtLbrack != nil {
+				then = append(then, frameAtLbrack)
+			}
+			return append(then, call, &ir.Unreachable{})
+		}
 		if isSlice(xt) {
 			st, err := fl.mapType(xt)
 			if err != nil {
 				return nil, err
 			}
-			stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}}})
+			// Recoverable OOB + //line on '[' (issue29504).
+			sv := fl.newVar("sl", st)
+			stmts = append(stmts, fl.assignVar(sv, base))
+			base = fl.useVar(sv)
+			lenV := fl.newVar("slen", ir.TypeI32)
+			stmts = append(stmts,
+				fl.assignVar(lenV, &ir.Instr{Op: ir.OpLen, Args: []ir.Expr{base}}),
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, fl.useVar(lenV)}},
+					Then: &ir.Seq{Stmts: panicThen(&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicIndex", Args: []ir.Expr{
+						&ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}, fl.useVar(lenV),
+					}}})},
+				},
+				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}}},
+			)
 			return stmts, nil
 		}
 		if isArray(xt) || isPtrToArray(xt) {
@@ -1854,12 +1895,9 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 				fl.assignVar(lenV, &ir.Instr{Op: ir.OpArrayLen, Type: arrTy, Args: []ir.Expr{base}}),
 				&ir.If{
 					Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, fl.useVar(lenV)}},
-					Then: &ir.Seq{Stmts: []ir.Stmt{
-						&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicIndex", Args: []ir.Expr{
-							&ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}, fl.useVar(lenV),
-						}}},
-						&ir.Unreachable{},
-					}},
+					Then: &ir.Seq{Stmts: panicThen(&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicIndex", Args: []ir.Expr{
+						&ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}, fl.useVar(lenV),
+					}}})},
 				},
 				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpArraySet, Type: at, Args: []ir.Expr{base, idx, rhs}}},
 			)
