@@ -9,88 +9,63 @@ abi/idata.go — unsupported: unsafe
 abi/part_live.go — unsupported: unsafe
 abi/part_live_2.go — unsupported: unsafe
 chan/sieve2.go — output mismatch
-const7.go — could not import os/exec
 ddd.go — failed: build: runtime: goroutine stack exceeds 1000000000-byte limit runtime: sp=0x3d7c40be0380 stack=[0x3d…
 deferfin.go — unsupported: unsafe
-devirtualization_nil_panics.go — compile error: codegen
 finprofiled.go — output mismatch
 fixedbugs/bug243.go — runtime error: goroutine/channel deadlock in Listen/Accept simulation
 fixedbugs/bug246.go — unsupported: unsafe
 fixedbugs/bug260.go — output mismatch
 fixedbugs/bug328.go — unsupported: unsafe
 fixedbugs/bug336.go — failed: build: runtime: goroutine stack exceeds 1000000000-byte limit runtime: sp=0xa1947070380 stack=[0xa19…
-fixedbugs/bug347.go — compile error: codegen
-fixedbugs/bug348.go — compile error: codegen
 fixedbugs/issue11256.go — Goexit/Sleep timing deadlock without stack barriers; exposed when time.unitMap DCE shrinks binary
-fixedbugs/issue14646.go — output mismatch: runtime.Caller stub returns line=0
 fixedbugs/issue15281.go — output mismatch
 fixedbugs/issue15329.go — unsupported: unsafe
 fixedbugs/issue15528.go — unsupported: unsafe
 fixedbugs/issue17039.go — failed: build: runtime: goroutine stack exceeds 1000000000-byte limit runtime: sp=0x3df8cf8e0380 stack=[0x3d…
 fixedbugs/issue17381.go — unsupported: unsafe
-fixedbugs/issue18149.go — compile error: codegen
 fixedbugs/issue19078.go — unsupported: unsafe
 fixedbugs/issue21221.go — unsupported: unsafe
-fixedbugs/issue22662.go — compile error: codegen
 fixedbugs/issue24491a.go — unsupported: unsafe
 fixedbugs/issue24491b.go — unsupported: unsafe
 fixedbugs/issue25897a.go — compile error: build: load: typecheck
 fixedbugs/issue27518b.go — compile error: codegen
 fixedbugs/issue27695b.go — compile error: build: load: typecheck
 fixedbugs/issue27695c.go — compile error: build: load: typecheck
-fixedbugs/issue28748.go — compile error: build: load: typecheck
 fixedbugs/issue29362.go — unsupported: unsafe
 fixedbugs/issue29362b.go — unsupported: unsafe
-fixedbugs/issue29504.go — compile error: codegen
 fixedbugs/issue30041.go — compile error: build: load: typecheck
 fixedbugs/issue30977.go — compile error: codegen
 fixedbugs/issue32477.go — compile error: codegen
-fixedbugs/issue33724.go — runtime error: null deref / stub stack
 fixedbugs/issue34395.go — timeout
 fixedbugs/issue35027.go — unsupported: unsafe
 fixedbugs/issue35073a.go — unsupported: unsafe
 fixedbugs/issue38093.go — compile error: build: load: typecheck
-fixedbugs/issue39541.go — compile error: build: load: typecheck
 fixedbugs/issue40917.go — unsupported: unsafe
 fixedbugs/issue45045.go — unsupported: unsafe
-fixedbugs/issue4562.go — compile error: codegen
 fixedbugs/issue4585.go — runtime error
 fixedbugs/issue46725.go — compile error: multi-value call / runtime.GC finalizers (needs multi-value + GC)
 fixedbugs/issue46938.go — failed: build: pipeline: IR verify: cannot assign ref ref any to var h14789 of type i32 in main.main pipelin…
 fixedbugs/issue48536.go — unsupported: unsafe
 fixedbugs/issue52612.go — unsupported: unsafe
-fixedbugs/issue52788a.go — compile error: build: load: typecheck
 fixedbugs/issue54343.go — compile error: codegen
 fixedbugs/issue5493.go — unsupported: unsafe
-fixedbugs/issue57184.go — compile error: undefined reflect.MakeFunc
 fixedbugs/issue57823.go — runtime error: panic: never GC'd (SliceData compiles; needs GC)
-fixedbugs/issue58300.go — compile error: codegen
-fixedbugs/issue58300b.go — compile error: codegen
-fixedbugs/issue5856.go — compile error: codegen
-fixedbugs/issue68415.go — could not import unique
-fixedbugs/issue68525.go — compile error: build: load: typecheck
 fixedbugs/issue75365.go — output mismatch
-fixedbugs/issue75569.go — failed: build: pipeline: IR verify: br target $goto.outer not in scope pipeline: IR verify: br target $goto.…
 fixedbugs/issue75764.go — runtime error: stack overflow in Duration.Seconds ratio loop
 fixedbugs/issue80004.go — unsupported: unsafe
 fixedbugs/issue8004.go — runtime error
 fixedbugs/issue8048.go — compile error: codegen
-fixedbugs/issue9321.go — could not import runtime/pprof
 gcgort.go — compile error: IR verify complex64 nullability
 genmeth.go — failed: build: panic: /home/ubuntu/.local/go/src/go/types/instantiate.go:162: assertion failed  goroutine 1 …
 genmeth1.go — failed: build: panic: /home/ubuntu/.local/go/src/go/types/instantiate.go:162: assertion failed  goroutine 1 …
 genmeth2.go — failed: build: panic: /home/ubuntu/.local/go/src/go/types/instantiate.go:162: assertion failed  goroutine 1 …
 heapsampling.go — output mismatch
 init1.go — output mismatch
-inline_caller.go — compile error: codegen
-inline_callers.go — compile error: codegen
-inline_literal.go — unsupported: reflect.Value.Pointer
 ken/chan1.go — output mismatch
 mallocfin.go — compile error: codegen
 maymorestack.go — compile error: codegen
 nilptr.go — unsupported: unsafe
 peano.go — failed: build: runtime: goroutine stack exceeds 1000000000-byte limit runtime: sp=0x14dd4e200340 stack=[0x14…
-sigchld.go — compile error: build: load: typecheck
 slicecap.go — compile error: codegen
 stack.go — runtime error
 stackobj.go — compile error: codegen
