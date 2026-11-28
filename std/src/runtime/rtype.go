@@ -61,6 +61,12 @@ func ReflectCallSetIndex(extra unsafe.Pointer, data unsafe.Pointer, i int, v uns
 // ReflectCallLen calls $go.extra.slice.len(data) → i32.
 func ReflectCallLen(extra unsafe.Pointer, data unsafe.Pointer) int
 
+// ReflectCallCap calls $go.extra.slice.cap(data) → i32 (slices; arrays use Len).
+func ReflectCallCap(extra unsafe.Pointer, data unsafe.Pointer) int
+
+// ReflectCallSetLen calls $go.extra.slice.setLen(data, n) for addressable slices.
+func ReflectCallSetLen(extra unsafe.Pointer, data unsafe.Pointer, n int)
+
 // ReflectArrayLen returns the fixed length stored on $go.extra.slice.n
 // (arrays only; 0 for slices). Body-less: desc fills the IR.
 func ReflectArrayLen(extra unsafe.Pointer) int

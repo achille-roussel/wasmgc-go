@@ -461,7 +461,20 @@ func (v Value) Len() int {
 	panic("reflect: call of Len on " + v.Kind().String())
 }
 
-func (v Value) Cap() int { return v.Len() }
+func (v Value) Cap() int {
+	switch v.Kind() {
+	case Array:
+		return v.Len()
+	case Slice:
+		if v.IsNil() {
+			return 0
+		}
+		return runtime.ReflectCallCap(runtime.ReflectExtra(v.typ.rt), v.dataWord())
+	case Chan:
+		return 0
+	}
+	panic("reflect: call of Cap on " + v.Kind().String())
+}
 
 func (v Value) Index(i int) Value {
 	switch v.Kind() {
@@ -683,6 +696,11 @@ func (v Value) MapIndex(key Value) Value {
 	}
 	extra := runtime.ReflectExtra(v.typ.rt)
 	et := wrap(runtime.ReflectMapElem(extra))
+	// Interface elems store the $go.iface itself (not ReflectData unwrap) so
+	// Elem/DeepEqual see Kind Interface — MapRange must match.
+	if et.Kind() == Interface {
+		return Value{typ: et, data: runtime.ReflectPackAny(val)}
+	}
 	return Value{typ: et, data: runtime.ReflectData(val)}
 }
 
@@ -932,8 +950,17 @@ func (v Value) SetBytes(x []byte) {
 		panic("reflect: SetBytes of non-byte slice/array")
 	}
 }
-func (v Value) SetCap(n int)                {}
-func (v Value) SetLen(n int)                {}
+func (v Value) SetCap(n int) {}
+func (v Value) SetLen(n int) {
+	v.mustBeSettable()
+	if v.Kind() != Slice {
+		panic("reflect: call of SetLen on " + v.Kind().String())
+	}
+	if n < 0 || n > v.Cap() {
+		panic("reflect: reflect.Value.SetLen of " + v.Type().String() + " with out-of-bound length")
+	}
+	runtime.ReflectCallSetLen(runtime.ReflectExtra(v.typ.rt), v.dataWord(), n)
+}
 func (v Value) SetPointer(x unsafe.Pointer) {}
 func (v Value) CanComplex() bool {
 	k := v.Kind()
@@ -1195,7 +1222,32 @@ func (v Value) SetMapIndex(key, elem Value) {
 	runtime.ReflectMapAssign(v.dataWord(), key.Interface(), elem.Interface())
 }
 
-func (v Value) Grow(n int)   {}
+func (v Value) Grow(n int) {
+	v.mustBeSettable()
+	if v.Kind() != Slice {
+		panic("reflect: call of Grow on " + v.Kind().String())
+	}
+	if n < 0 {
+		panic("reflect: reflect.Value.Grow with negative length")
+	}
+	oldLen := v.Len()
+	oldCap := v.Cap()
+	if n <= oldCap-oldLen {
+		return
+	}
+	// Match upstream growth: at least double, enough for oldLen+n.
+	need := oldLen + n
+	newCap := oldCap * 2
+	if newCap < need {
+		newCap = need
+	}
+	if newCap < 4 {
+		newCap = 4
+	}
+	ns := MakeSlice(v.Type(), oldLen, newCap)
+	Copy(ns, Value{typ: v.typ, data: v.dataWord()})
+	v.setSlot(ns.dataWord())
+}
 func (v Value) Clear() {
 	if v.Kind() == Map {
 		runtime.ReflectMapClear(v.dataWord())
@@ -1274,8 +1326,34 @@ func (it *MapIter) Next() bool {
 	return it.i < len(it.keys)
 }
 
-func (it *MapIter) Key() Value   { return ValueOf(it.keys[it.i]) }
-func (it *MapIter) Value() Value { return ValueOf(it.vals[it.i]) }
+func (it *MapIter) Key() Value {
+	return mapIterBox(it.kt, it.keys[it.i])
+}
+func (it *MapIter) Value() Value {
+	return mapIterBox(it.vt, it.vals[it.i])
+}
+
+// mapIterBox rebuilds a reflect.Value for a map key/elem typed as typ from an
+// any snapshot (ReflectMapPairs). PackAny on a []any element can yield a
+// shape that ReflectIfaceFromData treats as nil; re-box via ReflectIface from
+// the concrete ValueOf, matching MapIndex's Interface/Elem behavior.
+func mapIterBox(typ *rtype, x any) Value {
+	if typ == nil {
+		return ValueOf(x)
+	}
+	if Kind(typ.kind) == Interface {
+		if x == nil {
+			return Value{typ: typ, data: nil}
+		}
+		cv := ValueOf(x)
+		if !cv.IsValid() || cv.typ == nil || cv.typ.rt == nil {
+			return Value{typ: typ, data: runtime.ReflectPackAny(x)}
+		}
+		iface := runtime.ReflectIface(cv.typ.rt, cv.dataWord())
+		return Value{typ: typ, data: runtime.ReflectPackAny(iface)}
+	}
+	return Value{typ: typ, data: runtime.ReflectData(x)}
+}
 
 // SetIterKey assigns to v the key of iter's current map entry.
 // Equivalent to v.Set(iter.Key()) for the wasmgc MapIter snapshot.
@@ -1434,7 +1512,27 @@ func Append(s Value, x ...Value) Value {
 	}
 	return out
 }
-func Copy(dst, src Value) int { return 0 }
+func Copy(dst, src Value) int {
+	dk, sk := dst.Kind(), src.Kind()
+	if dk != Slice && dk != Array {
+		panic("reflect: Copy into non-slice/array")
+	}
+	if sk != Slice && sk != Array && sk != String {
+		panic("reflect: Copy from non-slice/array/string")
+	}
+	n := dst.Len()
+	if sn := src.Len(); sn < n {
+		n = sn
+	}
+	for i := 0; i < n; i++ {
+		if sk == String {
+			dst.Index(i).SetUint(uint64(src.Index(i).Uint()))
+		} else {
+			dst.Index(i).Set(src.Index(i))
+		}
+	}
+	return n
+}
 
 // DeepEqual reports whether a and b are deeply equal.
 // Enough for stdlib tests: basics, arrays, slices, maps, structs, pointers,
@@ -1529,9 +1627,13 @@ func deepValueEqual(v1, v2 Value, depth int) bool {
 		}
 		it := v1.MapRange()
 		for it.Next() {
-			k, val1 := it.Key(), it.Value()
+			k := it.Key()
+			// Prefer MapIndex over it.Value(): MapIter snapshots via []any can
+			// PackAny to a shape Elem/Interface treats as nil, while MapIndex
+			// (ReflectMapAccess) boxes interface elems correctly.
+			val1 := v1.MapIndex(k)
 			val2 := v2.MapIndex(k)
-			if !val2.IsValid() || !deepValueEqual(val1, val2, depth+1) {
+			if !val1.IsValid() || !val2.IsValid() || !deepValueEqual(val1, val2, depth+1) {
 				return false
 			}
 		}

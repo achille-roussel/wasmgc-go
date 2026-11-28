@@ -42,6 +42,17 @@ func (g *gen) ensureExtraShapes() {
 		Results: []ir.Type{ir.TypeI32},
 	})
 	g.mod.InternType(&ir.TypeDef{
+		Name:    "$go.fn.cap",
+		Kind:    ir.TypeFunc,
+		Params:  []ir.Type{anyT},
+		Results: []ir.Type{ir.TypeI32},
+	})
+	g.mod.InternType(&ir.TypeDef{
+		Name:   "$go.fn.setLen",
+		Kind:   ir.TypeFunc,
+		Params: []ir.Type{anyT, ir.TypeI32},
+	})
+	g.mod.InternType(&ir.TypeDef{
 		Name:    "$go.fn.fieldType",
 		Kind:    ir.TypeFunc,
 		Params:  []ir.Type{ir.TypeI32},
@@ -80,6 +91,8 @@ func (g *gen) ensureExtraShapes() {
 		{Name: "index", Type: &ir.Ref{Named: "$go.fn.index"}},
 		{Name: "setIndex", Type: &ir.Ref{Named: "$go.fn.setIndex"}},
 		{Name: "len", Type: &ir.Ref{Named: "$go.fn.len"}},
+		{Name: "cap", Type: &ir.Ref{Named: "$go.fn.cap"}},
+		{Name: "setLen", Type: &ir.Ref{Named: "$go.fn.setLen"}},
 		// Fixed length for KindArray (0 for slices). Used by reflect.Type.Len
 		// / Type.String so fmt %#v can print [N]T instead of bare "array".
 		{Name: "n", Type: ir.TypeI32},
@@ -820,6 +833,8 @@ func (g *gen) emitSliceExtra(tr *typeRec) ir.Expr {
 	indexFn := g.emitIndexFunc(tr)
 	setIdxFn := g.emitSetIndexFunc(tr)
 	lenFn := g.emitLenFunc(tr)
+	capFn := g.emitCapFunc(tr)
+	setLenFn := g.emitSetLenFunc(tr)
 	var fixedN int64
 	if tr.kind == KindArray && tr.goType != nil {
 		if a, ok := tr.goType.Underlying().(*types.Array); ok {
@@ -834,6 +849,8 @@ func (g *gen) emitSliceExtra(tr *typeRec) ir.Expr {
 			&ir.Instr{Op: ir.OpRefFunc, Func: indexFn},
 			&ir.Instr{Op: ir.OpRefFunc, Func: setIdxFn},
 			&ir.Instr{Op: ir.OpRefFunc, Func: lenFn},
+			&ir.Instr{Op: ir.OpRefFunc, Func: capFn},
+			&ir.Instr{Op: ir.OpRefFunc, Func: setLenFn},
 			&ir.Const{Op: ir.OpI32Const, I64: fixedN},
 		},
 	}
@@ -1184,6 +1201,138 @@ func (g *gen) emitLenFunc(tr *typeRec) string {
 						Op: ir.OpStructGet, Type: sty, Field: "len",
 						Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}},
 					}}},
+				}},
+			},
+			&ir.Unreachable{},
+		}},
+	})
+	return name
+}
+
+func (g *gen) emitCapFunc(tr *typeRec) string {
+	name := "$go.cap." + sanitize(tr.key)
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	zero := &ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}}
+	// Arrays: Cap == Len == array.len (dedicated $go.cap.* so RefFunc type is $go.fn.cap).
+	if tr.kind == KindArray {
+		arrName := g.arrayIRName(tr)
+		if arrName == "" {
+			g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+				Name: name, Params: []*ir.Var{data}, Results: []ir.Type{ir.TypeI32},
+				Body: &ir.Seq{Stmts: []ir.Stmt{zero}},
+			})
+			return name
+		}
+		aty := &ir.Ref{Named: arrName}
+		av := &ir.Var{Name: "a", Typ: aty}
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name:    name,
+			Params:  []*ir.Var{data},
+			Results: []ir.Type{ir.TypeI32},
+			Body: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.VarDef{Var: av},
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{zero}},
+					Else: &ir.Seq{Stmts: []ir.Stmt{
+						&ir.Assign{Lhs: []ir.Dest{{Name: "a", Var: av}}, Rhs: &ir.Instr{
+							Op: ir.OpRefCast, Type: aty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+						}},
+						&ir.Return{Results: []ir.Expr{&ir.Instr{
+							Op: ir.OpArrayLen, Type: aty, Args: []ir.Expr{&ir.Name{Raw: "a", Var: av}},
+						}}},
+					}},
+				},
+				&ir.Unreachable{},
+			}},
+		})
+		return name
+	}
+	_, sliceName := g.sliceElemIR(tr)
+	if sliceName == "" {
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name: name, Params: []*ir.Var{data}, Results: []ir.Type{ir.TypeI32},
+			Body: &ir.Seq{Stmts: []ir.Stmt{zero}},
+		})
+		return name
+	}
+	sty := &ir.Ref{Named: sliceName}
+	sv := &ir.Var{Name: "s", Typ: sty}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:    name,
+		Params:  []*ir.Var{data},
+		Results: []ir.Type{ir.TypeI32},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.VarDef{Var: sv},
+			&ir.If{
+				Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{zero}},
+				Else: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.Assign{Lhs: []ir.Dest{{Name: "s", Var: sv}}, Rhs: &ir.Instr{
+						Op: ir.OpRefCast, Type: sty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+					}},
+					&ir.Return{Results: []ir.Expr{&ir.Instr{
+						Op: ir.OpStructGet, Type: sty, Field: "cap",
+						Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}},
+					}}},
+				}},
+			},
+			&ir.Unreachable{},
+		}},
+	})
+	return name
+}
+
+func (g *gen) emitSetLenFunc(tr *typeRec) string {
+	name := "$go.setLen." + sanitize(tr.key)
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
+	if tr.kind == KindArray {
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name: name, Params: []*ir.Var{data, n},
+			Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
+		})
+		return name
+	}
+	_, sliceName := g.sliceElemIR(tr)
+	if sliceName == "" {
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name: name, Params: []*ir.Var{data, n},
+			Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
+		})
+		return name
+	}
+	g.ensureSliceHeaderMutable(sliceName)
+	sty := &ir.Ref{Named: sliceName}
+	sv := &ir.Var{Name: "s", Typ: sty}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:   name,
+		Params: []*ir.Var{data, n},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.VarDef{Var: sv},
+			&ir.If{
+				Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
+				Else: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.Assign{Lhs: []ir.Dest{{Name: "s", Var: sv}}, Rhs: &ir.Instr{
+						Op: ir.OpRefCast, Type: sty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+					}},
+					&ir.ExprStmt{X: &ir.Instr{
+						Op: ir.OpStructSet, Type: sty, Field: "len",
+						Args: []ir.Expr{
+							&ir.Name{Raw: "s", Var: sv},
+							&ir.Name{Raw: "n", Var: n},
+						},
+					}},
+					&ir.Return{},
 				}},
 			},
 			&ir.Unreachable{},
