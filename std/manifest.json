@@ -280,6 +280,10 @@
       "tier": "rewrite",
       "notes": "Thin stubs: Stack/SetGCPercent/SetMaxStack/FreeOSMemory; no internal/poll"
     },
+    "runtime/pprof": {
+      "tier": "rewrite",
+      "notes": "Stub Lookup/WriteTo for GOROOT issue9321; no real sampling"
+    },
     "runtime/trace": {
       "tier": "rewrite",
       "notes": "No-op Start/Stop/Log for language tests"
