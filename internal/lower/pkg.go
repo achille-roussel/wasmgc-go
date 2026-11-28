@@ -915,15 +915,16 @@ func (l *pkgLower) newFuncLower(fd *ast.FuncDecl, irName string) (*funcLower, er
 	}
 
 	fl := &funcLower{
-		pkg:    l,
-		fset:   l.fset,
-		info:   l.info,
-		mod:    l.mod,
-		obj:    obj,
-		sig:    sig,
-		irName: irName,
-		vars:   map[types.Object]*ir.Var{},
-		labels: map[string]*labelTargets{},
+		pkg:          l,
+		fset:         l.fset,
+		info:         l.info,
+		mod:          l.mod,
+		obj:          obj,
+		sig:          sig,
+		irName:       irName,
+		callerGoName: simplifyFuncName(obj),
+		vars:         map[types.Object]*ir.Var{},
+		labels:       map[string]*labelTargets{},
 	}
 
 	if recv := sig.Recv(); recv != nil {
@@ -1458,7 +1459,11 @@ func (fl *funcLower) callerFrameMeta(fd *ast.FuncDecl) (file string, line int, n
 // callerPushStmtLit builds the pushFrame stmt for a func literal.
 func (fl *funcLower) callerPushStmtLit(lit *ast.FuncLit, irName string) ir.Stmt {
 	file, line := "?", 1
-	name := irName
+	// Prefer gc-style main.main.funcN (set on the literal's funcLower).
+	name := fl.callerGoName
+	if name == "" {
+		name = irName
+	}
 	if name == "" {
 		name = "main.func1"
 	}

@@ -326,6 +326,21 @@ func (fl *funcLower) stmt(s ast.Stmt) ([]ir.Stmt, error) {
 					}
 				}
 			}
+			// Method/func calls: attribute to the selector/func name, not the
+			// receiver (devirtualization_nil_panics: `v.\n\tA()` → line of A).
+			if es, ok := s.(*ast.ExprStmt); ok {
+				if call, ok := es.X.(*ast.CallExpr); ok {
+					callPos := call.Pos()
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
+						callPos = sel.Sel.Pos()
+					} else if call.Fun != nil {
+						callPos = call.Fun.Pos()
+					}
+					if p := fl.fset.Position(callPos); p.Line > 0 {
+						pos = p
+					}
+				}
+			}
 			if pos.Line > 0 {
 				prefix = []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
 					Op:   ir.OpCall,

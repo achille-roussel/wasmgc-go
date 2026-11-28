@@ -384,16 +384,26 @@ func freeVars(body *ast.BlockStmt, info *types.Info, outer map[types.Object]*ir.
 }
 
 func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Signature, closName string, caps []captureInfo) error {
+	fl.litSeq++
+	parent := fl.callerGoName
+	if parent == "" {
+		parent = simplifyFuncName(fl.obj)
+	}
+	if parent == "" {
+		parent = "main.main"
+	}
+	goName := parent + ".func" + strconv.Itoa(fl.litSeq)
 	child := &funcLower{
-		pkg:    fl.pkg,
-		fset:   fl.fset,
-		info:   fl.info,
-		mod:    fl.mod,
-		sig:    sig,
-		irName: name,
-		vars:   map[types.Object]*ir.Var{},
-		labels: map[string]*labelTargets{},
-		cells:  map[types.Object]*ir.Var{},
+		pkg:          fl.pkg,
+		fset:         fl.fset,
+		info:         fl.info,
+		mod:          fl.mod,
+		sig:          sig,
+		irName:       name,
+		callerGoName: goName,
+		vars:         map[types.Object]*ir.Var{},
+		labels:       map[string]*labelTargets{},
+		cells:        map[types.Object]*ir.Var{},
 	}
 	// Param is the open $go.clos base so call_ref / deferRun share one func type.
 	closParam := &ir.Var{Name: "clos", Typ: &ir.Ref{Named: closBaseName}}

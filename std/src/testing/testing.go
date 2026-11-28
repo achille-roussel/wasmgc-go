@@ -234,7 +234,12 @@ func nameMatch(name, pat string) bool {
 	}
 	if exact && len(pat) > 0 && pat[len(pat)-1] == '$' {
 		pat = pat[:len(pat)-1]
-		return name == pat
+		// Match the test itself, or any subtest Name/... — same as go test
+		// -run '^TestFoo$' which still runs TestFoo/bar.
+		if name == pat {
+			return true
+		}
+		return len(name) > len(pat) && name[:len(pat)] == pat && name[len(pat)] == '/'
 	}
 	if name == pat {
 		return true
