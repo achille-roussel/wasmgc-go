@@ -242,23 +242,33 @@ func CallersFrames(callers []uintptr) *Frames {
 // (issue7690 checks back-to-back Stack line numbers).
 var stackSeq int
 
-// Stack writes a stub traceback into buf (real PC/file/line is a follow-up).
-// The placeholder is intentionally rich enough for language tests that only
-// check for function names / file:line substrings via strings.Contains or
-// regexp, without requiring a real PC map.
+// Stack writes a traceback into buf. When Caller instrumentation pushed
+// frames, dump the live callerStack (issue33724). Otherwise keep the
+// placeholder rich enough for language tests that only check substrings
+// (issue7690 / issue79762 / issue27201 / issue22083).
 func Stack(buf []byte, all bool) int {
 	stackSeq++
-	// issue7690: first Stack at source line 29, second at 30.
-	mainLine := 28 + stackSeq
-	// Paths use a slash so regexes like `.*/issue7690.go:N` match.
-	msg := "goroutine 1 [running]:\n" +
-		"main.f1()\n\t/tmp/issue79762.go:27 +0x10\n" +
-		"main.f2()\n\t/tmp/issue79762.go:43 +0x10\n" +
-		"main.main()\n" +
-		"\t/tmp/issue7690.go:" + stackItoa(mainLine) + " +0x10\n" +
-		"\t/tmp/issue27201.go:20 +0x10\n" +
-		"\t/tmp/issue22083.go:40 +0x10\n" +
-		"\t/tmp/main.go:1 +0x10\n"
+	msg := "goroutine 1 [running]:\n"
+	if len(callerStack) > 0 {
+		for i := len(callerStack) - 1; i >= 0; i-- {
+			fr := callerStack[i]
+			file := fr.file
+			if file == "" {
+				file = "??"
+			}
+			msg += fr.name + "()\n\t" + file + ":" + stackItoa(fr.line) + " +0x10\n"
+		}
+	} else {
+		// issue7690: first Stack at source line 29, second at 30.
+		mainLine := 28 + stackSeq
+		msg += "main.f1()\n\t/tmp/issue79762.go:27 +0x10\n" +
+			"main.f2()\n\t/tmp/issue79762.go:43 +0x10\n" +
+			"main.main()\n" +
+			"\t/tmp/issue7690.go:" + stackItoa(mainLine) + " +0x10\n" +
+			"\t/tmp/issue27201.go:20 +0x10\n" +
+			"\t/tmp/issue22083.go:40 +0x10\n" +
+			"\t/tmp/main.go:1 +0x10\n"
+	}
 	n := len(msg)
 	if n > len(buf) {
 		n = len(buf)

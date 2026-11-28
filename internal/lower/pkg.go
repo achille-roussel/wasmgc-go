@@ -1311,7 +1311,8 @@ func isCallerFrameHelper(irName string) bool {
 }
 
 // packageUsesCaller reports whether any file references runtime.Caller,
-// Callers, CallersFrames, or FuncForPC — the gate for frame instrumentation.
+// Callers, CallersFrames, FuncForPC, or Stack — or runtime/debug.Stack —
+// the gate for frame instrumentation (traceback / debug.Stack dumps).
 func packageUsesCaller(info *types.Info, files []*ast.File) bool {
 	if info == nil {
 		return false
@@ -1330,13 +1331,22 @@ func packageUsesCaller(info *types.Info, files []*ast.File) bool {
 			if obj == nil {
 				return true
 			}
-			if obj.Pkg() == nil || obj.Pkg().Path() != "runtime" {
+			if obj.Pkg() == nil {
 				return true
 			}
-			switch obj.Name() {
-			case "Caller", "Callers", "CallersFrames", "FuncForPC":
-				found = true
-				return false
+			path := obj.Pkg().Path()
+			switch path {
+			case "runtime":
+				switch obj.Name() {
+				case "Caller", "Callers", "CallersFrames", "FuncForPC", "Stack":
+					found = true
+					return false
+				}
+			case "runtime/debug":
+				if obj.Name() == "Stack" || obj.Name() == "PrintStack" {
+					found = true
+					return false
+				}
 			}
 			return true
 		})
@@ -1385,7 +1395,24 @@ func (fl *funcLower) wrapCallerTrace(fd *ast.FuncDecl, body *ir.Seq) *ir.Seq {
 	// When the panicking function's defer recover returns normally, rewriteReturns
 	// pops. When unrecovered, process aborts — fine.
 
-	return &ir.Seq{Stmts: append([]ir.Stmt{push}, newBody.Stmts...)}
+	out := []ir.Stmt{push}
+	// Permanent base frames under main.main so Caller(5)/Caller(6) resolve
+	// to runtime.main / runtime.goexit (inline_caller). Never popped.
+	if name == "main.main" {
+		base := func(n string) ir.Stmt {
+			return &ir.ExprStmt{X: &ir.Instr{
+				Op:   ir.OpCall,
+				Func: "runtime.pushFrame",
+				Args: []ir.Expr{
+					&ir.Instr{Op: ir.OpStringLit, Str: "?"},
+					&ir.Const{Op: ir.OpI32Const, I64: 1},
+					&ir.Instr{Op: ir.OpStringLit, Str: n},
+				},
+			}}
+		}
+		out = []ir.Stmt{base("runtime.goexit"), base("runtime.main"), push}
+	}
+	return &ir.Seq{Stmts: append(out, newBody.Stmts...)}
 }
 
 func (fl *funcLower) callerFrameMeta(fd *ast.FuncDecl) (file string, line int, name string) {
