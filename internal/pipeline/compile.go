@@ -183,6 +183,13 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	if prog.Mono != nil {
 		tab, _ = prog.Mono.(*mono.Table)
 	}
+	if tab == nil {
+		// Ensure FileSet reaches lower for Caller frame file:line even when
+		// monomorphization produced no table.
+		tab = &mono.Table{Fset: prog.Fset}
+	} else if tab.Fset == nil {
+		tab.Fset = prog.Fset
+	}
 	mod, err := lower.PackageHighMono(prog.Packages, prog.Main, tab)
 	if err != nil {
 		return nil, err

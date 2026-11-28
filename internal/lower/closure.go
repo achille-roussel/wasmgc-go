@@ -384,16 +384,26 @@ func freeVars(body *ast.BlockStmt, info *types.Info, outer map[types.Object]*ir.
 }
 
 func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Signature, closName string, caps []captureInfo) error {
+	fl.litSeq++
+	parent := fl.callerGoName
+	if parent == "" {
+		parent = simplifyFuncName(fl.obj)
+	}
+	if parent == "" {
+		parent = "main.main"
+	}
+	goName := parent + ".func" + strconv.Itoa(fl.litSeq)
 	child := &funcLower{
-		pkg:    fl.pkg,
-		fset:   fl.fset,
-		info:   fl.info,
-		mod:    fl.mod,
-		sig:    sig,
-		irName: name,
-		vars:   map[types.Object]*ir.Var{},
-		labels: map[string]*labelTargets{},
-		cells:  map[types.Object]*ir.Var{},
+		pkg:          fl.pkg,
+		fset:         fl.fset,
+		info:         fl.info,
+		mod:          fl.mod,
+		sig:          sig,
+		irName:       name,
+		callerGoName: goName,
+		vars:         map[types.Object]*ir.Var{},
+		labels:       map[string]*labelTargets{},
+		cells:        map[types.Object]*ir.Var{},
 	}
 	// Param is the open $go.clos base so call_ref / deferRun share one func type.
 	closParam := &ir.Var{Name: "clos", Typ: &ir.Ref{Named: closBaseName}}
@@ -590,6 +600,17 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		n := len(preamble)
 		seq.Stmts = append(seq.Stmts[:n:n], append(captureCellSyncs, seq.Stmts[n:]...)...)
 	}
+	if fl.pkg != nil && fl.pkg.traceCaller {
+		// Insert push AFTER preamble (recoverPrologue must capture
+		// recoverOk before any Call) but BEFORE applyDeferPass rewrites
+		// the body into try/return paths (so n stays meaningful).
+		push := child.callerPushStmtLit(lit, name)
+		n := len(preamble) + len(captureCellSyncs)
+		if n > len(seq.Stmts) {
+			n = len(seq.Stmts)
+		}
+		seq.Stmts = append(seq.Stmts[:n:n], append([]ir.Stmt{push}, seq.Stmts[n:]...)...)
+	}
 	if child.hasDefer {
 		seq, err = child.applyDeferPass(seq)
 		if err != nil {
@@ -671,10 +692,42 @@ func (fl *funcLower) buildClosure(closName, funcTy, bodyName string, caps []capt
 	return ex, stmts, nil
 }
 
+const closNamedName = "$go.clos.named"
+
+func (l *pkgLower) ensureClosNamed() {
+	l.ensureClosBase()
+	if l.mod.LookupType(closNamedName) != nil {
+		return
+	}
+	l.mod.InternType(&ir.TypeDef{
+		Name:  closNamedName,
+		Kind:  ir.TypeStruct,
+		Super: closBaseName,
+		Fields: []ir.Field{
+			{Name: "fn", Type: &ir.Ref{Null: true, Heap: ir.HeapFunc}},
+			{Name: "pc", Type: ir.TypeI32, Mut: true},
+		},
+	})
+}
+
+// goRuntimeFuncName is the string runtime.Func.Name should report for fn
+// (package-name.func for package-level funcs; matches gc for main.f).
+func goRuntimeFuncName(fn *types.Func) string {
+	if fn.Pkg() == nil {
+		return fn.Name()
+	}
+	if fn.Type().(*types.Signature).Recv() != nil {
+		return methodIRName(fn)
+	}
+	return fn.Pkg().Name() + "." + fn.Name()
+}
+
 // topLevelFuncValue builds an empty-capture closure for a known function.
+// When the package calls reflect.Value.Pointer, uses $go.clos.named so
+// Pointer can recover a synthetic PC (issue58300). Otherwise keeps the
+// lean $go.clos form so fmt hello/float stay under size budgets.
 func (fl *funcLower) topLevelFuncValue(fn *types.Func) (ir.Expr, []ir.Stmt, error) {
 	sig := fn.Type().(*types.Signature)
-	fl.pkg.ensureClosBase()
 	wrapper := fl.pkg.funcIRNameOf(fn) + "$clos"
 	if fl.mod.LookupFunc(wrapper) == nil {
 		if err := fl.pkg.emitTopLevelClosWrapper(wrapper, fn); err != nil {
@@ -685,13 +738,41 @@ func (fl *funcLower) topLevelFuncValue(fn *types.Func) (ir.Expr, []ir.Stmt, erro
 	if err != nil {
 		return nil, nil, err
 	}
-	return &ir.Instr{
+	fnRef := &ir.Instr{Op: ir.OpRefFunc, Func: wrapper, Type: &ir.Ref{Named: funcTy}}
+	if fl.pkg == nil || !fl.pkg.needFuncPC {
+		if fl.pkg != nil {
+			fl.pkg.ensureClosBase()
+		}
+		return &ir.Instr{
+			Op:   ir.OpStructNew,
+			Type: &ir.Ref{Named: closBaseName},
+			Args: []ir.Expr{fnRef},
+		}, nil, nil
+	}
+	fl.pkg.ensureClosNamed()
+	name := goRuntimeFuncName(fn)
+	pcTmp := fl.newVar("fnpc", ir.TypeI32) // preamble VarDef via extraLocals
+	stmts := []ir.Stmt{
+		&ir.Assign{Lhs: []ir.Dest{{Name: pcTmp.Name, Var: pcTmp}}, Rhs: &ir.Instr{
+			Op: ir.OpCall, Func: "runtime.registerFuncPC",
+			Args: []ir.Expr{&ir.Instr{Op: ir.OpStringLit, Str: name}},
+		}},
+	}
+	named := &ir.Instr{
 		Op:   ir.OpStructNew,
-		Type: &ir.Ref{Named: closBaseName},
+		Type: &ir.Ref{Named: closNamedName},
 		Args: []ir.Expr{
-			&ir.Instr{Op: ir.OpRefFunc, Func: wrapper, Type: &ir.Ref{Named: funcTy}},
+			fnRef,
+			&ir.Name{Raw: pcTmp.Name, Var: pcTmp},
 		},
-	}, nil, nil
+	}
+	// Func values are typed as (ref null $go.clos); upcast the named subtype.
+	cast := &ir.Instr{
+		Op:   ir.OpRefCast,
+		Type: &ir.Ref{Null: true, Named: closBaseName},
+		Args: []ir.Expr{named},
+	}
+	return cast, stmts, nil
 }
 
 func (l *pkgLower) funcIRNameOf(fn *types.Func) string {

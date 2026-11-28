@@ -127,8 +127,51 @@ func Write(name string, data []byte, perm FileMode) error {
 	return &PathError{Op: "write", Path: name, Err: syscall.ENOSYS}
 }
 
+// WriteFile writes data to the named file. Same ENOSYS stub as Write; enough
+// for GOOS=js early-return tests that only need the symbol to typecheck
+// (const7.go).
+func WriteFile(name string, data []byte, perm FileMode) error {
+	return Write(name, data, perm)
+}
+
+// Remove removes the named file. Stub: no host FS.
+func Remove(name string) error {
+	return &PathError{Op: "remove", Path: name, Err: syscall.ENOSYS}
+}
+
+// RemoveAll removes path and any children. Stub: no host FS.
+func RemoveAll(path string) error {
+	return &PathError{Op: "removeall", Path: path, Err: syscall.ENOSYS}
+}
+
 // Open opens the named file for reading. v1 has no host filesystem.
 func Open(name string) (*File, error) {
+	return nil, &PathError{Op: "open", Path: name, Err: syscall.ENOENT}
+}
+
+// DevNull is the null device name (/dev/null on unix-shaped wasmgc).
+const DevNull = "/dev/null"
+
+// Flags for OpenFile (subset of upstream).
+const (
+	O_RDONLY = 0
+	O_WRONLY = 1
+	O_RDWR   = 2
+	O_APPEND = 1 << 10
+	O_CREATE = 1 << 6
+	O_EXCL   = 1 << 7
+	O_TRUNC  = 1 << 9
+)
+
+// OpenFile opens the named file with the given flags. Host FS is not
+// available; /dev/null (DevNull) opens a discard sink so GOROOT tests that
+// only need a writable null device (issue68525) can run.
+func OpenFile(name string, flag int, perm FileMode) (*File, error) {
+	_ = flag
+	_ = perm
+	if name == DevNull {
+		return NewFile(3, DevNull), nil
+	}
 	return nil, &PathError{Op: "open", Path: name, Err: syscall.ENOENT}
 }
 

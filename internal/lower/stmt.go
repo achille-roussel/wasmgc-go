@@ -305,7 +305,84 @@ func segEndsWithTransfer(stmts []ast.Stmt) bool {
 	return false
 }
 
+// setFramePosAt emits runtime.setFramePos for pos when Caller tracing is on.
+func (fl *funcLower) setFramePosAt(pos token.Pos) ir.Stmt {
+	if fl.pkg == nil || !fl.pkg.traceCaller || fl.fset == nil || !pos.IsValid() {
+		return nil
+	}
+	p := fl.fset.Position(pos)
+	if p.Line <= 0 {
+		return nil
+	}
+	return &ir.ExprStmt{X: &ir.Instr{
+		Op:   ir.OpCall,
+		Func: "runtime.setFramePos",
+		Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpStringLit, Str: p.Filename},
+			&ir.Const{Op: ir.OpI32Const, I64: int64(p.Line)},
+		},
+	}}
+}
+
 func (fl *funcLower) stmt(s ast.Stmt) ([]ir.Stmt, error) {
+	var prefix []ir.Stmt
+	if fl.pkg != nil && fl.pkg.traceCaller && fl.fset != nil && s != nil {
+		// Defer/go must not clobber the outer frame's return-PC line; the
+		// deferred body pushes its own frame. BranchStmt has no useful line.
+		switch s.(type) {
+		case *ast.DeferStmt, *ast.GoStmt, *ast.BranchStmt, *ast.EmptyStmt, *ast.DeclStmt:
+			// skip setFrameLine
+		default:
+			pos := fl.fset.Position(s.Pos())
+			// Select panic sites are attributed to the case clause (bug347).
+			if sel, ok := s.(*ast.SelectStmt); ok && sel.Body != nil {
+				for _, stmt := range sel.Body.List {
+					if cc, ok := stmt.(*ast.CommClause); ok && cc.Comm != nil {
+						if p := fl.fset.Position(cc.Comm.Pos()); p.Line > 0 {
+							pos = p
+							break
+						}
+					}
+				}
+			}
+			// Method/func calls: attribute to the selector/func name, not the
+			// receiver (devirtualization_nil_panics: `v.\n\tA()` → line of A).
+			if es, ok := s.(*ast.ExprStmt); ok {
+				if call, ok := es.X.(*ast.CallExpr); ok {
+					callPos := call.Pos()
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
+						callPos = sel.Sel.Pos()
+					} else if call.Fun != nil {
+						callPos = call.Fun.Pos()
+					}
+					if p := fl.fset.Position(callPos); p.Line > 0 {
+						pos = p
+					}
+				}
+			}
+			if pos.Line > 0 {
+				prefix = []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
+					Op:   ir.OpCall,
+					Func: "runtime.setFramePos",
+					Args: []ir.Expr{
+						&ir.Instr{Op: ir.OpStringLit, Str: pos.Filename},
+						&ir.Const{Op: ir.OpI32Const, I64: int64(pos.Line)},
+					},
+				}}}
+			}
+		}
+	}
+	stmts, err := fl.stmtInner(s)
+	if err != nil {
+		return nil, err
+	}
+	if len(prefix) == 0 {
+		return stmts, nil
+	}
+	return append(prefix, stmts...), nil
+}
+
+func (fl *funcLower) stmtInner(s ast.Stmt) ([]ir.Stmt, error) {
 	switch s := s.(type) {
 	case *ast.BlockStmt:
 		r, err := fl.stmtBlock(s)
@@ -1753,10 +1830,37 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 				idx = &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{idx}}
 			}
 		}
+		frameAtLbrack := fl.setFramePosAt(lhs.Lbrack)
+		panicThen := func(call ir.Stmt) []ir.Stmt {
+			var then []ir.Stmt
+			if frameAtLbrack != nil {
+				then = append(then, frameAtLbrack)
+			}
+			return append(then, call, &ir.Unreachable{})
+		}
 		if isSlice(xt) {
 			st, err := fl.mapType(xt)
 			if err != nil {
 				return nil, err
+			}
+			// Recoverable OOB + //line on '[' only when Caller tracing
+			// (issue29504); otherwise keep the compact direct SliceSet.
+			if fl.pkg != nil && fl.pkg.traceCaller {
+				sv := fl.newVar("sl", st)
+				stmts = append(stmts, fl.assignVar(sv, base))
+				base = fl.useVar(sv)
+				lenV := fl.newVar("slen", ir.TypeI32)
+				stmts = append(stmts,
+					fl.assignVar(lenV, &ir.Instr{Op: ir.OpLen, Args: []ir.Expr{base}}),
+					&ir.If{
+						Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, fl.useVar(lenV)}},
+						Then: &ir.Seq{Stmts: panicThen(&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicIndex", Args: []ir.Expr{
+							&ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}, fl.useVar(lenV),
+						}}})},
+					},
+					&ir.ExprStmt{X: &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}}},
+				)
+				return stmts, nil
 			}
 			stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}}})
 			return stmts, nil
@@ -1796,12 +1900,9 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 				fl.assignVar(lenV, &ir.Instr{Op: ir.OpArrayLen, Type: arrTy, Args: []ir.Expr{base}}),
 				&ir.If{
 					Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, fl.useVar(lenV)}},
-					Then: &ir.Seq{Stmts: []ir.Stmt{
-						&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicIndex", Args: []ir.Expr{
-							&ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}, fl.useVar(lenV),
-						}}},
-						&ir.Unreachable{},
-					}},
+					Then: &ir.Seq{Stmts: panicThen(&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicIndex", Args: []ir.Expr{
+						&ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}, fl.useVar(lenV),
+					}}})},
 				},
 				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpArraySet, Type: at, Args: []ir.Expr{base, idx, rhs}}},
 			)

@@ -264,6 +264,14 @@
       "tier": "rewrite",
       "notes": "M9: Args from host getArgc/getArg; Write returns PathError/ENOSYS; stdio via syscall"
     },
+    "os/exec": {
+      "tier": "rewrite",
+      "notes": "Stub Command/CombinedOutput; no process spawn (const7 GOOS=js early-out)"
+    },
+    "unique": {
+      "tier": "rewrite",
+      "notes": "Stub Make/Handle without upstream unsafe canon maps; enough for issue68415"
+    },
     "testing": {
       "tier": "rewrite",
       "notes": "M10: minimal T/M/MainStart for wasmgc-go test; no testdeps/fuzz"
@@ -275,6 +283,10 @@
     "runtime/debug": {
       "tier": "rewrite",
       "notes": "Thin stubs: Stack/SetGCPercent/SetMaxStack/FreeOSMemory; no internal/poll"
+    },
+    "runtime/pprof": {
+      "tier": "rewrite",
+      "notes": "Stub Lookup/WriteTo for GOROOT issue9321; no real sampling"
     },
     "runtime/trace": {
       "tier": "rewrite",
@@ -315,10 +327,6 @@
     },
     "runtime/cgo": {
       "tier": "out"
-    },
-    "unique": {
-      "tier": "out",
-      "notes": "clone walks by uintptr offset"
     },
     "C": {
       "tier": "out"

@@ -2,6 +2,7 @@ package lower
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 	"strings"
 
@@ -1023,6 +1024,31 @@ func (fl *funcLower) builtinPanic(e *ast.CallExpr) ([]ir.Stmt, error) {
 	ex, stmts, err := fl.convertToIface(arg, src, emptyIface, typeIface)
 	if err != nil {
 		return nil, err
+	}
+	// Match gc: runtime.gopanic sits between the deferred function and the
+	// panicking frame so Caller(2) from a panic-path defer sees the panic site
+	// (issue5856). Only when this package instruments Caller frames.
+	if fl.pkg != nil && fl.pkg.traceCaller {
+		pos := token.Position{}
+		if fl.fset != nil {
+			pos = fl.fset.Position(e.Pos())
+		}
+		file, line := pos.Filename, pos.Line
+		if file == "" {
+			file = "?"
+		}
+		if line <= 0 {
+			line = 1
+		}
+		stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{
+			Op:   ir.OpCall,
+			Func: "runtime.pushFrame",
+			Args: []ir.Expr{
+				&ir.Instr{Op: ir.OpStringLit, Str: file},
+				&ir.Const{Op: ir.OpI32Const, I64: int64(line)},
+				&ir.Instr{Op: ir.OpStringLit, Str: "runtime.gopanic"},
+			},
+		}})
 	}
 	stmts = append(stmts,
 		&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.throwPanic", Args: []ir.Expr{ex}}},

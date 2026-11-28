@@ -53,18 +53,22 @@ func PackageHighMono(pkgs []*load.Package, main *load.Package, tab *mono.Table) 
 	mod := &ir.Module{}
 	md := metaOf(mod)
 
+	var fset *token.FileSet
+	if tab != nil {
+		fset = tab.Fset
+	}
 	seen := map[*load.Package]bool{}
 	for _, pkg := range pkgs {
 		if pkg == nil || seen[pkg] {
 			continue
 		}
 		seen[pkg] = true
-		if err := lowerLoadPackage(mod, md, pkg, tab); err != nil {
+		if err := lowerLoadPackage(mod, md, pkg, tab, fset); err != nil {
 			return nil, err
 		}
 	}
 	if !seen[main] {
-		if err := lowerLoadPackage(mod, md, main, tab); err != nil {
+		if err := lowerLoadPackage(mod, md, main, tab, fset); err != nil {
 			return nil, err
 		}
 	}
@@ -103,7 +107,7 @@ func AppendFiles(mod *ir.Module, fset *token.FileSet, files []*ast.File, pkg *ty
 	return l.lower()
 }
 
-func lowerLoadPackage(mod *ir.Module, md *meta, pkg *load.Package, tab *mono.Table) error {
+func lowerLoadPackage(mod *ir.Module, md *meta, pkg *load.Package, tab *mono.Table, fset *token.FileSet) error {
 	if pkg.Types == nil || pkg.Info == nil {
 		return fmt.Errorf("lower.Package: package %s is not type-checked", pkg.PkgPath)
 	}
@@ -116,7 +120,7 @@ func lowerLoadPackage(mod *ir.Module, md *meta, pkg *load.Package, tab *mono.Tab
 	}
 	desc.AssignVargen(nil, pkg.Syntax, pkg.Info)
 	l := &pkgLower{
-		fset:  nil, // positions reported by package path
+		fset:  fset, // needed for Caller frame file:line
 		files: pkg.Syntax,
 		pkg:   pkg.Types,
 		info:  pkg.Info,

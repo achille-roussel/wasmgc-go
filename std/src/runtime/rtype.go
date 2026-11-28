@@ -300,6 +300,11 @@ func ReflectMethodValue(t *Rtype, i int, recv unsafe.Pointer) unsafe.Pointer
 // and func(func()) shapes used by GOROOT recover.go.
 func ReflectMakeFuncClos(t *Rtype, impl unsafe.Pointer) unsafe.Pointer
 
+// ClosFuncPC returns the synthetic PC stored on a $go.clos.named func value
+// (issue58300 Value.Pointer), or 0 if clos is not a named top-level func.
+// Body-less: desc fills when $go.clos.named is present.
+func ClosFuncPC(clos unsafe.Pointer) uintptr
+
 // ReflectFuncNumIn reads $go.extra.func.numIn.
 func ReflectFuncNumIn(extra unsafe.Pointer) int
 

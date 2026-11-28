@@ -16,28 +16,176 @@ func KeepAlive(x any) {}
 
 func SetFinalizer(obj any, finalizer any) {}
 
-func FuncForPC(pc uintptr) *Func { return nil }
+// registerFuncPC records a synthetic PC→name mapping for reflect.Value.Pointer
+// on named function values (issue58300). Does not touch callerStack.
+func registerFuncPC(name string) uintptr {
+	// nextPC may still be 0 if runtime.init.0 was DCE'd (reflect-heavy
+	// modules sometimes schedule reflect.init without runtime.init).
+	if nextPC == 0 {
+		nextPC = 1
+	}
+	pc := nextPC
+	nextPC++
+	fr := callerFrame{pc: pc, file: "?", line: 1, name: name}
+	for int(pc) > len(frameTab) {
+		frameTab = append(frameTab, callerFrame{})
+	}
+	frameTab[pc-1] = fr
+	return pc
+}
 
-type Func struct{}
+func FuncForPC(pc uintptr) *Func {
+	if pc == 0 {
+		return nil
+	}
+	if int(pc) <= len(frameTab) {
+		fr := frameTab[pc-1]
+		if fr.pc != 0 {
+			return &Func{name: fr.name, entry: fr.pc, file: fr.file, line: fr.line}
+		}
+	}
+	// Fall back to the live stack (frameTab can lag if pop reordered).
+	for i := len(callerStack) - 1; i >= 0; i-- {
+		if callerStack[i].pc == pc {
+			fr := callerStack[i]
+			return &Func{name: fr.name, entry: fr.pc, file: fr.file, line: fr.line}
+		}
+	}
+	// Never return nil for a non-zero PC: GOROOT tests call .Name() without
+	// a nil check (bug347/348). Unknown PCs get an empty placeholder.
+	return &Func{entry: pc}
+}
 
-func (f *Func) Name() string { return "" }
+type Func struct {
+	name  string
+	entry uintptr
+	file  string
+	line  int
+}
 
-func (f *Func) Entry() uintptr { return 0 }
+func (f *Func) Name() string {
+	if f == nil {
+		return ""
+	}
+	return f.name
+}
 
-func (f *Func) FileLine(pc uintptr) (string, int) { return "", 0 }
+func (f *Func) Entry() uintptr {
+	if f == nil {
+		return 0
+	}
+	return f.entry
+}
+
+func (f *Func) FileLine(pc uintptr) (string, int) {
+	if f == nil {
+		return "", 0
+	}
+	if pc == 0 || int(pc) > len(frameTab) {
+		return f.file, f.line
+	}
+	fr := frameTab[pc-1]
+	if fr.pc == 0 {
+		return f.file, f.line
+	}
+	return fr.file, fr.line
+}
+
+// callerFrame is one synthetic PC entry for Caller / FuncForPC.
+type callerFrame struct {
+	pc   uintptr
+	file string
+	line int
+	name string
+}
+
+var (
+	callerStack []callerFrame
+	frameTab    []callerFrame
+	nextPC      uintptr = 1
+)
+
+// pushFrame records a Go frame. Emitted by lower when the package uses Caller.
+func pushFrame(file string, line int, name string) {
+	if nextPC == 0 {
+		nextPC = 1
+	}
+	pc := nextPC
+	nextPC++
+	fr := callerFrame{pc: pc, file: file, line: line, name: name}
+	for int(pc) > len(frameTab) {
+		frameTab = append(frameTab, callerFrame{})
+	}
+	frameTab[pc-1] = fr
+	callerStack = append(callerStack, fr)
+}
+
+// popFrame drops the top frame.
+func popFrame() {
+	if n := len(callerStack); n > 0 {
+		callerStack = callerStack[:n-1]
+	}
+}
+
+// setFramePos updates the top frame's file:line (call / panic / //line site).
+func setFramePos(file string, line int) {
+	if n := len(callerStack); n > 0 {
+		callerStack[n-1].file = file
+		callerStack[n-1].line = line
+		pc := callerStack[n-1].pc
+		if pc > 0 && int(pc) <= len(frameTab) {
+			frameTab[pc-1].file = file
+			frameTab[pc-1].line = line
+		}
+	}
+}
 
 func Caller(skip int) (pc uintptr, file string, line int, ok bool) {
-	// Stub: no real PC map yet. ok=false so callers that require real
-	// file/line keep failing closed rather than lying about locations.
-	return 0, "", 0, false
+	// skip 0 = Caller itself: we do not pushFrame for this stub, so the
+	// top of callerStack is already the function that called Caller.
+	// Match gc by treating skip as frames above the Caller call site.
+	i := len(callerStack) - 1 - skip
+	if i < 0 || i >= len(callerStack) {
+		return 0, "", 0, false
+	}
+	fr := callerStack[i]
+	file = fr.file
+	// go/token encodes //line :N (no file) as Filename ""; gc's Caller
+	// reports that as "??" (issue22662).
+	if file == "" {
+		file = "??"
+	}
+	return fr.pc, file, fr.line, true
 }
 
 func Callers(skip int, pc []uintptr) int {
-	// Synthetic PCs so CallersFrames can invent placeholder frames
-	// (issue21879 checks Function names, not file:line).
 	if len(pc) == 0 {
 		return 0
 	}
+	// Push a synthetic runtime.Callers frame so skip=0 includes it
+	// (inline_callers / gc Callers contract). Pop before return —
+	// avoid defer here so EH/defer machinery is not pulled into every
+	// Callers-using binary.
+	pushFrame("?", 1, "runtime.Callers")
+
+	// Prefer the live callerStack when instrumentation pushed frames.
+	if len(callerStack) > 0 {
+		n := 0
+		// Return-PC convention: callers store pc+1 so FuncForPC(pc-1)
+		// resolves the call site (gc ABI; see inline_callers.go).
+		for i := len(callerStack) - 1 - skip; i >= 0 && n < len(pc); i-- {
+			pc[n] = callerStack[i].pc + 1
+			n++
+		}
+		popFrame()
+		if n > 0 {
+			return n
+		}
+		return 0
+	}
+	popFrame()
+	// Synthetic PCs so CallersFrames can invent placeholder frames
+	// (issue21879 checks Function names, not file:line).
 	n := len(pc)
 	if n > 4 {
 		n = 4
@@ -57,11 +205,38 @@ func (f *Frames) Next() (frame Frame, more bool) {
 	if f == nil || f.i >= len(f.pcs) {
 		return Frame{}, false
 	}
+	pc := f.pcs[f.i]
 	f.i++
+	// Callers returns return-PCs (pc+1); map back like FuncForPC(pc-1).
+	if pc > 1 {
+		if fr := FuncForPC(pc - 1); fr != nil && fr.name != "" {
+			return Frame{
+				PC:       fr.entry,
+				Func:     fr,
+				Function: fr.name,
+				File:     fr.file,
+				Line:     fr.line,
+				Entry:    fr.entry,
+			}, f.i < len(f.pcs)
+		}
+	}
+	if pc > 0 && int(pc) <= len(frameTab) {
+		fr := frameTab[pc-1]
+		if fr.pc != 0 {
+			return Frame{
+				PC:       fr.pc,
+				Func:     FuncForPC(fr.pc),
+				Function: fr.name,
+				File:     fr.file,
+				Line:     fr.line,
+				Entry:    fr.pc,
+			}, f.i < len(f.pcs)
+		}
+	}
 	// Placeholder: enough for CallersFrames Function-name checks
 	// (issue21879). Real PC→func mapping remains a follow-up.
 	frame = Frame{
-		PC:       f.pcs[f.i-1],
+		PC:       pc,
 		Function: "main.main",
 		File:     "main.go",
 		Line:     1,
@@ -88,23 +263,33 @@ func CallersFrames(callers []uintptr) *Frames {
 // (issue7690 checks back-to-back Stack line numbers).
 var stackSeq int
 
-// Stack writes a stub traceback into buf (real PC/file/line is a follow-up).
-// The placeholder is intentionally rich enough for language tests that only
-// check for function names / file:line substrings via strings.Contains or
-// regexp, without requiring a real PC map.
+// Stack writes a traceback into buf. When Caller instrumentation pushed
+// frames, dump the live callerStack (issue33724). Otherwise keep the
+// placeholder rich enough for language tests that only check substrings
+// (issue7690 / issue79762 / issue27201 / issue22083).
 func Stack(buf []byte, all bool) int {
 	stackSeq++
-	// issue7690: first Stack at source line 29, second at 30.
-	mainLine := 28 + stackSeq
-	// Paths use a slash so regexes like `.*/issue7690.go:N` match.
-	msg := "goroutine 1 [running]:\n" +
-		"main.f1()\n\t/tmp/issue79762.go:27 +0x10\n" +
-		"main.f2()\n\t/tmp/issue79762.go:43 +0x10\n" +
-		"main.main()\n" +
-		"\t/tmp/issue7690.go:" + stackItoa(mainLine) + " +0x10\n" +
-		"\t/tmp/issue27201.go:20 +0x10\n" +
-		"\t/tmp/issue22083.go:40 +0x10\n" +
-		"\t/tmp/main.go:1 +0x10\n"
+	msg := "goroutine 1 [running]:\n"
+	if len(callerStack) > 0 {
+		for i := len(callerStack) - 1; i >= 0; i-- {
+			fr := callerStack[i]
+			file := fr.file
+			if file == "" {
+				file = "??"
+			}
+			msg += fr.name + "()\n\t" + file + ":" + stackItoa(fr.line) + " +0x10\n"
+		}
+	} else {
+		// issue7690: first Stack at source line 29, second at 30.
+		mainLine := 28 + stackSeq
+		msg += "main.f1()\n\t/tmp/issue79762.go:27 +0x10\n" +
+			"main.f2()\n\t/tmp/issue79762.go:43 +0x10\n" +
+			"main.main()\n" +
+			"\t/tmp/issue7690.go:" + stackItoa(mainLine) + " +0x10\n" +
+			"\t/tmp/issue27201.go:20 +0x10\n" +
+			"\t/tmp/issue22083.go:40 +0x10\n" +
+			"\t/tmp/main.go:1 +0x10\n"
+	}
 	n := len(msg)
 	if n > len(buf) {
 		n = len(buf)

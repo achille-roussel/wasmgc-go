@@ -606,9 +606,33 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 	if ty == nil {
 		ty, _ = fl.mapType(fl.typeOf(e))
 	}
+	// issue29504: bounds-check panics must report the '[' token's //line.
+	frameAtLbrack := fl.setFramePosAt(e.Lbrack)
 	panicIdx := func(lenEx ir.Expr) []ir.Stmt {
+		inject := func(stmts []ir.Stmt) []ir.Stmt {
+			if frameAtLbrack == nil || len(stmts) == 0 {
+				return stmts
+			}
+			// Prepend setFramePos into each Then of the top-level If(s).
+			out := make([]ir.Stmt, len(stmts))
+			for i, s := range stmts {
+				iff, ok := s.(*ir.If)
+				if !ok {
+					out[i] = s
+					continue
+				}
+				then, _ := iff.Then.(*ir.Seq)
+				if then == nil {
+					out[i] = s
+					continue
+				}
+				body := append([]ir.Stmt{frameAtLbrack}, then.Stmts...)
+				out[i] = &ir.If{Cond: iff.Cond, Then: &ir.Seq{Stmts: body}, Else: iff.Else}
+			}
+			return out
+		}
 		if idxIsI64 {
-			return fl.panicIfI64IndexOOB(idxI64, lenEx, idxUnsigned)
+			return inject(fl.panicIfI64IndexOOB(idxI64, lenEx, idxUnsigned))
 		}
 		idx64 := &ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}
 		if idxUnsigned {
@@ -618,13 +642,13 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 		if idxUnsigned {
 			fn = "runtime.panicIndexU"
 		}
-		return []ir.Stmt{&ir.If{
+		return inject([]ir.Stmt{&ir.If{
 			Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, lenEx}},
 			Then: &ir.Seq{Stmts: []ir.Stmt{
 				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: fn, Args: []ir.Expr{idx64, lenEx}}},
 				&ir.Unreachable{},
 			}},
-		}}
+		}})
 	}
 	if isString(xt) {
 		// Recoverable panic instead of Wasm string/array OOB trap.
@@ -928,6 +952,10 @@ func (fl *funcLower) sliceExpr(e *ast.SliceExpr, want ir.Type) (ir.Expr, []ir.St
 	}
 	boundV := fl.newVar("sbound", ir.TypeI32)
 	stmts = append(stmts, fl.assignVar(boundV, &ir.Instr{Op: boundOp, Args: []ir.Expr{base}}))
+	// issue29504: slice bound panics report the '[' token's //line.
+	if fr := fl.setFramePosAt(e.Lbrack); fr != nil {
+		stmts = append(stmts, fr)
+	}
 	if !hiExplicit {
 		hi32 = fl.useVar(boundV)
 		// Default hi is len (not cap) for 2-index; for 3-index without hi, also len.

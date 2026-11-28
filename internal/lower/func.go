@@ -33,6 +33,12 @@ type funcLower struct {
 
 	irName string
 
+	// callerGoName is the gc-style function name for pushFrame (e.g.
+	// "main.main", "main.shouldNilPanic"). litSeq numbers nested func
+	// literals as callerGoName.funcN (devirtualization_nil_panics).
+	callerGoName string
+	litSeq       int
+
 	params       []*ir.Var
 	results      []ir.Type
 	namedResults []*ir.Var

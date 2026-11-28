@@ -17,6 +17,8 @@ var publicStubSyms = []string{
 	"runtime.KeepAlive",
 	"runtime.SetFinalizer",
 	"runtime.FuncForPC",
+	"runtime.registerFuncPC",
+	"runtime.ClosFuncPC",
 	"runtime.Caller",
 	"runtime.Callers",
 	"runtime.CallersFrames",
