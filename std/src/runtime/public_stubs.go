@@ -141,17 +141,28 @@ func Callers(skip int, pc []uintptr) int {
 	if len(pc) == 0 {
 		return 0
 	}
+	// Push a synthetic runtime.Callers frame so skip=0 includes it
+	// (inline_callers / gc Callers contract). Pop before return —
+	// avoid defer here so EH/defer machinery is not pulled into every
+	// Callers-using binary.
+	pushFrame("?", 1, "runtime.Callers")
+
 	// Prefer the live callerStack when instrumentation pushed frames.
 	if len(callerStack) > 0 {
 		n := 0
+		// Return-PC convention: callers store pc+1 so FuncForPC(pc-1)
+		// resolves the call site (gc ABI; see inline_callers.go).
 		for i := len(callerStack) - 1 - skip; i >= 0 && n < len(pc); i-- {
-			pc[n] = callerStack[i].pc
+			pc[n] = callerStack[i].pc + 1
 			n++
 		}
+		popFrame()
 		if n > 0 {
 			return n
 		}
+		return 0
 	}
+	popFrame()
 	// Synthetic PCs so CallersFrames can invent placeholder frames
 	// (issue21879 checks Function names, not file:line).
 	n := len(pc)
@@ -175,6 +186,19 @@ func (f *Frames) Next() (frame Frame, more bool) {
 	}
 	pc := f.pcs[f.i]
 	f.i++
+	// Callers returns return-PCs (pc+1); map back like FuncForPC(pc-1).
+	if pc > 1 {
+		if fr := FuncForPC(pc - 1); fr != nil && fr.name != "" {
+			return Frame{
+				PC:       fr.entry,
+				Func:     fr,
+				Function: fr.name,
+				File:     fr.file,
+				Line:     fr.line,
+				Entry:    fr.entry,
+			}, f.i < len(f.pcs)
+		}
+	}
 	if pc > 0 && int(pc) <= len(frameTab) {
 		fr := frameTab[pc-1]
 		if fr.pc != 0 {
