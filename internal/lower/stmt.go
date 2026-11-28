@@ -1843,21 +1843,26 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 			if err != nil {
 				return nil, err
 			}
-			// Recoverable OOB + //line on '[' (issue29504).
-			sv := fl.newVar("sl", st)
-			stmts = append(stmts, fl.assignVar(sv, base))
-			base = fl.useVar(sv)
-			lenV := fl.newVar("slen", ir.TypeI32)
-			stmts = append(stmts,
-				fl.assignVar(lenV, &ir.Instr{Op: ir.OpLen, Args: []ir.Expr{base}}),
-				&ir.If{
-					Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, fl.useVar(lenV)}},
-					Then: &ir.Seq{Stmts: panicThen(&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicIndex", Args: []ir.Expr{
-						&ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}, fl.useVar(lenV),
-					}}})},
-				},
-				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}}},
-			)
+			// Recoverable OOB + //line on '[' only when Caller tracing
+			// (issue29504); otherwise keep the compact direct SliceSet.
+			if fl.pkg != nil && fl.pkg.traceCaller {
+				sv := fl.newVar("sl", st)
+				stmts = append(stmts, fl.assignVar(sv, base))
+				base = fl.useVar(sv)
+				lenV := fl.newVar("slen", ir.TypeI32)
+				stmts = append(stmts,
+					fl.assignVar(lenV, &ir.Instr{Op: ir.OpLen, Args: []ir.Expr{base}}),
+					&ir.If{
+						Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, fl.useVar(lenV)}},
+						Then: &ir.Seq{Stmts: panicThen(&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicIndex", Args: []ir.Expr{
+							&ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}, fl.useVar(lenV),
+						}}})},
+					},
+					&ir.ExprStmt{X: &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}}},
+				)
+				return stmts, nil
+			}
+			stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}}})
 			return stmts, nil
 		}
 		if isArray(xt) || isPtrToArray(xt) {
