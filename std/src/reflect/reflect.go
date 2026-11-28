@@ -566,11 +566,25 @@ func (v Value) String() string {
 
 func (v Value) Bytes() []byte {
 	switch v.Kind() {
-	case Slice, Array:
+	case Slice:
+		if v.Type().Elem().Kind() != Uint8 {
+			panic("reflect: Bytes of non-byte slice/array")
+		}
+		if v.IsNil() {
+			return nil
+		}
+		// Alias the underlying $go.slice.i8 so mutations write through.
+		return runtime.ReflectBytesFromSlice(v.dataWord())
+	case Array:
 		if v.Type().Elem().Kind() != Uint8 {
 			panic("reflect: Bytes of non-byte slice/array")
 		}
 		n := v.Len()
+		if v.CanAddr() {
+			// Addressable [N]byte must share storage (json v2 base64 unmarshal
+			// does copy(dst, b) into Bytes() then expects the array updated).
+			return runtime.ReflectBytesFromArray(v.dataWord(), n)
+		}
 		b := make([]byte, n)
 		for i := 0; i < n; i++ {
 			b[i] = byte(v.Index(i).Uint())
@@ -786,7 +800,15 @@ func (v Value) setSlot(boxed unsafe.Pointer) {
 	case Map, Slice, Pointer, Interface, Chan, Func:
 		// Composites without a box: Set through flagField/flagIndex parents.
 	case Array:
-		// Whole array Set from New().Elem() is not yet wired.
+		// Whole addressable array from New().Elem(): copy elements into the
+		// existing Wasm array (identity is the *T / array ref itself).
+		// json v2 newAddressableValue relies on this for non-addressable
+		// [N]T / [N]byte values passed to Marshal.
+		src := Value{typ: v.typ, data: boxed}
+		n := v.Len()
+		for i := 0; i < n; i++ {
+			v.Index(i).Set(src.Index(i))
+		}
 	}
 }
 
@@ -882,7 +904,34 @@ func (v Value) SetString(x string) {
 	var i any = x
 	v.setSlot(runtime.ReflectData(i))
 }
-func (v Value) SetBytes(x []byte)           {}
+func (v Value) SetBytes(x []byte) {
+	v.mustBeSettable()
+	switch v.Kind() {
+	case Slice:
+		if v.Type().Elem().Kind() != Uint8 {
+			panic("reflect: SetBytes of non-byte slice")
+		}
+		var i any = x
+		v.setSlot(runtime.ReflectData(i))
+	case Array:
+		if v.Type().Elem().Kind() != Uint8 {
+			panic("reflect: SetBytes of non-byte array")
+		}
+		n := v.Len()
+		m := len(x)
+		if m > n {
+			m = n
+		}
+		for i := 0; i < m; i++ {
+			v.Index(i).SetUint(uint64(x[i]))
+		}
+		for i := m; i < n; i++ {
+			v.Index(i).SetUint(0)
+		}
+	default:
+		panic("reflect: SetBytes of non-byte slice/array")
+	}
+}
 func (v Value) SetCap(n int)                {}
 func (v Value) SetLen(n int)                {}
 func (v Value) SetPointer(x unsafe.Pointer) {}

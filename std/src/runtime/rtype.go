@@ -216,6 +216,16 @@ func ReflectNew(t *Rtype) unsafe.Pointer
 // Body-less: desc fills an id→make.slice table.
 func ReflectMakeSlice(t *Rtype, len, cap int) unsafe.Pointer
 
+// ReflectBytesFromArray returns a []byte whose backing store is the $go.bytes
+// array at data (len=cap=n). Mutations write through to the array — required
+// for reflect.Value.Bytes on addressable [N]byte (json v2 binary unmarshal).
+// Body-less: desc fills the IR.
+func ReflectBytesFromArray(data unsafe.Pointer, n int) []byte
+
+// ReflectBytesFromSlice reinterprets a []byte data word as a Go []byte (alias).
+// Body-less: desc fills (ref.cast to $go.slice.i8).
+func ReflectBytesFromSlice(data unsafe.Pointer) []byte
+
 // ReflectSetBoxI32 writes v into a $go.box.i32 data word (New().Elem() scalars).
 func ReflectSetBoxI32(data unsafe.Pointer, v int32)
 

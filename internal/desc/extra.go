@@ -991,6 +991,13 @@ func (g *gen) emitSetIndexFunc(tr *typeRec) string {
 	data := &ir.Var{Name: "data", Typ: anyT}
 	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
 	val := &ir.Var{Name: "v", Typ: anyT}
+
+	// Arrays are bare Wasm array refs — sliceElemIR intentionally returns
+	// empty for them; wire array.set here (json newAddressableValue / Unmarshal).
+	if tr.kind == KindArray {
+		return g.emitArraySetIndexFunc(tr, name, data, idx, val, anyT)
+	}
+
 	elemIR, sliceName := g.sliceElemIR(tr)
 	if sliceName == "" {
 		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
@@ -1004,10 +1011,7 @@ func (g *gen) emitSetIndexFunc(tr *typeRec) string {
 	sv := &ir.Var{Name: "s", Typ: sty}
 	var elemGo types.Type
 	if tr.goType != nil {
-		switch u := tr.goType.Underlying().(type) {
-		case *types.Slice:
-			elemGo = u.Elem()
-		case *types.Array:
+		if u, ok := tr.goType.Underlying().(*types.Slice); ok {
 			elemGo = u.Elem()
 		}
 	}
@@ -1036,6 +1040,71 @@ func (g *gen) emitSetIndexFunc(tr *typeRec) string {
 				},
 			}},
 			&ir.Return{},
+		}},
+	})
+	return name
+}
+
+func (g *gen) emitArraySetIndexFunc(tr *typeRec, name string, data, idx, val *ir.Var, anyT ir.Type) string {
+	arrName := g.arrayIRName(tr)
+	if arrName == "" {
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name: name, Params: []*ir.Var{data, idx, val},
+			Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
+		})
+		return name
+	}
+	aty := &ir.Ref{Named: arrName}
+	av := &ir.Var{Name: "a", Typ: aty}
+	var elemGo types.Type
+	var elemIR ir.Type
+	if tr.goType != nil {
+		if a, ok := tr.goType.Underlying().(*types.Array); ok {
+			elemGo = a.Elem()
+		}
+	}
+	// Storage width for unbox: i8/i16 arrays still take i32 values at array.set.
+	switch arrName {
+	case "$go.bytes", "$go.i16s":
+		elemIR = ir.TypeI32
+	default:
+		if elemGo != nil {
+			if t, err := mapTypeApprox(elemGo); err == nil {
+				elemIR = storageElemApprox(t)
+			}
+		}
+	}
+	var store ir.Expr = &ir.Name{Raw: "v", Var: val}
+	if elemGo != nil {
+		store = g.unboxAnyToField(elemGo, store, elemIR)
+	} else if elemIR != nil {
+		store = g.unboxAnyToField(nil, store, elemIR)
+	}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:   name,
+		Params: []*ir.Var{data, idx, val},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.VarDef{Var: av},
+			&ir.If{
+				Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
+				Else: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.Assign{Lhs: []ir.Dest{{Name: "a", Var: av}}, Rhs: &ir.Instr{
+						Op: ir.OpRefCast, Type: aty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+					}},
+					&ir.ExprStmt{X: &ir.Instr{
+						Op:   ir.OpArraySet,
+						Type: aty,
+						Args: []ir.Expr{
+							&ir.Name{Raw: "a", Var: av},
+							&ir.Name{Raw: "i", Var: idx},
+							store,
+						},
+					}},
+					&ir.Return{},
+				}},
+			},
+			&ir.Unreachable{},
 		}},
 	})
 	return name
