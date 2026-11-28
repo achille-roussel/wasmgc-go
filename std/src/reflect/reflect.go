@@ -614,7 +614,18 @@ func (v Value) UnsafePointer() unsafe.Pointer {
 }
 
 func (v Value) Pointer() uintptr {
-	panic("reflect: Value.Pointer is not supported on wasmgc (no integer address)")
+	switch v.Kind() {
+	case Func:
+		if pc := runtime.ClosFuncPC(v.dataWord()); pc != 0 {
+			return pc
+		}
+		panic("reflect: Value.Pointer is not supported on wasmgc (no integer address)")
+	case Pointer, UnsafePointer, Map, Chan, Slice:
+		// Wasm GC has no integer address for heap objects.
+		panic("reflect: Value.Pointer is not supported on wasmgc (no integer address)")
+	default:
+		panic("reflect: call of Value.Pointer on " + v.Kind().String())
+	}
 }
 
 func (v Value) MapRange() *MapIter {
@@ -1092,6 +1103,36 @@ func MakeFunc(typ Type, fn func(args []Value) (results []Value)) Value {
 	r := asRtype(typ)
 	impl := &makeFuncImpl{typ: r, fn: fn}
 	return Value{typ: r, data: unsafe.Pointer(impl), flag: flagMakeFunc}
+}
+
+// makeFuncCallAny is the Go body behind $go.makefunc.any0 trampolines
+// (issue39541 func() interface{}; issue28748 func() error).
+func makeFuncCallAny(impl *makeFuncImpl) any {
+	if impl == nil || impl.fn == nil {
+		return nil
+	}
+	outs := impl.fn(nil)
+	nout := 0
+	if impl.typ != nil && impl.typ.rt != nil {
+		nout = runtime.ReflectFuncNumOut(runtime.ReflectExtra(impl.typ.rt))
+	}
+	// rtype.NumOut is still a stub (0); prefer ReflectFuncNumOut when Extra
+	// is populated, else accept len(outs) and still reject invalid Values.
+	if nout > 0 && len(outs) != nout {
+		panic("reflect: wrong return count from function created by MakeFunc")
+	}
+	if len(outs) == 0 {
+		if nout > 0 {
+			panic("reflect: wrong return count from function created by MakeFunc")
+		}
+		return nil
+	}
+	if !outs[0].IsValid() {
+		// Zero Value in results — match gc MakeFunc Call panic prefix
+		// (issue28748).
+		panic("reflect: function created by MakeFunc using Value as type for result 0")
+	}
+	return outs[0].Interface()
 }
 
 func (v Value) SetMapIndex(key, elem Value) {

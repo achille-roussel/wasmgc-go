@@ -32,6 +32,10 @@ type pkgLower struct {
 	// traceCaller is set when this package references runtime.Caller /
 	// Callers / FuncForPC. Function prologues then push/pop synthetic frames.
 	traceCaller bool
+	// needFuncPC is set when this package calls reflect.Value.Pointer.
+	// Only then do top-level func values use $go.clos.named + registerFuncPC
+	// (issue58300); gating keeps fmt hello/float under size budgets.
+	needFuncPC bool
 }
 
 func (l *pkgLower) lower() error {
@@ -42,10 +46,15 @@ func (l *pkgLower) lower() error {
 		l.globalCellElem = map[types.Object]ir.Type{}
 	}
 	l.traceCaller = packageUsesCaller(l.info, l.files)
+	l.needFuncPC = packageUsesValuePointer(l.info, l.files)
 	// Runtime stubs define pushFrame/Caller; instrumenting them would
 	// clearRecoverOk inside pushFrame and break deferred recover().
 	if l.pkg != nil && l.pkg.Path() == "runtime" {
 		l.traceCaller = false
+	}
+	// reflect defines Value.Pointer itself; do not force named clos there.
+	if l.pkg != nil && l.pkg.Path() == "reflect" {
+		l.needFuncPC = false
 	}
 	addrTaken := l.collectAddrTakenGlobals()
 
@@ -1307,6 +1316,45 @@ func isCallerFrameHelper(irName string) bool {
 	switch irName {
 	case "runtime.pushFrame", "runtime.popFrame", "runtime.setFramePos", "runtime.setFrameLine":
 		return true
+	}
+	return false
+}
+
+// packageUsesValuePointer reports whether any file calls reflect.Value.Pointer
+// (issue58300 FuncForPC(ValueOf(fn).Pointer()) name recovery).
+func packageUsesValuePointer(info *types.Info, files []*ast.File) bool {
+	if info == nil {
+		return false
+	}
+	for _, f := range files {
+		found := false
+		ast.Inspect(f, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			obj := info.Uses[sel.Sel]
+			if obj == nil || obj.Pkg() == nil || obj.Pkg().Path() != "reflect" {
+				return true
+			}
+			if obj.Name() != "Pointer" {
+				return true
+			}
+			// Method Value.Pointer (recv) — not a package-level func.
+			if fn, ok := obj.(*types.Func); ok {
+				if sig, _ := fn.Type().(*types.Signature); sig != nil && sig.Recv() != nil {
+					found = true
+					return false
+				}
+			}
+			return true
+		})
+		if found {
+			return true
+		}
 	}
 	return false
 }

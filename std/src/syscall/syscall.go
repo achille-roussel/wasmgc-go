@@ -104,6 +104,21 @@ func Getgid() int  { return 0 }
 func Geteuid() int { return 0 }
 func Getegid() int { return 0 }
 
+// Signal is a placeholder for unix signals (js has no real signals).
+type Signal int
+
+func (s Signal) String() string { return "signal" }
+func (s Signal) Signal()        {}
+
+// SIGCHLD is enough for GOROOT sigchld.go (Kill is a no-op on wasmgc).
+const SIGCHLD Signal = 17
+
+// Kill is a no-op stub: wasmgc has no process signals.
+func Kill(pid int, sig Signal) error {
+	_, _ = pid, sig
+	return nil
+}
+
 func BytePtrFromString(s string) (*byte, error) {
 	a := make([]byte, len(s)+1)
 	copy(a, s)

@@ -198,6 +198,7 @@ func (g *gen) fillReflectHelpers() error {
 	if err := g.fillReflectMakeFuncHelpers(); err != nil {
 		return err
 	}
+	g.fillClosFuncPC()
 	return nil
 }
 

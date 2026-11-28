@@ -453,9 +453,14 @@ func (fe *funcEmitter) emitDispatch(r *ir.Dispatch) error {
 	fe.labels = append(fe.labels, r.Name)
 	fe.enc.Loop(wasm.BlockEmpty())
 	// Arms as blocks so each can br out or set state and br back.
+	// Push "" placeholders for each arm block so findLabel depths count
+	// them (same as emitSwitch). Without this, br $dispatch.loop from a
+	// nested switch/if inside an early arm resolves to depth 0 and exits
+	// an arm wrapper instead of continuing the loop (issue75569).
 	n := len(r.Arms)
 	for i := 0; i < n; i++ {
 		fe.enc.Block(wasm.BlockEmpty())
+		fe.labels = append(fe.labels, "")
 	}
 	if r.State == nil {
 		return fmt.Errorf("dispatch without state var")
@@ -472,6 +477,7 @@ func (fe *funcEmitter) emitDispatch(r *ir.Dispatch) error {
 	fe.enc.BrTable(labels, uint32(n-1))
 	for i := 0; i < n; i++ {
 		fe.enc.End()
+		fe.labels = fe.labels[:len(fe.labels)-1]
 		if r.Arms[i] != nil {
 			if err := fe.emitRegion(r.Arms[i]); err != nil {
 				return err

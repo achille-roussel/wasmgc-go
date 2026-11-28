@@ -264,6 +264,10 @@
       "tier": "rewrite",
       "notes": "M9: Args from host getArgc/getArg; Write returns PathError/ENOSYS; stdio via syscall"
     },
+    "os/exec": {
+      "tier": "rewrite",
+      "notes": "Stub Command/CombinedOutput; no process spawn (const7 GOOS=js early-out)"
+    },
     "unique": {
       "tier": "rewrite",
       "notes": "Stub Make/Handle without upstream unsafe canon maps; enough for issue68415"

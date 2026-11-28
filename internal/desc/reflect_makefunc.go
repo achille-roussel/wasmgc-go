@@ -15,12 +15,62 @@ const (
 	makeFuncWrapBool0 = "$go.makefunc.bool0"
 	makeFuncClosIIB   = "$go.clos.makefunc.iintbool"
 	makeFuncWrapIIB   = "$go.makefunc.iintbool"
+	makeFuncClosPtrI  = "$go.clos.makefunc.ptrint"
+	makeFuncWrapPtrI  = "$go.makefunc.ptrint"
+	makeFuncClosAny0  = "$go.clos.makefunc.any0"
+	makeFuncWrapAny0  = "$go.makefunc.any0"
 	makeFuncImplTy   = "$go.struct.reflect.makeFuncImpl"
 	makeFuncValueSlice = "$go.slice.go.struct.reflect.Value"
 	makeFuncValueArr   = "$go.array.go.struct.reflect.Value"
 	makeFuncValueTy    = "$go.struct.reflect.Value"
 	makeFuncCbFuncTy   = "$go.func.makefunc.cb" // (clos, []Value) []Value
 )
+
+const closNamedTy = "$go.clos.named"
+
+// fillClosFuncPC implements runtime.ClosFuncPC: cast clos to $go.clos.named
+// and return its pc field (issue58300). Returns 0 when the named type is
+// absent or the value is not a named top-level func clos.
+func (g *gen) fillClosFuncPC() {
+	name := "runtime.ClosFuncPC"
+	if g.mod.LookupFunc(name) == nil {
+		return
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	clos := &ir.Var{Name: "clos", Typ: anyT}
+	zero := &ir.Const{Op: ir.OpI32Const, I64: 0}
+	if g.mod.LookupType(closNamedTy) == nil {
+		g.replaceBody(name, []*ir.Var{clos}, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Return{Results: []ir.Expr{zero}},
+		}})
+		return
+	}
+	namedT := &ir.Ref{Null: true, Named: closNamedTy}
+	n := &ir.Var{Name: "n", Typ: namedT}
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: n},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "clos", Var: clos}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{zero}}}},
+		},
+		// ref.test / cast: if not named clos, return 0.
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefTest, Type: namedT, Args: []ir.Expr{&ir.Name{Raw: "clos", Var: clos}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Assign{Lhs: []ir.Dest{{Name: "n", Var: n}}, Rhs: &ir.Instr{
+					Op: ir.OpRefCast, Type: namedT,
+					Args: []ir.Expr{&ir.Name{Raw: "clos", Var: clos}},
+				}},
+				&ir.Return{Results: []ir.Expr{&ir.Instr{
+					Op: ir.OpStructGet, Type: namedT, Field: "pc",
+					Args: []ir.Expr{&ir.Name{Raw: "n", Var: n}},
+				}}},
+			}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{zero}}}},
+		},
+	}}
+	g.replaceBody(name, []*ir.Var{clos}, []ir.Type{ir.TypeI32}, body)
+}
 
 // fillReflectMakeFuncHelpers implements runtime.ReflectMakeFuncClos so
 // MakeFunc(...).Interface().(func…) yields a real $go.clos trampoline.
@@ -47,6 +97,8 @@ func (g *gen) fillReflectMakeFuncHelpers() error {
 	g.ensureMakeFuncUFunc0Trampoline()
 	g.ensureMakeFuncBool0Trampoline()
 	g.ensureMakeFuncIIBTrampoline()
+	g.ensureMakeFuncPtrIntTrampoline()
+	g.ensureMakeFuncAny0Trampoline()
 
 	typeTy := &ir.Ref{Null: true, Named: "$go.type"}
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
@@ -55,7 +107,7 @@ func (g *gen) fillReflectMakeFuncHelpers() error {
 	idV := &ir.Var{Name: "id", Typ: ir.TypeI32}
 	nullA := &ir.Instr{Op: ir.OpRefNull, Type: anyT}
 
-	var voidIDs, uf0IDs, bool0IDs, iibIDs []int32
+	var voidIDs, uf0IDs, bool0IDs, iibIDs, ptrIntIDs, any0IDs []int32
 	for _, tr := range g.types {
 		if tr == nil || tr.id < 0 || tr.kind != KindFunc || tr.goType == nil {
 			continue
@@ -69,10 +121,16 @@ func (g *gen) fillReflectMakeFuncHelpers() error {
 			voidIDs = append(voidIDs, tr.id)
 		case sig.Params().Len() == 0 && sig.Results().Len() == 1 && isBasicKind(sig.Results().At(0).Type(), types.Bool):
 			bool0IDs = append(bool0IDs, tr.id)
+		case sig.Params().Len() == 0 && sig.Results().Len() == 1 && isIfaceResult(sig.Results().At(0).Type()):
+			// func() interface{} (issue39541) and func() error (issue28748)
+			any0IDs = append(any0IDs, tr.id)
 		case sig.Params().Len() == 1 && sig.Results().Len() == 0:
-			p0, ok := sig.Params().At(0).Type().Underlying().(*types.Signature)
-			if ok && p0.Params().Len() == 0 && p0.Results().Len() == 0 {
+			p0t := sig.Params().At(0).Type().Underlying()
+			if p0, ok := p0t.(*types.Signature); ok && p0.Params().Len() == 0 && p0.Results().Len() == 0 {
 				uf0IDs = append(uf0IDs, tr.id)
+			} else if pt, ok := p0t.(*types.Pointer); ok && isBasicKind(pt.Elem(), types.Int) {
+				// issue25897a: MakeFunc(func(*int)).Interface().(func(*int))
+				ptrIntIDs = append(ptrIntIDs, tr.id)
 			}
 		case sig.Params().Len() == 2 && sig.Results().Len() == 1 &&
 			isBasicKind(sig.Params().At(0).Type(), types.Int) &&
@@ -115,6 +173,8 @@ func (g *gen) fillReflectMakeFuncHelpers() error {
 	}
 	prependIDs(iibIDs, makeFuncClosIIB, makeFuncWrapIIB)
 	prependIDs(bool0IDs, makeFuncClosBool0, makeFuncWrapBool0)
+	prependIDs(any0IDs, makeFuncClosAny0, makeFuncWrapAny0)
+	prependIDs(ptrIntIDs, makeFuncClosPtrI, makeFuncWrapPtrI)
 	prependIDs(uf0IDs, makeFuncClosUF0, makeFuncWrapUF0)
 	prependIDs(voidIDs, makeFuncClosVoid, makeFuncWrapVoid)
 
@@ -218,6 +278,56 @@ func isBasicKind(t types.Type, k types.BasicKind) bool {
 	return ok && b.Kind() == k
 }
 
+func isIfaceResult(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Interface)
+	return ok
+}
+
+func (g *gen) ensureMakeFuncAny0Trampoline() {
+	g.ensureClosBase()
+	if g.mod.LookupType(makeFuncClosAny0) == nil {
+		g.mod.InternType(&ir.TypeDef{
+			Name:  makeFuncClosAny0,
+			Kind:  ir.TypeStruct,
+			Super: "$go.clos",
+			Fields: []ir.Field{
+				{Name: "fn", Type: &ir.Ref{Null: true, Heap: ir.HeapFunc}},
+				{Name: "impl", Type: &ir.Ref{Null: true, Named: makeFuncImplTy}},
+			},
+		})
+	}
+	if g.mod.LookupFunc(makeFuncWrapAny0) != nil {
+		return
+	}
+	// Delegate to reflect.makeFuncCallAny so we reuse Value.Interface.
+	closParam := &ir.Var{Name: "clos", Typ: &ir.Ref{Named: "$go.clos"}}
+	typed := &ir.Var{Name: "typed", Typ: &ir.Ref{Named: makeFuncClosAny0}}
+	implV := &ir.Var{Name: "impl", Typ: &ir.Ref{Null: true, Named: makeFuncImplTy}}
+	ifaceTy := &ir.Ref{Null: true, Named: "$go.iface"}
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: typed},
+		&ir.VarDef{Var: implV},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "typed", Var: typed}}, Rhs: &ir.Instr{
+			Op: ir.OpRefCast, Type: &ir.Ref{Named: makeFuncClosAny0},
+			Args: []ir.Expr{&ir.Name{Raw: closParam.Name, Var: closParam}},
+		}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "impl", Var: implV}}, Rhs: &ir.Instr{
+			Op: ir.OpStructGet, Type: &ir.Ref{Named: makeFuncClosAny0}, Field: "impl",
+			Args: []ir.Expr{&ir.Name{Raw: "typed", Var: typed}},
+		}},
+		&ir.Return{Results: []ir.Expr{&ir.Instr{
+			Op: ir.OpCall, Func: "reflect.makeFuncCallAny",
+			Args: []ir.Expr{&ir.Name{Raw: "impl", Var: implV}},
+		}}},
+	}}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:    makeFuncWrapAny0,
+		Params:  []*ir.Var{closParam},
+		Results: []ir.Type{ifaceTy},
+		Body:    body,
+	})
+}
+
 func (g *gen) ensureMakeFuncBool0Trampoline() {
 	g.ensureClosBase()
 	if g.mod.LookupType(makeFuncClosBool0) == nil {
@@ -268,6 +378,42 @@ func (g *gen) ensureMakeFuncIIBTrampoline() {
 		Name:    makeFuncWrapIIB,
 		Params:  []*ir.Var{closParam, iParam, jParam},
 		Results: []ir.Type{ir.TypeI32},
+		Body:    body,
+	})
+}
+
+func (g *gen) ensureMakeFuncPtrIntTrampoline() {
+	g.ensureClosBase()
+	ptrTy := &ir.Ref{Null: true, Named: "$go.ptr.i32"}
+	if g.mod.LookupType("$go.ptr.i32") == nil {
+		g.mod.InternType(&ir.TypeDef{
+			Name:   "$go.ptr.i32",
+			Kind:   ir.TypeStruct,
+			Super:  "$go.object",
+			Fields: []ir.Field{{Name: "val", Type: ir.TypeI32, Mut: true}},
+		})
+	}
+	if g.mod.LookupType(makeFuncClosPtrI) == nil {
+		g.mod.InternType(&ir.TypeDef{
+			Name:  makeFuncClosPtrI,
+			Kind:  ir.TypeStruct,
+			Super: "$go.clos",
+			Fields: []ir.Field{
+				{Name: "fn", Type: &ir.Ref{Null: true, Heap: ir.HeapFunc}},
+				{Name: "impl", Type: &ir.Ref{Null: true, Named: makeFuncImplTy}},
+			},
+		})
+	}
+	if g.mod.LookupFunc(makeFuncWrapPtrI) != nil {
+		return
+	}
+	closParam := &ir.Var{Name: "clos", Typ: &ir.Ref{Named: "$go.clos"}}
+	argParam := &ir.Var{Name: "arg", Typ: ptrTy}
+	body := g.makeFuncCallBody(closParam, argParam)
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:    makeFuncWrapPtrI,
+		Params:  []*ir.Var{closParam, argParam},
+		Results: nil,
 		Body:    body,
 	})
 }

@@ -16,6 +16,24 @@ func KeepAlive(x any) {}
 
 func SetFinalizer(obj any, finalizer any) {}
 
+// registerFuncPC records a synthetic PC→name mapping for reflect.Value.Pointer
+// on named function values (issue58300). Does not touch callerStack.
+func registerFuncPC(name string) uintptr {
+	// nextPC may still be 0 if runtime.init.0 was DCE'd (reflect-heavy
+	// modules sometimes schedule reflect.init without runtime.init).
+	if nextPC == 0 {
+		nextPC = 1
+	}
+	pc := nextPC
+	nextPC++
+	fr := callerFrame{pc: pc, file: "?", line: 1, name: name}
+	for int(pc) > len(frameTab) {
+		frameTab = append(frameTab, callerFrame{})
+	}
+	frameTab[pc-1] = fr
+	return pc
+}
+
 func FuncForPC(pc uintptr) *Func {
 	if pc == 0 {
 		return nil
@@ -89,6 +107,9 @@ var (
 
 // pushFrame records a Go frame. Emitted by lower when the package uses Caller.
 func pushFrame(file string, line int, name string) {
+	if nextPC == 0 {
+		nextPC = 1
+	}
 	pc := nextPC
 	nextPC++
 	fr := callerFrame{pc: pc, file: file, line: line, name: name}

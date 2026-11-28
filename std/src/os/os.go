@@ -127,6 +127,23 @@ func Write(name string, data []byte, perm FileMode) error {
 	return &PathError{Op: "write", Path: name, Err: syscall.ENOSYS}
 }
 
+// WriteFile writes data to the named file. Same ENOSYS stub as Write; enough
+// for GOOS=js early-return tests that only need the symbol to typecheck
+// (const7.go).
+func WriteFile(name string, data []byte, perm FileMode) error {
+	return Write(name, data, perm)
+}
+
+// Remove removes the named file. Stub: no host FS.
+func Remove(name string) error {
+	return &PathError{Op: "remove", Path: name, Err: syscall.ENOSYS}
+}
+
+// RemoveAll removes path and any children. Stub: no host FS.
+func RemoveAll(path string) error {
+	return &PathError{Op: "removeall", Path: path, Err: syscall.ENOSYS}
+}
+
 // Open opens the named file for reading. v1 has no host filesystem.
 func Open(name string) (*File, error) {
 	return nil, &PathError{Op: "open", Path: name, Err: syscall.ENOENT}
