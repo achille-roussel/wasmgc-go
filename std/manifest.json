@@ -264,6 +264,10 @@
       "tier": "rewrite",
       "notes": "M9: Args from host getArgc/getArg; Write returns PathError/ENOSYS; stdio via syscall"
     },
+    "unique": {
+      "tier": "rewrite",
+      "notes": "Stub Make/Handle without upstream unsafe canon maps; enough for issue68415"
+    },
     "testing": {
       "tier": "rewrite",
       "notes": "M10: minimal T/M/MainStart for wasmgc-go test; no testdeps/fuzz"
@@ -315,10 +319,6 @@
     },
     "runtime/cgo": {
       "tier": "out"
-    },
-    "unique": {
-      "tier": "out",
-      "notes": "clone walks by uintptr offset"
     },
     "C": {
       "tier": "out"

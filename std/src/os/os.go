@@ -132,6 +132,32 @@ func Open(name string) (*File, error) {
 	return nil, &PathError{Op: "open", Path: name, Err: syscall.ENOENT}
 }
 
+// DevNull is the null device name (/dev/null on unix-shaped wasmgc).
+const DevNull = "/dev/null"
+
+// Flags for OpenFile (subset of upstream).
+const (
+	O_RDONLY = 0
+	O_WRONLY = 1
+	O_RDWR   = 2
+	O_APPEND = 1 << 10
+	O_CREATE = 1 << 6
+	O_EXCL   = 1 << 7
+	O_TRUNC  = 1 << 9
+)
+
+// OpenFile opens the named file with the given flags. Host FS is not
+// available; /dev/null (DevNull) opens a discard sink so GOROOT tests that
+// only need a writable null device (issue68525) can run.
+func OpenFile(name string, flag int, perm FileMode) (*File, error) {
+	_ = flag
+	_ = perm
+	if name == DevNull {
+		return NewFile(3, DevNull), nil
+	}
+	return nil, &PathError{Op: "open", Path: name, Err: syscall.ENOENT}
+}
+
 // Stat returns FileInfo for the named file. Stub: always not found.
 func Stat(name string) (FileInfo, error) {
 	return nil, &PathError{Op: "stat", Path: name, Err: syscall.ENOENT}
