@@ -1051,6 +1051,19 @@ func (v Value) Call(in []Value) []Value {
 		return []Value{ValueOf(f(uint(in[0].Uint()), int16(in[1].Int())))}
 	case func(uint, int8) uint:
 		return []Value{ValueOf(f(uint(in[0].Uint()), int8(in[1].Int())))}
+	case func(func() bool):
+		// issue52788a: Call a concrete func(func() bool) with a MakeFunc
+		// arg. Wrap via Value.Call so we don't need a func() bool Interface
+		// trampoline (MakeFunc Clos only covers func()/func(func()) today).
+		arg := in[0]
+		f(func() bool {
+			outs := arg.Call(nil)
+			if len(outs) == 0 {
+				return false
+			}
+			return outs[0].Bool()
+		})
+		return nil
 	default:
 		// Non-MakeFunc / unsupported signatures: no-op (pre-Call-type-switch
 		// behavior). Keeps fixedbugs/issue52788, issue26335, reflectmethod7
