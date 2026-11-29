@@ -494,6 +494,9 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 	if err := child.preinstallClosureCells(lit.Body); err != nil {
 		return err
 	}
+	if err := child.preinstallAddrTakenCells(lit.Body); err != nil {
+		return err
+	}
 	body, err := child.stmtBlock(lit.Body)
 	if err != nil {
 		return err
@@ -1710,6 +1713,85 @@ func (fl *funcLower) preinstallClosureCells(body *ast.BlockStmt) error {
 			}
 			if err := fl.ensureCaptureCellEarly(obj); err != nil && first == nil {
 				first = err
+			}
+		}
+		return true
+	})
+	return first
+}
+
+// preinstallAddrTakenCells boxes locals whose address is taken (&x) or that
+// are used as the value receiver of a pointer-method call (x.M with *T recv)
+// before statement lowering. That way writeVar updates the cell from the first
+// assignment, and addrOf never needs a site-local plain→cell sync inside a
+// loop (which would wipe *h appends — chan/sieve2 / container/heap).
+func (fl *funcLower) preinstallAddrTakenCells(body *ast.BlockStmt) error {
+	if body == nil {
+		return nil
+	}
+	var first error
+	box := func(obj types.Object) {
+		if obj == nil {
+			return
+		}
+		fl.markAssigned(obj)
+		if err := fl.ensureCaptureCellEarly(obj); err != nil && first == nil {
+			first = err
+		}
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.UnaryExpr:
+			if n.Op != token.AND {
+				return true
+			}
+			x := ast.Expr(n.X)
+			for {
+				if p, ok := x.(*ast.ParenExpr); ok {
+					x = p.X
+					continue
+				}
+				break
+			}
+			if id, ok := x.(*ast.Ident); ok {
+				obj := fl.info.Uses[id]
+				if obj == nil {
+					obj = fl.info.Defs[id]
+				}
+				box(obj)
+			}
+		case *ast.CallExpr:
+			sel, ok := n.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			s := fl.info.Selections[sel]
+			if s == nil || s.Kind() != types.MethodVal {
+				return true
+			}
+			recv := s.Recv()
+			if recv == nil || !isPointer(recv) {
+				return true
+			}
+			xt := fl.typeOf(sel.X)
+			if xt == nil || isPointer(xt) {
+				return true
+			}
+			// Value used as pointer receiver: &sel.X is implied.
+			x := ast.Expr(sel.X)
+			for {
+				if p, ok := x.(*ast.ParenExpr); ok {
+					x = p.X
+					continue
+				}
+				break
+			}
+			if id, ok := x.(*ast.Ident); ok {
+				obj := fl.info.Uses[id]
+				if obj == nil {
+					obj = fl.info.Defs[id]
+				}
+				box(obj)
 			}
 		}
 		return true

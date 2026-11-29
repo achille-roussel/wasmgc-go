@@ -97,15 +97,22 @@ func (fl *funcLower) addrOf(x ast.Expr, want ir.Type) (ir.Expr, []ir.Stmt, error
 			}
 			fl.markAssigned(obj)
 			cv := fl.cells[obj]
-			// Sync plain local → cell (assignments before ensureLocalCell only
-			// updated the local), same as closure capture-by-ref.
+			// Do NOT emit plain→cell sync at this call site. When the first &h
+			// is inside a loop, a site-local sync would re-run every iteration
+			// and wipe cell updates from *h=… (sieve2 / container/heap).
+			// preinstallAddrTakenCells + cellInit cover the preamble; writeVar
+			// keeps cell and plain aligned after that. If the plain was written
+			// without a cell (lazy path), sync once when plainDirty.
 			var stmts []ir.Stmt
-			stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{
-				Op:    ir.OpStructSet,
-				Type:  &ir.Ref{Named: cellName},
-				Field: "v",
-				Args:  []ir.Expr{fl.useVar(cv), fl.useVar(v)},
-			}})
+			if fl.plainDirty[obj] {
+				stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{
+					Op:    ir.OpStructSet,
+					Type:  &ir.Ref{Named: cellName},
+					Field: "v",
+					Args:  []ir.Expr{fl.useVar(cv), fl.useVar(v)},
+				}})
+				delete(fl.plainDirty, obj)
+			}
 			return &ir.Instr{
 				Op:    ir.OpAddr,
 				Args:  []ir.Expr{fl.useVar(cv)},

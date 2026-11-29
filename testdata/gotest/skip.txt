@@ -7,7 +7,6 @@
 
 abi/part_live.go — unsupported: unsafe
 abi/part_live_2.go — unsupported: unsafe
-chan/sieve2.go — output mismatch
 deferfin.go — unsupported: unsafe
 finprofiled.go — output mismatch
 fixedbugs/bug246.go — unsupported: unsafe

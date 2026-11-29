@@ -633,6 +633,9 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	if err := fl.preinstallClosureCells(fd.Body); err != nil {
 		return nil, err
 	}
+	if err := fl.preinstallAddrTakenCells(fd.Body); err != nil {
+		return nil, err
+	}
 
 	body, err := fl.stmtBlock(fd.Body)
 	if err != nil {
