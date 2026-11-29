@@ -396,25 +396,6 @@ func (v Value) Elem() Value {
 		// $go.ptr.ref (cell holds $go.complex*). Structs/arrays use the object
 		// ref itself as *T. Pointer too: ValueOf(&errP).Elem() for var errP *T
 		// must load through the fat pointer (errors.As).
-		if v.flag&flagFatPtr != 0 {
-			switch elem.Kind() {
-			case Map, Slice, Interface, Chan, Func, Pointer, Complex64, Complex128:
-				// Keep the addressable *T / *map slot so Set updates the var.
-				fl |= flagFatPtr
-				return Value{typ: elem, data: v.data, flag: fl}
-			}
-			// **int → *int (flagFatPtr) → int: load the *int from the slot,
-			// then present its pointee (json string-option PointerC).
-			ptr := runtime.ReflectFatPtrGet(v.data)
-			if ptr == nil {
-				return Value{}
-			}
-			switch elem.Kind() {
-			case Struct, Array:
-				return Value{typ: elem, data: ptr, flag: fl}
-			}
-			return Value{typ: elem, data: ptr, flag: fl}
-		}
 		switch elem.Kind() {
 		case Map, Slice, Interface, Chan, Func, Pointer, Complex64, Complex128:
 			fl |= flagFatPtr
