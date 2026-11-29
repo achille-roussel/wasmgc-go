@@ -1038,6 +1038,27 @@ func (fl *funcLower) builtinNew(e *ast.CallExpr, want ir.Type) (ir.Expr, []ir.St
 		if a, ok := types.Unalias(p.Elem()).Underlying().(*types.Array); ok {
 			in.I32 = int32(a.Len())
 		}
+		elemTy := p.Elem()
+		elemIR, err := fl.mapType(elemTy)
+		if err != nil {
+			return nil, nil, fl.errorf(e, "%v", err)
+		}
+		// Prefer Go's real zero when Wasm null/default is wrong (string,
+		// complex, [N]string, nested structs). *Struct/*[N]T share the object
+		// ref with T, so the zero value is the pointer. Fat *T still needs a
+		// box from expandNew, then a store of the zero (new(string) → "").
+		if z, ok := fl.goZeroValue(elemTy, elemIR); ok {
+			if isObjectPointer(resTy) {
+				return z, nil, nil
+			}
+			ptrT := fl.newTemp(irt)
+			stmts := []ir.Stmt{fl.assignTemp(ptrT, in)}
+			stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{
+				Op:   ir.OpStore,
+				Args: []ir.Expr{fl.useTemp(ptrT), z},
+			}})
+			return fl.useTemp(ptrT), stmts, nil
+		}
 	}
 	return in, nil, nil
 }

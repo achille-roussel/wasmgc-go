@@ -491,6 +491,9 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		}
 	}
 
+	if err := child.preinstallClosureCells(lit.Body); err != nil {
+		return err
+	}
 	body, err := child.stmtBlock(lit.Body)
 	if err != nil {
 		return err
@@ -1560,6 +1563,235 @@ func (fl *funcLower) markRangeIterVar(obj types.Object) {
 		fl.rangeIterVars = map[types.Object]bool{}
 	}
 	fl.rangeIterVars[obj] = true
+}
+
+// preinstallClosureCells boxes this function's locals that are captured by-ref
+// by any nested func lit, before statement lowering. Assignments like
+// `xe := export.Encoder(out)` then update the cell via writeVar. Without this,
+// a capture discovered only while lowering a conditional `defer` leaves the
+// cell at its preamble zero while later reads (after the if) go through the
+// cell — encoding/json/v2.MarshalEncode nil-dereferences when opts is empty.
+func (fl *funcLower) preinstallClosureCells(body *ast.BlockStmt) error {
+	if body == nil {
+		return nil
+	}
+	fl.premarkIterVarsForCapture(body)
+	bodyDefs := defsOutsideFuncLits(body, fl.info)
+	var first error
+	ast.Inspect(body, func(n ast.Node) bool {
+		lit, ok := n.(*ast.FuncLit)
+		if !ok || lit.Body == nil {
+			return true
+		}
+		for _, obj := range freeVarsLoose(lit.Body, fl.info) {
+			// Only box locals of this function (params already in fl.vars, or
+			// defs in this body outside nested FuncLits). Nested-lit locals are
+			// handled when emitClosBody preinstalls on the child.
+			if fl.vars[obj] == nil && !bodyDefs[obj] {
+				continue
+			}
+			if err := fl.ensureCaptureCellEarly(obj); err != nil && first == nil {
+				first = err
+			}
+		}
+		return true
+	})
+	return first
+}
+
+// defsOutsideFuncLits collects objects defined in body, not entering FuncLit.
+func defsOutsideFuncLits(body *ast.BlockStmt, info *types.Info) map[types.Object]bool {
+	out := map[types.Object]bool{}
+	var walk func(ast.Node)
+	walk = func(n ast.Node) {
+		if n == nil {
+			return
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return
+		}
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if n.Tok == token.DEFINE {
+				for _, lhs := range n.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						if obj := info.Defs[id]; obj != nil {
+							out[obj] = true
+						}
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for _, name := range n.Names {
+				if obj := info.Defs[name]; obj != nil {
+					out[obj] = true
+				}
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.DEFINE {
+				if id, ok := n.Key.(*ast.Ident); ok {
+					if obj := info.Defs[id]; obj != nil {
+						out[obj] = true
+					}
+				}
+				if id, ok := n.Value.(*ast.Ident); ok {
+					if obj := info.Defs[id]; obj != nil {
+						out[obj] = true
+					}
+				}
+			}
+		}
+		for _, c := range childrenOf(n) {
+			walk(c)
+		}
+	}
+	for _, s := range body.List {
+		walk(s)
+	}
+	return out
+}
+
+// childrenOf returns direct AST children; used to skip FuncLit interiors.
+func childrenOf(n ast.Node) []ast.Node {
+	var out []ast.Node
+	ast.Inspect(n, func(c ast.Node) bool {
+		if c == nil || c == n {
+			return true
+		}
+		out = append(out, c)
+		return false // only direct children
+	})
+	return out
+}
+
+// premarkIterVarsForCapture marks for/range DEFINE iteration vars (and
+// unassigned body locals) so preinstallClosureCells does not cell-box them.
+func (fl *funcLower) premarkIterVarsForCapture(body *ast.BlockStmt) {
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.RangeStmt:
+			if s.Tok == token.DEFINE {
+				if id, ok := s.Key.(*ast.Ident); ok {
+					if obj := fl.info.Defs[id]; obj != nil {
+						fl.markRangeIterVar(obj)
+					}
+				}
+				if id, ok := s.Value.(*ast.Ident); ok {
+					if obj := fl.info.Defs[id]; obj != nil {
+						fl.markRangeIterVar(obj)
+					}
+				}
+			}
+			fl.markForBodyIterVars(s.Body)
+		case *ast.ForStmt:
+			fl.markForBodyIterVars(s.Body)
+		}
+		return true
+	})
+}
+
+// freeVarsLoose lists variables used in body but not declared there, excluding
+// package-level names. Unlike freeVars, it does not require the outer fl.vars
+// map — used before body locals are defineLocal'd.
+func freeVarsLoose(body *ast.BlockStmt, info *types.Info) []types.Object {
+	declared := map[types.Object]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if n.Tok == token.DEFINE {
+				for _, lhs := range n.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						if obj := info.Defs[id]; obj != nil {
+							declared[obj] = true
+						}
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for _, name := range n.Names {
+				if obj := info.Defs[name]; obj != nil {
+					declared[obj] = true
+				}
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.DEFINE {
+				if id, ok := n.Key.(*ast.Ident); ok {
+					if obj := info.Defs[id]; obj != nil {
+						declared[obj] = true
+					}
+				}
+				if id, ok := n.Value.(*ast.Ident); ok {
+					if obj := info.Defs[id]; obj != nil {
+						declared[obj] = true
+					}
+				}
+			}
+		}
+		return true
+	})
+	seen := map[types.Object]bool{}
+	var out []types.Object
+	ast.Inspect(body, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		obj := info.Uses[id]
+		if obj == nil || declared[obj] || seen[obj] {
+			return true
+		}
+		v, ok := obj.(*types.Var)
+		if !ok {
+			return true
+		}
+		if v.Pkg() != nil && v.Parent() == v.Pkg().Scope() {
+			return true
+		}
+		seen[obj] = true
+		out = append(out, obj)
+		return true
+	})
+	return out
+}
+
+func (fl *funcLower) ensureCaptureCellEarly(obj types.Object) error {
+	if obj == nil || fl.rangeIterVars[obj] {
+		return nil
+	}
+	if !fl.pkg.varNeedsCell(obj) {
+		return nil
+	}
+	v, ok := obj.(*types.Var)
+	if !ok {
+		return nil
+	}
+	if v.Pkg() != nil && v.Parent() == v.Pkg().Scope() {
+		return nil
+	}
+	if fl.vars[obj] == nil {
+		objTy := obj.Type()
+		if len(fl.pkg.subst) > 0 {
+			objTy = fl.pkg.subst.Apply(objTy)
+		}
+		ty, err := fl.mapType(objTy)
+		if err != nil {
+			return err
+		}
+		name := obj.Name()
+		base := name
+		for i := 0; fl.nameTaken(name); i++ {
+			name = base + strconv.Itoa(i+1)
+		}
+		irv := &ir.Var{Name: name, Typ: ty}
+		fl.vars[obj] = irv
+		fl.extraLocals = append(fl.extraLocals, irv)
+	}
+	elem := fl.vars[obj].Typ
+	cell, err := fl.pkg.ensureCellType(elem)
+	if err != nil {
+		return err
+	}
+	return fl.ensureLocalCell(obj, cell, elem)
 }
 
 // markForBodyIterVars marks for-loop body declarations that closures should
