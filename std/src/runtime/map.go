@@ -445,11 +445,17 @@ func hashFloat64(key any, seed uint32) (uint32, bool) {
 }
 
 func hashString(key any, seed uint32) (uint32, bool) {
-	x, ok := key.(string)
-	if !ok {
+	if x, ok := key.(string); ok {
+		return strhash(x, seed), true
+	}
+	// Named string types (json stringKind map keys) fail key.(string) but
+	// still carry string data — hash by kind so MapIndex does not fall through
+	// to iface.eq's bare ref.cast $go.string (Zero may box).
+	t := ReflectType(key)
+	if t == nil || t.Kind() != 24 { // reflect.String
 		return 0, false
 	}
-	return strhash(x, seed), true
+	return strhash(ReflectString(ReflectData(key)), seed), true
 }
 
 func hashComplex64(key any, seed uint32) (uint32, bool) {

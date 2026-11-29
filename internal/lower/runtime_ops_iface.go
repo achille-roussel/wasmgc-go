@@ -630,7 +630,18 @@ func (rt *runtimeLower) unboxTo(dst ir.Type, data ir.Expr) ([]ir.Stmt, ir.Expr) 
 			// (ValueOf(&x)). Normalize boxes to fat pointers.
 			return rt.unboxPtrFromBoxOrFat(r, data)
 		}
-		if r.Named == "$go.string" || strings.HasPrefix(r.Named, "$go.struct.") ||
+		if r.Named == "$go.string" {
+			// Named-string iface data may be $go.box.string (Zero/New) or bare
+			// $go.string — ReflectString accepts both (json stringKind maps).
+			if rt.mod.LookupFunc("runtime.ReflectString") != nil {
+				return nil, &ir.Instr{
+					Op: ir.OpCall, Func: "runtime.ReflectString", Type: dst,
+					Args: []ir.Expr{data},
+				}
+			}
+			return nil, &ir.Instr{Op: ir.OpRefCast, Type: dst, Args: []ir.Expr{data}}
+		}
+		if strings.HasPrefix(r.Named, "$go.struct.") ||
 			strings.HasPrefix(r.Named, "$go.slice.") ||
 			r.Named == "$go.iface" || r.Heap == ir.HeapAny {
 			return nil, &ir.Instr{Op: ir.OpRefCast, Type: dst, Args: []ir.Expr{data}}
@@ -935,16 +946,28 @@ func (rt *runtimeLower) complexDataEq(res, dA, dB *ir.Var, name string, feq ir.O
 }
 
 // stringDataEq compares two iface data words holding $go.string headers.
+// Uses ReflectString so $go.box.string (Zero/New) and bare $go.string both work
+// (json map[stringKind]int Unmarshal / named-string map keys).
 func (rt *runtimeLower) stringDataEq(res, dA, dB *ir.Var) *ir.Seq {
 	st := &ir.Ref{Named: "$go.string"}
 	sa := rt.newVar("sa", st)
 	sb := rt.newVar("sb", st)
 	la := rt.newVar("sla", ir.TypeI32)
 	lb := rt.newVar("slb", ir.TypeI32)
+	// Prefer ReflectString when linked; else bare cast (println size path).
+	unbox := func(dst, src *ir.Var) ir.Stmt {
+		if rt.mod.LookupFunc("runtime.ReflectString") != nil {
+			return assignV(dst, &ir.Instr{
+				Op: ir.OpCall, Func: "runtime.ReflectString", Type: st,
+				Args: []ir.Expr{useV(src)},
+			})
+		}
+		return assignV(dst, &ir.Instr{Op: ir.OpRefCast, Type: st, Args: []ir.Expr{useV(src)}})
+	}
 	seq := &ir.Seq{Stmts: []ir.Stmt{
 		&ir.VarDef{Var: sa}, &ir.VarDef{Var: sb}, &ir.VarDef{Var: la}, &ir.VarDef{Var: lb},
-		assignV(sa, &ir.Instr{Op: ir.OpRefCast, Type: st, Args: []ir.Expr{useV(dA)}}),
-		assignV(sb, &ir.Instr{Op: ir.OpRefCast, Type: st, Args: []ir.Expr{useV(dB)}}),
+		unbox(sa, dA),
+		unbox(sb, dB),
 		assignV(la, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "len", Args: []ir.Expr{useV(sa)}}),
 		assignV(lb, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "len", Args: []ir.Expr{useV(sb)}}),
 	}}
