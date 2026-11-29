@@ -161,6 +161,7 @@ func (g *gen) fillReflectHelpers() error {
 	g.fillReflectStructFieldType()
 	g.fillReflectStructFieldName()
 	g.fillReflectStructFieldTag()
+	g.fillReflectStructFieldAnonymous()
 	g.fillReflectFuncNumIn()
 	g.fillReflectFuncNumOut()
 	g.fillReflectFuncIn()
@@ -676,7 +677,7 @@ func (g *gen) fillReflectCallAddrField() {
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	data := &ir.Var{Name: "data", Typ: anyT}
 	i := &ir.Var{Name: "i", Typ: ir.TypeI32}
-	if g.mod.LookupType("$go.extra.struct") == nil || g.mod.LookupType("$go.fn.addrField") == nil {
+	if !g.needsAddrField() || g.mod.LookupType("$go.extra.struct") == nil || g.mod.LookupType("$go.fn.addrField") == nil {
 		g.replaceBody(name, []*ir.Var{extra, data, i}, []ir.Type{anyT}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpRefNull, Type: anyT}}},
 		}})
@@ -1342,6 +1343,54 @@ func (g *gen) fillReflectStructFieldTag() {
 		&ir.Unreachable{},
 	}}
 	g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{&ir.Ref{Named: "$go.string"}}, body)
+}
+
+func (g *gen) fillReflectStructFieldAnonymous() {
+	name := "runtime.ReflectStructFieldAnonymous"
+	if g.mod.LookupFunc(name) == nil || !emptyBody(g.mod.LookupFunc(name)) {
+		return
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	extra := &ir.Var{Name: "extra", Typ: anyT}
+	i := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	if g.mod.LookupType("$go.extra.struct") == nil {
+		g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}},
+		}})
+		return
+	}
+	exTy := &ir.Ref{Named: "$go.extra.struct"}
+	ex := &ir.Var{Name: "ex", Typ: exTy}
+	bits := &ir.Var{Name: "bits", Typ: ir.TypeI32}
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: ex}, &ir.VarDef{Var: bits},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "extra", Var: extra}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}}}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Assign{Lhs: []ir.Dest{{Name: "ex", Var: ex}}, Rhs: &ir.Instr{
+					Op: ir.OpRefCast, Type: exTy, Args: []ir.Expr{&ir.Name{Raw: "extra", Var: extra}},
+				}},
+				&ir.Assign{Lhs: []ir.Dest{{Name: "bits", Var: bits}}, Rhs: &ir.Instr{
+					Op: ir.OpStructGet, Type: exTy, Field: "anonBits",
+					Args: []ir.Expr{&ir.Name{Raw: "ex", Var: ex}},
+				}},
+				// (anonBits >> i) & 1
+				&ir.Return{Results: []ir.Expr{&ir.Instr{
+					Op: ir.OpI32And,
+					Args: []ir.Expr{
+						&ir.Instr{Op: ir.OpI32ShrU, Args: []ir.Expr{
+							&ir.Name{Raw: "bits", Var: bits},
+							&ir.Name{Raw: "i", Var: i},
+						}},
+						&ir.Const{Op: ir.OpI32Const, I64: 1},
+					},
+				}}},
+			}},
+		},
+		&ir.Unreachable{},
+	}}
+	g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{ir.TypeI32}, body)
 }
 
 func (g *gen) fillReflectSliceElem() {

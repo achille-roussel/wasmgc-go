@@ -396,6 +396,21 @@ func (v Value) Elem() Value {
 		// $go.ptr.ref (cell holds $go.complex*). Structs/arrays use the object
 		// ref itself as *T. Pointer too: ValueOf(&errP).Elem() for var errP *T
 		// must load through the fat pointer (errors.As).
+		if v.flag&flagFatPtr != 0 {
+			switch elem.Kind() {
+			case Map, Slice, Interface, Chan, Func, Pointer, Complex64, Complex128:
+				// Keep the addressable *T / *map slot so Set updates the var.
+				fl |= flagFatPtr
+				return Value{typ: elem, data: v.data, flag: fl}
+			}
+			// **T → *T (flagFatPtr) → T: load the *T from the slot, then
+			// present its pointee (UnmarshalPtrPtr / string-option PointerC).
+			ptr := runtime.ReflectFatPtrGet(v.data)
+			if ptr == nil {
+				return Value{}
+			}
+			return Value{typ: elem, data: ptr, flag: fl}
+		}
 		switch elem.Kind() {
 		case Map, Slice, Interface, Chan, Func, Pointer, Complex64, Complex128:
 			fl |= flagFatPtr
@@ -1731,6 +1746,13 @@ func (t *rtype) Name() string {
 	}
 	if t.rt != nil {
 		n := runtime.ReflectTypeName(t.rt)
+		// Type literals (*T, []T, map[K]V, chan T, func(...), interface{...})
+		// are unnamed — Name() must be "". gc uses this (json v2 indirectType
+		// only unwraps pointers with Name()==""). Defined types keep
+		// "pkg.MyPtr" / "pkg.MySlice" display without a * / [ prefix.
+		if isTypeLiteralDisplay(n) {
+			return ""
+		}
 		// Display names are "pkg.Type" (or "encoding/json.Decoder"); Name is the
 		// final identifier. Unnamed types have an empty display name.
 		if i := lastDot(n); i >= 0 {
@@ -1749,6 +1771,19 @@ func (t *rtype) Name() string {
 		return t.Kind().String()
 	}
 	return ""
+}
+
+// isTypeLiteralDisplay reports String()-style names for unnamed type literals.
+func isTypeLiteralDisplay(n string) bool {
+	if n == "" {
+		return false
+	}
+	switch n[0] {
+	case '*', '[':
+		return true
+	}
+	return len(n) >= 4 && (n[:4] == "map[" || n[:4] == "chan" || n[:4] == "func") ||
+		(len(n) >= 9 && n[:9] == "interface")
 }
 
 func (t *rtype) PkgPath() string {
@@ -1878,10 +1913,11 @@ func (t *rtype) Field(i int) StructField {
 	}
 	extra := runtime.ReflectExtra(t.rt)
 	f := StructField{
-		Name:  runtime.ReflectStructFieldName(extra, i),
-		Type:  wrap(runtime.ReflectStructFieldType(extra, i)),
-		Tag:   StructTag(runtime.ReflectStructFieldTag(extra, i)),
-		Index: []int{i},
+		Name:      runtime.ReflectStructFieldName(extra, i),
+		Type:      wrap(runtime.ReflectStructFieldType(extra, i)),
+		Tag:       StructTag(runtime.ReflectStructFieldTag(extra, i)),
+		Index:     []int{i},
+		Anonymous: runtime.ReflectStructFieldAnonymous(extra, i) != 0,
 	}
 	typeKey := ""
 	if t.rt != nil {
@@ -1892,21 +1928,6 @@ func (t *rtype) Field(i int) StructField {
 		if i := lastDot(typeKey); i >= 0 {
 			f.PkgPath = typeKey[:i]
 		}
-	}
-	// Anonymous fields are named after their type (or the pointed-to type
-	// for *T embeddings). Match without a separate rtype flag (bug177).
-	// Type.Name may be package-qualified ("main.S1"); field Name is bare.
-	if f.Type != nil && f.Name != "" {
-		tn := f.Type.Name()
-		if tn == "" && f.Type.Kind() == Ptr {
-			if e := f.Type.Elem(); e != nil {
-				tn = e.Name()
-			}
-		}
-		if i := lastDot(tn); i >= 0 {
-			tn = tn[i+1:]
-		}
-		f.Anonymous = tn != "" && f.Name == tn
 	}
 	return f
 }

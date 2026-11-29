@@ -184,6 +184,9 @@ func ReflectStructFieldName(extra unsafe.Pointer, i int) string
 // ReflectStructFieldTag calls extra.fieldTag(i) → (*types.Struct).Tag(i).
 func ReflectStructFieldTag(extra unsafe.Pointer, i int) string
 
+// ReflectStructFieldAnonymous returns 1 when field i is embedded (anonBits).
+func ReflectStructFieldAnonymous(extra unsafe.Pointer, i int) int
+
 // ReflectSliceElem reads $go.extra.slice.elem.
 func ReflectSliceElem(extra unsafe.Pointer) *Rtype
 

@@ -24,12 +24,14 @@ func (g *gen) ensureExtraShapes() {
 		Kind:   ir.TypeFunc,
 		Params: []ir.Type{anyT, ir.TypeI32, anyT},
 	})
-	g.mod.InternType(&ir.TypeDef{
-		Name:    "$go.fn.addrField",
-		Kind:    ir.TypeFunc,
-		Params:  []ir.Type{anyT, ir.TypeI32},
-		Results: []ir.Type{anyT},
-	})
+	if g.needsAddrField() {
+		g.mod.InternType(&ir.TypeDef{
+			Name:    "$go.fn.addrField",
+			Kind:    ir.TypeFunc,
+			Params:  []ir.Type{anyT, ir.TypeI32},
+			Results: []ir.Type{anyT},
+		})
+	}
 	g.mod.InternType(&ir.TypeDef{
 		Name:    "$go.fn.index",
 		Kind:    ir.TypeFunc,
@@ -71,14 +73,30 @@ func (g *gen) ensureExtraShapes() {
 		Params:  []ir.Type{ir.TypeI32},
 		Results: []ir.Type{&ir.Ref{Named: "$go.string"}},
 	})
+	// anonBits: bit i set ⇒ field i is embedded (go/types Var.Embedded).
+	// Cheap i32 vs name-heuristic; required for *T embeddings (json AnonymousFields).
 	structExtraFields := []ir.Field{
 		{Name: "numField", Type: ir.TypeI32},
+		{Name: "anonBits", Type: ir.TypeI32},
 		{Name: "getField", Type: &ir.Ref{Named: "$go.fn.getField"}},
 		{Name: "setField", Type: &ir.Ref{Named: "$go.fn.setField"}},
-		{Name: "addrField", Type: &ir.Ref{Named: "$go.fn.addrField"}},
 		{Name: "fieldType", Type: &ir.Ref{Named: "$go.fn.fieldType"}},
 		{Name: "fieldName", Type: &ir.Ref{Named: "$go.fn.fieldName"}},
 		{Name: "fieldTag", Type: &ir.Ref{Named: "$go.fn.fieldTag"}},
+	}
+	// addrField only when Value.Addr / ReflectCallAddrField is live — keeps
+	// fmt float under budget (one ref.func per struct type otherwise).
+	if g.needsAddrField() {
+		structExtraFields = []ir.Field{
+			{Name: "numField", Type: ir.TypeI32},
+			{Name: "anonBits", Type: ir.TypeI32},
+			{Name: "getField", Type: &ir.Ref{Named: "$go.fn.getField"}},
+			{Name: "setField", Type: &ir.Ref{Named: "$go.fn.setField"}},
+			{Name: "addrField", Type: &ir.Ref{Named: "$go.fn.addrField"}},
+			{Name: "fieldType", Type: &ir.Ref{Named: "$go.fn.fieldType"}},
+			{Name: "fieldName", Type: &ir.Ref{Named: "$go.fn.fieldName"}},
+			{Name: "fieldTag", Type: &ir.Ref{Named: "$go.fn.fieldTag"}},
+		}
 	}
 	if td := g.mod.LookupType("$go.extra.struct"); td != nil {
 		td.Fields = structExtraFields
@@ -376,30 +394,81 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 	if g.needsPerTypeSetField() {
 		setFn = g.emitSetFieldFunc(tr, st, wasmName)
 	}
-	addrFn := g.sharedAddrFieldStub()
-	if g.callsFunc("runtime.ReflectCallAddrField") {
-		addrFn = g.emitAddrFieldFunc(tr, st, wasmName)
-	}
 	ftFn := g.emitFieldTypeFunc(tr, fields)
 	fnFn := g.emitFieldNameFunc(tr, fields)
 	tagFn := g.emitFieldTagFunc(tr, st, fields)
+	// Structs with no tags share one empty stub — fmt float/hello never set
+	// struct tags, and per-type empty chains were pure size.
+	if !structHasTags(st, fields) {
+		tagFn = g.sharedEmptyFieldTagStub()
+	}
+	var anonBits int64
+	for i, f := range fields {
+		if i < 32 && f.Embedded() {
+			anonBits |= 1 << uint(i)
+		}
+	}
+	args := []ir.Expr{
+		&ir.Const{Op: ir.OpI32Const, I64: int64(len(fields))},
+		&ir.Const{Op: ir.OpI32Const, I64: anonBits},
+		&ir.Instr{Op: ir.OpRefFunc, Func: getFn},
+		&ir.Instr{Op: ir.OpRefFunc, Func: setFn},
+	}
+	if g.needsAddrField() {
+		addrFn := g.sharedAddrFieldStub()
+		if g.callsFunc("runtime.ReflectCallAddrField") {
+			addrFn = g.emitAddrFieldFunc(tr, st, wasmName)
+		}
+		args = append(args, &ir.Instr{Op: ir.OpRefFunc, Func: addrFn})
+	}
+	args = append(args,
+		&ir.Instr{Op: ir.OpRefFunc, Func: ftFn},
+		&ir.Instr{Op: ir.OpRefFunc, Func: fnFn},
+		&ir.Instr{Op: ir.OpRefFunc, Func: tagFn},
+	)
 	return &ir.Instr{
 		Op:   ir.OpStructNew,
 		Type: &ir.Ref{Named: "$go.extra.struct"},
-		Args: []ir.Expr{
-			&ir.Const{Op: ir.OpI32Const, I64: int64(len(fields))},
-			&ir.Instr{Op: ir.OpRefFunc, Func: getFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: setFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: addrFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: ftFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: fnFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: tagFn},
-		},
+		Args: args,
 	}
 }
 
 func (g *gen) needsPerTypeSetField() bool {
 	return g.callsFunc("runtime.ReflectCallSetField")
+}
+
+func (g *gen) needsAddrField() bool {
+	return g.callsFunc("runtime.ReflectCallAddrField") || g.callsFunc("reflect.Value.Addr")
+}
+
+func structHasTags(st *types.Struct, fields []*types.Var) bool {
+	if st == nil {
+		return false
+	}
+	for i := 0; i < len(fields) && i < st.NumFields(); i++ {
+		if st.Tag(i) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *gen) sharedEmptyFieldTagStub() string {
+	const name = "$go.fieldTag.empty"
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	strTy := &ir.Ref{Named: "$go.string"}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:    name,
+		Params:  []*ir.Var{idx},
+		Results: []ir.Type{strTy},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}},
+		}},
+	})
+	return name
 }
 
 // callsFunc reports whether a function reachable from main.run / init calls name.
