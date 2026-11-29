@@ -11,10 +11,9 @@ chan/sieve2.go — output mismatch
 deferfin.go — unsupported: unsafe
 finprofiled.go — output mismatch
 fixedbugs/bug246.go — unsupported: unsafe
-fixedbugs/bug260.go — output mismatch
+fixedbugs/bug260.go — %p is stable 0x1 placeholder (no integer GC addresses); packing delta test cannot pass
 fixedbugs/bug328.go — unsupported: unsafe
 fixedbugs/issue11256.go — Goexit/Sleep timing deadlock without stack barriers; exposed when time.unitMap DCE shrinks binary
-fixedbugs/issue15281.go — output mismatch
 fixedbugs/issue15329.go — unsupported: unsafe
 fixedbugs/issue15528.go — unsupported: unsafe
 fixedbugs/issue17381.go — unsupported: unsafe
@@ -34,7 +33,7 @@ fixedbugs/issue32477.go — compile error: codegen
 fixedbugs/issue34395.go — timeout
 fixedbugs/issue35027.go — unsupported: unsafe
 fixedbugs/issue35073a.go — unsupported: unsafe
-fixedbugs/issue38093.go — compile error: build: load: typecheck
+fixedbugs/issue38093.go — FuncOf stub: New/Invoke …any typecheck, but JS callbacks not implemented (cb is not a function)
 fixedbugs/issue40917.go — unsupported: unsafe
 fixedbugs/issue45045.go — unsupported: unsafe
 fixedbugs/issue4585.go — runtime error
@@ -61,7 +60,7 @@ stackobj.go — compile error: codegen
 stackobj3.go — compile error: codegen
 strcopy.go — runtime error
 tinyfin.go — output mismatch
-typeparam/chans.go — compile error: codegen finalize method value
+typeparam/chans.go — timeout: hangs ≥45s (channel/select utility suite)
 uintptrescapes3.go — unsupported: unsafe
 unsafe_slice_data.go — unsupported: unsafe
 unsafe_string_data.go — unsupported: unsafe
