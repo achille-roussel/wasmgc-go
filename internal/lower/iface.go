@@ -536,33 +536,14 @@ func (fl *funcLower) ifaceCall(e *ast.CallExpr, fun *ast.SelectorExpr, sel *type
 			sig = s
 		}
 	}
-	var args []ir.Expr
-	args = append(args, recv)
-	for i, a := range e.Args {
-		var want ir.Type
-		var paramTy types.Type
-		if i < sig.Params().Len() {
-			paramTy = sig.Params().At(i).Type()
-			want, _ = fl.mapType(paramTy)
-		}
-		// Interface param: convert.
-		at := fl.typeOf(a)
-		if want != nil && paramTy != nil && isIface(paramTy) && at != nil && !isIface(at) {
-			ex, st, err := fl.convertToIface(a, at, paramTy, typeIface)
-			if err != nil {
-				return nil, nil, err
-			}
-			stmts = append(stmts, st...)
-			args = append(args, ex)
-			continue
-		}
-		ex, st, err := fl.expr(a, want)
-		if err != nil {
-			return nil, nil, err
-		}
-		stmts = append(stmts, st...)
-		args = append(args, ex)
+	// Pack variadic args into the ... slice the same way as direct calls
+	// (ddd.go: i.Sum(2,3,5,7) → Sum(...int) takes one []int, not N i32s).
+	callArgs, astmts, err := fl.lowerArgsWithSig(e, sig)
+	if err != nil {
+		return nil, nil, err
 	}
+	stmts = append(stmts, astmts...)
+	args := append([]ir.Expr{recv}, callArgs...)
 	var res ir.Type
 	if sig.Results().Len() > 0 {
 		var err error

@@ -1301,6 +1301,11 @@ func (fl *funcLower) opAssignAddrOnceGet(lhs ast.Expr, tok token.Token, want ir.
 		if tok == token.ADD_ASSIGN && lhsGo != nil && isString(lhsGo) {
 			return &ir.Instr{Op: ir.OpCall, Func: "runtime.concatstrings", Type: typeString, Args: []ir.Expr{lhsEx, rhsEx}}, nil, nil
 		}
+		if lhsGo != nil && isComplex(lhsGo) &&
+			(tok == token.ADD_ASSIGN || tok == token.SUB_ASSIGN || tok == token.MUL_ASSIGN || tok == token.QUO_ASSIGN) {
+			out, err := fl.complexOpAssign(lhsEx, rhsEx, tok, lhsGo)
+			return out, nil, err
+		}
 		if tok == token.AND_NOT_ASSIGN {
 			if irNumWidth(want) == ir.I64 {
 				ynot := &ir.Instr{Op: ir.OpI64Xor, Args: []ir.Expr{rhsEx, fl.i64const(-1)}}

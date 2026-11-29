@@ -2475,6 +2475,85 @@ func (fl *funcLower) demoteComplex128(x ir.Expr) ir.Expr {
 	}
 }
 
+// complexOpAssign combines already-lowered complex IR for op= (*p *=, a[i] *=,
+// m[k] *=). binaryOpFromAssign would emit i32.mul on $go.complex* refs.
+func (fl *funcLower) complexOpAssign(x, y ir.Expr, tok token.Token, lhsGo types.Type) (ir.Expr, error) {
+	binTok := token.ADD
+	switch tok {
+	case token.ADD_ASSIGN:
+		binTok = token.ADD
+	case token.SUB_ASSIGN:
+		binTok = token.SUB
+	case token.MUL_ASSIGN:
+		binTok = token.MUL
+	case token.QUO_ASSIGN:
+		binTok = token.QUO
+	default:
+		return nil, fmt.Errorf("unsupported complex op-assign %v", tok)
+	}
+	name, elem := complexTypeShape(lhsGo, nil)
+	fl.ensureComplexType(name, elem)
+	cWant := &ir.Ref{Null: true, Named: name}
+	xre := &ir.Instr{Op: ir.OpStructGet, Type: cWant, Field: "real", Args: []ir.Expr{x}}
+	xim := &ir.Instr{Op: ir.OpStructGet, Type: cWant, Field: "imag", Args: []ir.Expr{x}}
+	yre := &ir.Instr{Op: ir.OpStructGet, Type: cWant, Field: "real", Args: []ir.Expr{y}}
+	yim := &ir.Instr{Op: ir.OpStructGet, Type: cWant, Field: "imag", Args: []ir.Expr{y}}
+	add, sub, mul := ir.OpF64Add, ir.OpF64Sub, ir.OpF64Mul
+	if elem == ir.TypeF32 {
+		add, sub, mul = ir.OpF32Add, ir.OpF32Sub, ir.OpF32Mul
+	}
+	switch binTok {
+	case token.ADD:
+		return &ir.Instr{
+			Op: ir.OpStructNew, Type: cWant,
+			Args: []ir.Expr{
+				&ir.Instr{Op: add, Args: []ir.Expr{xre, yre}},
+				&ir.Instr{Op: add, Args: []ir.Expr{xim, yim}},
+			},
+		}, nil
+	case token.SUB:
+		return &ir.Instr{
+			Op: ir.OpStructNew, Type: cWant,
+			Args: []ir.Expr{
+				&ir.Instr{Op: sub, Args: []ir.Expr{xre, yre}},
+				&ir.Instr{Op: sub, Args: []ir.Expr{xim, yim}},
+			},
+		}, nil
+	case token.MUL:
+		ac := &ir.Instr{Op: mul, Args: []ir.Expr{xre, yre}}
+		bd := &ir.Instr{Op: mul, Args: []ir.Expr{xim, yim}}
+		ad := &ir.Instr{Op: mul, Args: []ir.Expr{xre, yim}}
+		bc := &ir.Instr{Op: mul, Args: []ir.Expr{xim, yre}}
+		return &ir.Instr{
+			Op: ir.OpStructNew, Type: cWant,
+			Args: []ir.Expr{
+				&ir.Instr{Op: sub, Args: []ir.Expr{ac, bd}},
+				&ir.Instr{Op: add, Args: []ir.Expr{ad, bc}},
+			},
+		}, nil
+	case token.QUO:
+		c128 := &ir.Ref{Null: true, Named: "$go.complex128"}
+		fl.ensureComplexType("$go.complex128", ir.TypeF64)
+		num, den := x, y
+		if name == "$go.complex64" {
+			num = fl.promoteComplex64(x)
+			den = fl.promoteComplex64(y)
+		}
+		quo := &ir.Instr{
+			Op:   ir.OpCall,
+			Func: "runtime.complex128div",
+			Type: c128,
+			Args: []ir.Expr{num, den},
+		}
+		if name == "$go.complex64" {
+			return fl.demoteComplex128(quo), nil
+		}
+		return quo, nil
+	default:
+		return nil, fmt.Errorf("unsupported complex op %v", binTok)
+	}
+}
+
 // sliceToArrayConv lowers []T → [N]T (copy) and []T → *[N]T (share data when
 // off==0; copy when off!=0). Len < N panics via runtime.panicSliceToArray.
 func (fl *funcLower) sliceToArrayConv(x ir.Expr, src, dst types.Type, srcIR, dstIR ir.Type) (ir.Expr, []ir.Stmt, error) {
