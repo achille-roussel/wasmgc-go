@@ -1866,6 +1866,12 @@ func (g *gen) fieldEqExpr(ft types.Type, a, b ir.Expr) ir.Expr {
 			return &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{a, b}}
 		}
 	case *types.Named:
+		// syscall/js.Value is externref — not in the eqref hierarchy, so
+		// ref.eq is illegal. Compare via host js.equal (Func embeds Value).
+		if u.Obj() != nil && u.Obj().Pkg() != nil &&
+			u.Obj().Pkg().Path() == "syscall/js" && u.Obj().Name() == "Value" {
+			return &ir.Instr{Op: ir.OpCall, Func: "syscall.js.jsEqual", Args: []ir.Expr{a, b}}
+		}
 		switch u.Underlying().(type) {
 		case *types.Struct, *types.Array:
 			// Nested named struct/array values: field-/element-wise via that
