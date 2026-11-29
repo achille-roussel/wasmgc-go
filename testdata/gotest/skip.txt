@@ -21,14 +21,12 @@ fixedbugs/issue19078.go — unsupported: unsafe
 fixedbugs/issue21221.go — unsupported: unsafe
 fixedbugs/issue24491a.go — unsupported: unsafe
 fixedbugs/issue24491b.go — unsupported: unsafe
-fixedbugs/issue25897a.go — compile error: build: load: typecheck
 fixedbugs/issue27518b.go — compile error: codegen
 fixedbugs/issue27695b.go — compile error: build: load: typecheck
 fixedbugs/issue27695c.go — compile error: build: load: typecheck
 fixedbugs/issue29362.go — unsupported: unsafe
 fixedbugs/issue29362b.go — unsupported: unsafe
 fixedbugs/issue30041.go — compile error: build: load: typecheck
-fixedbugs/issue30977.go — compile error: codegen
 fixedbugs/issue32477.go — compile error: codegen
 fixedbugs/issue34395.go — timeout
 fixedbugs/issue35027.go — unsupported: unsafe
@@ -56,7 +54,7 @@ stackobj.go — compile error: codegen
 stackobj3.go — compile error: codegen
 strcopy.go — runtime error
 tinyfin.go — output mismatch
-typeparam/chans.go — timeout: hangs ≥45s (channel/select utility suite)
+typeparam/chans.go — TestRanger needs SetFinalizer to close done chan (host GC: finalizers are no-ops; Send waits until time.After)
 uintptrescapes3.go — unsupported: unsafe
 unsafe_slice_data.go — unsupported: unsafe
 unsafe_string_data.go — unsupported: unsafe

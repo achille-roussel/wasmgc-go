@@ -10,7 +10,13 @@ func GOMAXPROCS(n int) int {
 	return 1
 }
 
-func GC() {}
+// gcGosched is go.runtime.gosched (suspending). Declared here so EnsurePublic
+// can typecheck public_stubs alone; codegen maps it like goschedImport.
+func gcGosched()
+
+// GC is a no-op for collection (host GC). Yield so a goroutine spinning on
+// GC() cannot livelock the single JSPI activation (issue30977 / issue25897a).
+func GC() { gcGosched() }
 
 func KeepAlive(x any) {}
 

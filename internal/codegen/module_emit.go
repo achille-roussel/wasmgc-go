@@ -46,6 +46,7 @@ var hostImportIR = []struct {
 	{"runtime.ready", "runtime.ready", true},
 	{"runtime.spawn", "runtime.spawn", true},
 	{"runtime.goschedImport", "runtime.gosched", false},
+	{"runtime.gcGosched", "runtime.gosched", false}, // public_stubs GC yield
 	{"runtime.scheduleTimer", "runtime.scheduleTimer", false},
 	{"runtime.clearTimer", "runtime.clearTimer", false},
 	{"runtime.walltime", "runtime.walltime", false},

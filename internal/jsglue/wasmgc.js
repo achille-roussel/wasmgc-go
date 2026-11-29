@@ -106,7 +106,9 @@ function createScheduler(opts) {
     const resolve = waiters.get(id);
     if (resolve) {
       waiters.delete(id);
-      resolve(id);
+      // Always resume on a macrotask so setTimeout timers are not starved by
+      // a park/ready microtask chain (AfterFuncStarvation / go.dev/issue/65178).
+      setTimeout(() => resolve(id), 0);
       return;
     }
     alreadyReady.add(id);

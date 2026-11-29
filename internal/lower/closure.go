@@ -1741,6 +1741,13 @@ func (fl *funcLower) preinstallAddrTakenCells(body *ast.BlockStmt) error {
 	}
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch n := n.(type) {
+		case *ast.FuncLit:
+			// Nested lits run their own preinstallAddrTakenCells. Walking
+			// into them here would box their params into this function's
+			// vars map, then freeVars would capture those params as outer
+			// cells — duplicate var vs the lit's real param (time_test
+			// GetMono(&tt) / mono_test yes/no closures).
+			return false
 		case *ast.UnaryExpr:
 			if n.Op != token.AND {
 				return true
@@ -1954,6 +1961,19 @@ func freeVarsLoose(body *ast.BlockStmt, info *types.Info) []types.Object {
 	return out
 }
 
+// paramVarByName returns a function parameter IR var with the given name.
+func (fl *funcLower) paramVarByName(name string) *ir.Var {
+	if name == "" || name == "_" {
+		return nil
+	}
+	for _, p := range fl.params {
+		if p != nil && p.Name == name {
+			return p
+		}
+	}
+	return nil
+}
+
 func (fl *funcLower) ensureCaptureCellEarly(obj types.Object) error {
 	if obj == nil || fl.rangeIterVars[obj] {
 		return nil
@@ -1969,22 +1989,30 @@ func (fl *funcLower) ensureCaptureCellEarly(obj types.Object) error {
 		return nil
 	}
 	if fl.vars[obj] == nil {
-		objTy := obj.Type()
-		if len(fl.pkg.subst) > 0 {
-			objTy = fl.pkg.subst.Apply(objTy)
+		// Address-taken / captured params are already in fl.params under a
+		// possibly different types.Object key (origSig vs Uses). Reuse that
+		// IR var — do not allocate a second local named tt (duplicate VarDef
+		// vs param: time_test GetMono(&tt) / main.clos).
+		if p := fl.paramVarByName(obj.Name()); p != nil {
+			fl.vars[obj] = p
+		} else {
+			objTy := obj.Type()
+			if len(fl.pkg.subst) > 0 {
+				objTy = fl.pkg.subst.Apply(objTy)
+			}
+			ty, err := fl.mapType(objTy)
+			if err != nil {
+				return err
+			}
+			name := obj.Name()
+			base := name
+			for i := 0; fl.nameTaken(name); i++ {
+				name = base + strconv.Itoa(i+1)
+			}
+			irv := &ir.Var{Name: name, Typ: ty}
+			fl.vars[obj] = irv
+			fl.extraLocals = append(fl.extraLocals, irv)
 		}
-		ty, err := fl.mapType(objTy)
-		if err != nil {
-			return err
-		}
-		name := obj.Name()
-		base := name
-		for i := 0; fl.nameTaken(name); i++ {
-			name = base + strconv.Itoa(i+1)
-		}
-		irv := &ir.Var{Name: name, Typ: ty}
-		fl.vars[obj] = irv
-		fl.extraLocals = append(fl.extraLocals, irv)
 	}
 	elem := fl.vars[obj].Typ
 	cell, err := fl.pkg.ensureCellType(elem)

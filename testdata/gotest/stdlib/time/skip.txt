@@ -1,5 +1,4 @@
 # time — wasmgc-go test skips
-TestAfterFuncStarvation — GOMAXPROCS=1 AfterFunc live-lock on js/wasm (go.dev/issue/65178); hangs under suite
 TestCountMallocs — alloc-counting: testing.AllocsPerRun always 0 under host GC
 TestEmbeddedTZData — time/tzdata zipdata + TZif parser not in thin rewrite
 TestLoadLocationFromTZData — no TZif parser in thin rewrite (LoadLocationFromTZData stubs error)
