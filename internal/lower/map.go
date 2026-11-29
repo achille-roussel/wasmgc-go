@@ -565,6 +565,14 @@ func (fl *funcLower) mapLiteral(e *ast.CompositeLit, irt ir.Type) (ir.Expr, []ir
 			return nil, nil, err
 		}
 		stmts = append(stmts, kstmts...)
+		// Keep map-key temps live across value evaluation (abi/map.go): V may
+		// call GC while the key still sits only in a caller temp.
+		var keyRoot ir.Expr
+		if fl.pkg != nil && fl.pkg.needFinRoots && fl.finFrameActive {
+			var noteSt []ir.Stmt
+			keyRoot, noteSt = fl.emitNoteRootTemp(key)
+			stmts = append(stmts, noteSt...)
+		}
 		val, vstmts, err := fl.convertToIface(kv.Value, fl.typeOf(kv.Value), emptyIface, typeIface)
 		if err != nil {
 			return nil, nil, err
@@ -577,6 +585,9 @@ func (fl *funcLower) mapLiteral(e *ast.CompositeLit, irt ir.Type) (ir.Expr, []ir
 			Global: desc.TypeKey(m.Elem()),
 			Field:  boxKind(m.Elem()),
 		}})
+		if keyRoot != nil {
+			stmts = append(stmts, fl.emitClearRootTemp(keyRoot))
+		}
 	}
 	return fl.useVar(tmp), stmts, nil
 }

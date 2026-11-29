@@ -4,12 +4,9 @@
 # skip_bump.txt holds a one-line reviewed justification.
 #
 # Stdlib (encoding/json, gob) StructOf skips live under stdlib/ — see README.
-
-abi/map.go — SetFinalizer: fake GC drains finalizers during map-key construction; no live-temp roots
 abi/part_live.go — unsupported: unsafe
 abi/part_live_2.go — unsupported: unsafe
 finprofiled.go — output mismatch: tiny alloc profiling unavailable under host GC
-gcstring.go — SetFinalizer: fake GC drains all finalizers; no reachability (slice past-end / host GC roots)
 fixedbugs/bug246.go — unsupported: unsafe
 fixedbugs/bug328.go — unsupported: unsafe
 fixedbugs/issue11256.go — Goexit/Sleep timing deadlock without stack barriers; exposed when time.unitMap DCE shrinks binary
@@ -21,25 +18,22 @@ fixedbugs/issue19078.go — unsupported: unsafe
 fixedbugs/issue21221.go — unsupported: unsafe
 fixedbugs/issue24491a.go — unsupported: unsafe
 fixedbugs/issue24491b.go — unsupported: unsafe
-fixedbugs/issue27518b.go — SetFinalizer timing: host GC never runs Go finalizers (heap object finalized at wrong time)
+fixedbugs/issue27518b.go — SetFinalizer: path-sensitive defer/last-use stack maps out of scope for fake GC
 fixedbugs/issue27695b.go — unsupported: unsafe
 fixedbugs/issue27695c.go — unsupported: unsafe
 fixedbugs/issue29362.go — unsupported: unsafe
 fixedbugs/issue29362b.go — unsupported: unsafe
 fixedbugs/issue30041.go — unsupported: unsafe
-fixedbugs/issue30476.go — SetFinalizer: fake GC drains all finalizers; no stack-root tracking (KeepAlive after GC cannot keep live)
-fixedbugs/issue32477.go — SetFinalizer timing: host GC never runs Go finalizers
+fixedbugs/issue32477.go — SetFinalizer: path-sensitive defer/last-use stack maps out of scope for fake GC
 fixedbugs/issue34395.go — timeout/OOM: 100MiB static [N]byte data section
 fixedbugs/issue35027.go — unsupported: unsafe
 fixedbugs/issue35073a.go — unsupported: unsafe
 fixedbugs/issue40917.go — unsupported: unsafe
 fixedbugs/issue45045.go — unsupported: unsafe
 fixedbugs/issue4585.go — unsupported: unsafe (padding/blank-field hash via Pointer arithmetic)
-fixedbugs/issue46725.go — SetFinalizer + multi-value: panic never GC'd under host GC
+fixedbugs/issue46725.go — SetFinalizer: slice-element keep through iface alias needs precise roots (fake GC limit)
 fixedbugs/issue48536.go — unsupported: unsafe
 fixedbugs/issue52612.go — unsupported: unsafe
-fixedbugs/issue54343.go — SetFinalizer: panic never GC'd under host GC
-fixedbugs/issue57823.go — SetFinalizer: panic never GC'd (SliceData compiles; needs GC)
 fixedbugs/issue75365.go — unsupported: unsafe (StringHeader / uintptr view of string)
 fixedbugs/issue80004.go — unsupported: unsafe
 fixedbugs/issue8004.go — unsupported: unsafe (SliceHeader via Pointer)
@@ -48,8 +42,6 @@ init1.go — output mismatch: MemStats / GC counters stay 0 under host GC
 maymorestack.go — needs -d=maymorestack hook (not implemented)
 nilptr.go — unsupported: unsafe
 slicecap.go — unsupported: unsafe (uintptr of slice/string headers)
-stackobj.go — SetFinalizer: heap object never collected under host GC
-stackobj3.go — SetFinalizer: needs precise stack-object GC
 strcopy.go — unsupported: unsafe (StringHeader Data compare)
 uintptrescapes3.go — unsupported: unsafe
 unsafe_slice_data.go — unsupported: unsafe

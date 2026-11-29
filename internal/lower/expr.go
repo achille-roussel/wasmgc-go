@@ -3396,6 +3396,25 @@ func (fl *funcLower) lowerSetFinalizer(e *ast.CallExpr) ([]ir.Stmt, error) {
 		return nil, err
 	}
 	stmts = append(objSt, stmts...)
+	// SetFinalizer(t.ptr / s[i], …): keep kid live while parent is reachable
+	// (gcstring things→*T→ptr; issue46725 array/slice element).
+	if fl.pkg != nil && fl.pkg.needFinRoots {
+		anyT := types.Universe.Lookup("any").Type()
+		var parent ast.Expr
+		switch o := obj.(type) {
+		case *ast.SelectorExpr:
+			parent = o.X
+		case *ast.IndexExpr:
+			parent = o.X
+		}
+		if parent != nil {
+			baseEx, baseSt, berr := fl.coerceExpr(parent, anyT, typeIface)
+			if berr == nil {
+				stmts = append(stmts, baseSt...)
+				stmts = append(stmts, fl.emitRegisterFinEdge(objEx, baseEx))
+			}
+		}
+	}
 	stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{
 		Op:   ir.OpCall,
 		Func: "runtime.registerFinalizer",

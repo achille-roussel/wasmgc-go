@@ -1,1 +1,1 @@
-Fake SetFinalizer lacks reachability roots (issue30476/gcstring/abi/map).
+Fake SetFinalizer lacks path-sensitive last-use stack maps (issue27518b / issue32477 / issue46725); kept as by-design host-GC limits alongside AllocsPerRun.

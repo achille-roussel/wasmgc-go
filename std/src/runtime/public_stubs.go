@@ -46,9 +46,10 @@ func clearFinalizer(obj any) {
 	}
 }
 
-// kept blocks finalizers for objects still "live" across GC (issue30476 /
-// gcstring). Real GC uses stack roots; we approximate with KeepAlive.
-// Slice not map — avoid pulling map runtime into every GC user.
+// kept blocks finalizers for objects still "live" across GC. Real GC uses
+// stack roots; we approximate with KeepAlive plus finroots.go when linked
+// (enterRootFrame / noteRoot / noteGlobal). Slice not map — avoid pulling
+// map runtime into every GC user.
 var kept []any
 
 func keptHas(x any) bool {
@@ -63,7 +64,7 @@ func keptHas(x any) bool {
 // GC is a no-op for collection (host GC). Yield so a goroutine spinning on
 // GC() cannot livelock the single JSPI activation (issue30977 / issue25897a).
 // Also runs SetFinalizer callbacks queued since the last GC (newest first),
-// skipping objects marked by KeepAlive since the previous GC.
+// skipping objects marked by KeepAlive / fin root frames / globals.
 func GC() {
 	gcGosched()
 	q := finq
@@ -74,7 +75,7 @@ func GC() {
 		if e.fn == nil {
 			continue
 		}
-		if keptHas(e.obj) {
+		if keptHas(e.obj) || finRootsKeep(e.obj) {
 			rest = append(rest, e)
 			continue
 		}
@@ -88,11 +89,37 @@ func GC() {
 }
 
 func KeepAlive(x any) {
+	// With finroots: live-until-KeepAlive clears stack slots so a later GC
+	// in this frame can collect (stackobj). Do not also pin via kept — that
+	// would keep the object alive across the next GC incorrectly.
+	keepAliveFin(x)
+	if finRootsActive() {
+		return
+	}
 	if keptHas(x) {
 		return
 	}
 	kept = append(kept, x)
 }
+
+// Stubs overridden when finroots.go is typechecked together with this file.
+// Without finroots these stay no-ops / false so Caller/GC-only binaries
+// and fmt hello never pull unsafe.
+func finRootsKeep(obj any) bool      { return false }
+func finRootsActive() bool           { return false }
+func keepAliveFin(x any)             {}
+func enterRootFrame() int32          { return 0 }
+func leaveRootFrame(id int32)        {}
+func noteRoot(x any) int             { return -1 }
+func setRoot(i int, x any)           {}
+func setRoot2(i int, parent, kid any) {}
+func clearRoot(i int)                {}
+func noteGlobal(x any)               {}
+func setGlobalRoot(id int, x any)    {}
+func clearGlobalRoot(id int)         {}
+func clearGlobal(x any)              {}
+func registerFinEdge(kid, parent any) {}
+func registerFinSlotEdge(kid any, slot int) {}
 
 // SetFinalizer queues finalizer to run on the next GC. The lowerer rewrites
 // SetFinalizer(obj, fn) into registerFinalizer(func(){ fn(obj) }) so the
