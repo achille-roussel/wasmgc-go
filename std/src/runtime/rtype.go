@@ -176,6 +176,12 @@ func ReflectIfaceFromData(data unsafe.Pointer) any
 // Body-less: desc fills (identity cast).
 func ReflectPackAny(i any) unsafe.Pointer
 
+// ReflectPtrRefOrKeep: if loaded is $go.ptr.ref (New(*[]T) cell pointer),
+// return loaded so Cap/Set address the cell; otherwise return keep (fat ptr
+// to an &local slot that already holds the slice/map ref).
+// Body-less: desc fills via ref.test.
+func ReflectPtrRefOrKeep(keep, loaded unsafe.Pointer) unsafe.Pointer
+
 // ReflectStructNumField reads $go.extra.struct.numField.
 func ReflectStructNumField(extra unsafe.Pointer) int
 

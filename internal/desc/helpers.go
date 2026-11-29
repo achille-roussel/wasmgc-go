@@ -191,6 +191,7 @@ func (g *gen) fillReflectHelpers() error {
 	g.fillReflectFatPtrGet()
 	g.fillReflectFatPtrSet()
 	g.fillReflectNormalizeScalarPtr()
+	g.fillReflectPtrRefOrKeep()
 	g.fillReflectSliceOf()
 	g.fillReflectArrayOf()
 	g.fillReflectPointerTo()

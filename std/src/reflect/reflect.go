@@ -329,6 +329,7 @@ func (v Value) Interface() any {
 	}
 	// Defined named types (PkgPath set) must keep their identity in any —
 	// fmt Scan DeepEqual(renamedBool(true), …) fails if we widen to bool.
+	// Named scalar boxes still alias here; SetMapIndex snapshots keys/elems.
 	if v.typ != nil && v.typ.PkgPath() != "" && v.typ.rt != nil {
 		return runtime.ReflectIface(v.typ.rt, v.dataWord())
 	}
@@ -430,8 +431,15 @@ func (v Value) Elem() Value {
 		if v.flag&flagFatPtr != 0 {
 			switch elem.Kind() {
 			case Map, Slice, Interface, Chan, Func, Complex64, Complex128:
+				// &local ([]T): slot holds the ref — KEEP fat ptr to slot.
+				// *[]T after New: slot holds fat ptr to the header cell —
+				// load once so Cap/Set address the cell (not the *[]T word).
+				loaded := runtime.ReflectFatPtrGet(v.data)
+				if loaded == nil {
+					return Value{}
+				}
 				fl |= flagFatPtr
-				return Value{typ: elem, data: v.data, flag: fl}
+				return Value{typ: elem, data: runtime.ReflectPtrRefOrKeep(v.data, loaded), flag: fl}
 			case Pointer:
 				// **T / ***T: load one pointer from the slot so the next Elem
 				// addresses the inner pointer's cell (InterfaceSet ***int).
@@ -1378,33 +1386,69 @@ func (v Value) SetMapIndex(key, elem Value) {
 		// delete — not required for json exit; no-op for now
 		return
 	}
-	// Struct/array elems are object refs; Interface() would alias New().Elem()
-	// scratch that json reuses across keys. Snapshot before map storage.
-	var val any
-	switch elem.Kind() {
+	runtime.ReflectMapAssign(v.dataWord(), mapIndexSnapshot(key), mapIndexSnapshot(elem))
+}
+
+// mapIndexSnapshot boxes key/elem for map storage without aliasing New().Elem()
+// scratch (struct/array object refs; named scalar boxes reused across keys).
+func mapIndexSnapshot(v Value) any {
+	switch v.Kind() {
 	case Struct, Array:
-		dst := New(elem.Type()).Elem()
-		if elem.Kind() == Struct {
-			n := elem.NumField()
+		dst := New(v.Type()).Elem()
+		if v.Kind() == Struct {
+			n := v.NumField()
 			for i := 0; i < n; i++ {
 				df := dst.Field(i)
 				df.flag &^= flagRO
 				if df.flag&flagAddr == 0 {
 					continue
 				}
-				df.Set(elem.Field(i))
+				df.Set(v.Field(i))
 			}
 		} else {
-			n := elem.Len()
+			n := v.Len()
 			for i := 0; i < n; i++ {
-				dst.Index(i).Set(elem.Index(i))
+				dst.Index(i).Set(v.Index(i))
 			}
 		}
-		val = runtime.ReflectIface(elem.typ.rt, dst.dataWord())
-	default:
-		val = elem.Interface()
+		return runtime.ReflectIface(v.typ.rt, dst.dataWord())
 	}
-	runtime.ReflectMapAssign(v.dataWord(), key.Interface(), val)
+	// Named scalars: Interface() keeps identity but aliases the mutable box.
+	if v.typ != nil && v.typ.PkgPath() != "" && v.typ.rt != nil {
+		switch v.Kind() {
+		case Bool:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(v.Bool())))
+		case Int:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(int(v.Int()))))
+		case Int8:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(int8(v.Int()))))
+		case Int16:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(int16(v.Int()))))
+		case Int32:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(int32(v.Int()))))
+		case Int64:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(v.Int())))
+		case Uint:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(uint(v.Uint()))))
+		case Uint8:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(uint8(v.Uint()))))
+		case Uint16:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(uint16(v.Uint()))))
+		case Uint32:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(uint32(v.Uint()))))
+		case Uint64:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(v.Uint())))
+		case Uintptr:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(uintptr(v.Uint()))))
+		case Float32:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(float32(v.Float()))))
+		case Float64:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(v.Float())))
+		case String:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(runtime.ReflectString(v.dataWord()))))
+		}
+	}
+	return v.Interface()
 }
 
 func (v Value) Grow(n int) {

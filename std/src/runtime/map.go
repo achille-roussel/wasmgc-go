@@ -390,6 +390,14 @@ func hashInt(key any, seed uint32) (uint32, bool) {
 	if x, ok := key.(int32); ok {
 		return seed ^ uint32(x), true
 	}
+	t := ReflectType(key)
+	if t == nil {
+		return 0, false
+	}
+	switch t.Kind() {
+	case 2, 3, 4, 5: // Int, Int8, Int16, Int32
+		return seed ^ uint32(ReflectUnboxI32(ReflectData(key))), true
+	}
 	return 0, false
 }
 
@@ -416,6 +424,15 @@ func hashUint(key any, seed uint32) (uint32, bool) {
 	}
 	if x, ok := key.(uintptr); ok {
 		return seed ^ uint32(x), true
+	}
+	// Named uint kinds (json map[u8]string) fail key.(uint8) — hash by rtype kind.
+	t := ReflectType(key)
+	if t == nil {
+		return 0, false
+	}
+	switch t.Kind() {
+	case 7, 8, 9, 10, 12: // Uint, Uint8, Uint16, Uint32, Uintptr
+		return seed ^ uint32(ReflectUnboxI32(ReflectData(key))), true
 	}
 	return 0, false
 }
