@@ -239,15 +239,22 @@ type Value struct {
 type flag uintptr
 
 const (
-	flagRO flag = 1 << iota
+	// Match go/src/reflect: sticky RO from an unexported non-embedded field
+	// persists into nested Fields; embed RO from an unexported embedded field
+	// is cleared when descending so exported fields of unexported embeds
+	// remain settable (json TestUnmarshalEmbeddedUnexported / issue 24152).
+	flagStickyRO flag = 1 << iota
+	flagEmbedRO
 	flagIndir
 	flagAddr
-	flagField  // Set via setField(base, slot, …)
-	flagIndex  // Set via setIndex(base, slot, …)
-	flagRefBox // data is $go.box.ref holding a map/slice/iface/chan/func/pointer
-	flagFatPtr // data is $go.ptr.ref; load/store through class get/set (*map, *slice, …)
+	flagField    // Set via setField(base, slot, …)
+	flagIndex    // Set via setIndex(base, slot, …)
+	flagRefBox   // data is $go.box.ref holding a map/slice/iface/chan/func/pointer
+	flagFatPtr   // data is $go.ptr.ref; load/store through class get/set (*map, *slice, …)
 	flagMakeFunc // data is *makeFuncImpl (Value.Call invokes fn)
 )
+
+const flagRO = flagStickyRO | flagEmbedRO
 
 func (v Value) Kind() Kind {
 	if v.typ == nil {
@@ -476,11 +483,15 @@ func (v Value) Field(i int) Value {
 	extra := runtime.ReflectExtra(v.typ.rt)
 	ft := runtime.ReflectStructFieldType(extra, i)
 	fd := runtime.ReflectCallGetField(extra, v.data, i)
-	fl := v.flag & (flagAddr | flagRO)
-	// Unexported fields are read-only (CanSet/CanInterface false), matching go/src/reflect.
+	// Inherit sticky RO + addr; clear embed RO when descending (upstream Field).
+	fl := v.flag & (flagStickyRO | flagAddr)
 	sf := v.typ.Field(i)
 	if !sf.IsExported() {
-		fl |= flagRO
+		if sf.Anonymous {
+			fl |= flagEmbedRO
+		} else {
+			fl |= flagStickyRO
+		}
 	}
 	out := Value{typ: wrap(ft), data: fd, flag: fl}
 	if fl&flagAddr != 0 {
@@ -1441,23 +1452,23 @@ func (it *MapIter) Value() Value {
 }
 
 // mapIterBox rebuilds a reflect.Value for a map key/elem typed as typ from an
-// any snapshot (ReflectMapPairs). PackAny on a []any element can yield a
-// shape that ReflectIfaceFromData treats as nil; re-box via ReflectIface from
-// the concrete ValueOf, matching MapIndex's Interface/Elem behavior.
+// any snapshot (ReflectMapPairs). Interface elems must match MapIndex:
+// ReflectPackAny of the stored any (already a $go.iface). Re-boxing via
+// ValueOf+ReflectIface double-wraps and leaves IsNil=false with a nil
+// concrete value — json's n==1 map path then panics Set on newAddressableValue(nil).
 func mapIterBox(typ *rtype, x any) Value {
 	if typ == nil {
 		return ValueOf(x)
 	}
-	if Kind(typ.kind) == Interface {
+	// Use typ.Kind() — wrap() only sets .rt; .kind stays 0 (Invalid).
+	// Kind(typ.kind)==Interface was always false, so iface map elems took
+	// ReflectData (unwrap payload) and broke MapRange/SetIterValue for
+	// map[string]any (json n==1 deterministic marshal → Set RO panic).
+	if typ.Kind() == Interface {
 		if x == nil {
 			return Value{typ: typ, data: nil}
 		}
-		cv := ValueOf(x)
-		if !cv.IsValid() || cv.typ == nil || cv.typ.rt == nil {
-			return Value{typ: typ, data: runtime.ReflectPackAny(x)}
-		}
-		iface := runtime.ReflectIface(cv.typ.rt, cv.dataWord())
-		return Value{typ: typ, data: runtime.ReflectPackAny(iface)}
+		return Value{typ: typ, data: runtime.ReflectPackAny(x)}
 	}
 	return Value{typ: typ, data: runtime.ReflectData(x)}
 }

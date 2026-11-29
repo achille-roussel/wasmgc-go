@@ -34,6 +34,17 @@ func (fl *funcLower) markNeedsMaps() {
 	}
 }
 
+// mapElemBoxKind is boxKind for map element types, with "objptr" for
+// *Struct/*[N]T whose IR ref is shared with the value type. expandMapGet
+// uses that marker so a missing key yields null instead of a fresh zero
+// struct (which would make m[k]==nil false for absent *T entries).
+func mapElemBoxKind(elem types.Type) string {
+	if isObjectPointer(elem) {
+		return "objptr"
+	}
+	return boxKind(elem)
+}
+
 // mapIndexExpr lowers m[k] (single value; missing → zero).
 func (fl *funcLower) mapIndexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.Stmt, error) {
 	fl.markNeedsMaps()
@@ -67,7 +78,7 @@ func (fl *funcLower) mapIndexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir
 	}
 	if elemT != nil {
 		in.Global = desc.TypeKey(elemT)
-		in.Field = boxKind(elemT)
+		in.Field = mapElemBoxKind(elemT)
 	}
 	if keyT != nil {
 		in.Str = desc.TypeKey(keyT)
@@ -128,7 +139,7 @@ func (fl *funcLower) mapIndexCommaOk(s *ast.AssignStmt, e *ast.IndexExpr, out []
 	}
 	if elemT != nil {
 		in.Global = desc.TypeKey(elemT)
-		in.Field = boxKind(elemT)
+		in.Field = mapElemBoxKind(elemT)
 	}
 	if keyT != nil && in.Str == "ok" {
 		// Preserve comma-ok marker; key type rides on a side channel via Field prefix.

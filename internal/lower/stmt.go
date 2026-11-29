@@ -1392,7 +1392,7 @@ func (fl *funcLower) opAssignAddrOnceGet(lhs ast.Expr, tok token.Token, want ir.
 			}
 			if elemT != nil {
 				get.Global = desc.TypeKey(elemT)
-				get.Field = boxKind(elemT)
+				get.Field = mapElemBoxKind(elemT)
 			}
 			oldT := fl.newTemp(want)
 			out = append(out, fl.assignTemp(oldT, get))
