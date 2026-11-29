@@ -808,14 +808,14 @@ func (g *gen) fillReflectCallCap() {
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	data := &ir.Var{Name: "data", Typ: anyT}
-	if g.mod.LookupType("$go.extra.slice") == nil || g.mod.LookupType("$go.fn.cap") == nil {
+	if g.mod.LookupType("$go.extra.slice") == nil || g.mod.LookupType("$go.fn.len") == nil {
 		g.replaceBody(name, []*ir.Var{extra, data}, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}},
 		}})
 		return
 	}
 	exTy := &ir.Ref{Named: "$go.extra.slice"}
-	fnTy := &ir.Ref{Named: "$go.fn.cap"}
+	fnTy := &ir.Ref{Named: "$go.fn.len"} // cap field uses len's func type
 	ex := &ir.Var{Name: "ex", Typ: exTy}
 	fn := &ir.Var{Name: "fn", Typ: fnTy}
 	body := &ir.Seq{Stmts: []ir.Stmt{

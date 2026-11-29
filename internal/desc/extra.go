@@ -41,12 +41,7 @@ func (g *gen) ensureExtraShapes() {
 		Params:  []ir.Type{anyT},
 		Results: []ir.Type{ir.TypeI32},
 	})
-	g.mod.InternType(&ir.TypeDef{
-		Name:    "$go.fn.cap",
-		Kind:    ir.TypeFunc,
-		Params:  []ir.Type{anyT},
-		Results: []ir.Type{ir.TypeI32},
-	})
+	// Cap shares $go.fn.len's signature (any)→i32 so arrays can reuse lenFn.
 	g.mod.InternType(&ir.TypeDef{
 		Name:   "$go.fn.setLen",
 		Kind:   ir.TypeFunc,
@@ -91,7 +86,7 @@ func (g *gen) ensureExtraShapes() {
 		{Name: "index", Type: &ir.Ref{Named: "$go.fn.index"}},
 		{Name: "setIndex", Type: &ir.Ref{Named: "$go.fn.setIndex"}},
 		{Name: "len", Type: &ir.Ref{Named: "$go.fn.len"}},
-		{Name: "cap", Type: &ir.Ref{Named: "$go.fn.cap"}},
+		{Name: "cap", Type: &ir.Ref{Named: "$go.fn.len"}}, // same sig as len
 		{Name: "setLen", Type: &ir.Ref{Named: "$go.fn.setLen"}},
 		// Fixed length for KindArray (0 for slices). Used by reflect.Type.Len
 		// / Type.String so fmt %#v can print [N]T instead of bare "array".
@@ -833,8 +828,16 @@ func (g *gen) emitSliceExtra(tr *typeRec) ir.Expr {
 	indexFn := g.emitIndexFunc(tr)
 	setIdxFn := g.emitSetIndexFunc(tr)
 	lenFn := g.emitLenFunc(tr)
-	capFn := g.emitCapFunc(tr)
-	setLenFn := g.emitSetLenFunc(tr)
+	// Arrays: Cap == Len. Slices: real .cap only when ReflectCallCap is live
+	// (fmt hello/float never call Cap — avoid per-type $go.cap.* bloat).
+	capFn := lenFn
+	if tr.kind != KindArray && g.callsFunc("runtime.ReflectCallCap") {
+		capFn = g.emitCapFunc(tr)
+	}
+	setLenFn := g.emitSetLenNop()
+	if tr.kind != KindArray && g.callsFunc("runtime.ReflectCallSetLen") {
+		setLenFn = g.emitSetLenFunc(tr)
+	}
 	var fixedN int64
 	if tr.kind == KindArray && tr.goType != nil {
 		if a, ok := tr.goType.Underlying().(*types.Array); ok {
@@ -1287,7 +1290,25 @@ func (g *gen) emitCapFunc(tr *typeRec) string {
 	return name
 }
 
+func (g *gen) emitSetLenNop() string {
+	const stub = "$go.setLen.nop"
+	if g.mod.LookupFunc(stub) != nil {
+		return stub
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name: stub, Params: []*ir.Var{data, n},
+		Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
+	})
+	return stub
+}
+
 func (g *gen) emitSetLenFunc(tr *typeRec) string {
+	if tr.kind == KindArray {
+		return g.emitSetLenNop()
+	}
 	name := "$go.setLen." + sanitize(tr.key)
 	if g.mod.LookupFunc(name) != nil {
 		return name
@@ -1295,13 +1316,6 @@ func (g *gen) emitSetLenFunc(tr *typeRec) string {
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
 	data := &ir.Var{Name: "data", Typ: anyT}
 	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
-	if tr.kind == KindArray {
-		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
-			Name: name, Params: []*ir.Var{data, n},
-			Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
-		})
-		return name
-	}
 	_, sliceName := g.sliceElemIR(tr)
 	if sliceName == "" {
 		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{

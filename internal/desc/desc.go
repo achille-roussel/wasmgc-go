@@ -136,6 +136,9 @@ type gen struct {
 	// cached needsFuncParamAPI (NumIn/In reachable via real call).
 	funcParamAPI    bool
 	funcParamAPISet bool
+	// uniqLocal increments for unique Var names inside shared helpers
+	// (ReflectMethodValue inlines loadRecv many times in one function).
+	uniqLocal int
 }
 
 func (g *gen) ensurePreludeShapes() {
@@ -2188,9 +2191,33 @@ func (g *gen) loadRecv(concrete types.Type, index []int, wantRecv types.Type, wa
 			// (matches mapTypeApprox / lower.mapPointer).
 			expr = &ir.Instr{Op: ir.OpRefCast, Type: baseIR, Args: []ir.Expr{expr}}
 		} else {
-			// *scalar / *string / *slice: data is the fat pointer.
+			// *scalar / *string: New(T) packs $go.box.* as *T iface data;
+			// ValueOf(&x) packs $go.ptr.*. Accept either shape.
 			ptrIR, _ := mapTypeApprox(concrete)
-			expr = &ir.Instr{Op: ir.OpRefCast, Type: ptrIR, Args: []ir.Expr{expr}}
+			boxName, _ := scalarBoxOf(baseIR)
+			if boxName == "" {
+				if r, ok := baseIR.(*ir.Ref); ok && r.Named == "$go.string" {
+					g.ensureBoxString()
+					boxName = "$go.box.string"
+				}
+			}
+			if boxName != "" && !isPointer(wantRecv) {
+				recv, err := g.loadRecvScalarViaReflect(data, boxName, wantIR)
+				if err != nil {
+					return nil, nil, err
+				}
+				return nil, recv, nil
+			}
+			if boxName != "" {
+				recv, st, err := g.loadRecvPtrFromBoxOrFatPtr(data, ptrIR, boxName)
+				if err != nil {
+					return nil, nil, err
+				}
+				stmts = append(stmts, st...)
+				expr = recv
+			} else {
+				expr = &ir.Instr{Op: ir.OpRefCast, Type: ptrIR, Args: []ir.Expr{expr}}
+			}
 		}
 		cur = concrete
 	} else if isStruct(concrete) || isArray(concrete) {
@@ -3013,6 +3040,81 @@ func scalarBoxOf(t ir.Type) (boxName string, elem ir.Type) {
 		return "$go.box.f64", ir.TypeF64
 	}
 	return "", nil
+}
+
+// loadRecvScalarViaReflect loads a value-method receiver from iface data that
+// may be $go.box.* (reflect.New) or $go.ptr.* (ValueOf(&x)), via Reflect*
+// helpers that already accept both shapes.
+func (g *gen) loadRecvScalarViaReflect(data *ir.Var, boxName string, wantIR ir.Type) (ir.Expr, error) {
+	fn := ""
+	switch boxName {
+	case "$go.box.string":
+		g.ensureBoxString()
+		fn = "runtime.ReflectString"
+	case "$go.box.i32":
+		fn = "runtime.ReflectUnboxI32"
+	case "$go.box.i64":
+		fn = "runtime.ReflectUnboxI64"
+	case "$go.box.f32":
+		fn = "runtime.ReflectUnboxF32"
+	case "$go.box.f64":
+		fn = "runtime.ReflectUnboxF64"
+	default:
+		return nil, fmt.Errorf("desc: no Reflect unbox for %s", boxName)
+	}
+	return &ir.Instr{
+		Op:   ir.OpCall,
+		Func: fn,
+		Type: wantIR,
+		Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+	}, nil
+}
+
+// loadRecvPtrFromBoxOrFatPtr normalizes *scalar iface data to a fat pointer:
+// boxes from New become addr-of-.v; existing $go.ptr.* are cast through.
+func (g *gen) loadRecvPtrFromBoxOrFatPtr(data *ir.Var, ptrIR ir.Type, boxName string) (ir.Expr, []ir.Stmt, error) {
+	g.ensureFatPtrRefTypes()
+	if boxName == "$go.box.string" {
+		g.ensureBoxString()
+	}
+	boxTy := &ir.Ref{Named: boxName}
+	ptrName := "$go.ptr.ref"
+	if r, ok := ptrIR.(*ir.Ref); ok && r.Named != "" {
+		ptrName = r.Named
+	}
+	recvTy := &ir.Ref{Null: true, Named: ptrName}
+	g.uniqLocal++
+	lname := fmt.Sprintf("boxOrPtr%d", g.uniqLocal)
+	recv := &ir.Var{Name: lname, Typ: recvTy}
+	dataName := &ir.Name{Raw: "data", Var: data}
+	stmts := []ir.Stmt{
+		&ir.VarDef{Var: recv},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefTest, Type: boxTy, Args: []ir.Expr{dataName}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Assign{Lhs: []ir.Dest{{Name: lname, Var: recv}}, Rhs: &ir.Instr{
+					Op:    ir.OpAddr,
+					Type:  recvTy,
+					Field: "v",
+					Str:   boxName,
+					Args: []ir.Expr{&ir.Instr{
+						Op: ir.OpRefCast, Type: boxTy, Args: []ir.Expr{dataName},
+					}},
+				}},
+			}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Assign{Lhs: []ir.Dest{{Name: lname, Var: recv}}, Rhs: &ir.Instr{
+					Op: ir.OpRefCast, Type: recvTy, Args: []ir.Expr{dataName},
+				}},
+			}},
+		},
+	}
+	out := &ir.Instr{
+		Op:   ir.OpRefAsNonNull,
+		Type: ptrIR,
+		Args: []ir.Expr{&ir.Name{Raw: lname, Var: recv}},
+	}
+	return out, stmts, nil
 }
 
 // panicWrapNames builds gc-shaped args for runtime.panicWrapNil:
