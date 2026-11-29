@@ -14,12 +14,36 @@ func GOMAXPROCS(n int) int {
 // can typecheck public_stubs alone; codegen maps it like goschedImport.
 func gcGosched()
 
+// finq holds finalizers registered by SetFinalizer (lower rewrites each call
+// into registerFinalizer(func(){ fn(obj) })). GC drains the queue. Enough for
+// language tests that only need "run on next GC" (typeparam/chans TestRanger);
+// not a real GC finalizer (docs/design/04).
+var finq []func()
+
+func registerFinalizer(f func()) {
+	if f == nil {
+		return
+	}
+	finq = append(finq, f)
+}
+
 // GC is a no-op for collection (host GC). Yield so a goroutine spinning on
 // GC() cannot livelock the single JSPI activation (issue30977 / issue25897a).
-func GC() { gcGosched() }
+// Also runs SetFinalizer callbacks queued since the last GC.
+func GC() {
+	gcGosched()
+	q := finq
+	finq = nil
+	for _, f := range q {
+		f()
+	}
+}
 
 func KeepAlive(x any) {}
 
+// SetFinalizer queues finalizer to run on the next GC. The lowerer rewrites
+// SetFinalizer(obj, fn) into registerFinalizer(func(){ fn(obj) }) so the
+// concrete call is monomorphized; this stub remains for direct/linkname use.
 func SetFinalizer(obj any, finalizer any) {}
 
 // registerFuncPC records a synthetic PC→name mapping for reflect.Value.Pointer

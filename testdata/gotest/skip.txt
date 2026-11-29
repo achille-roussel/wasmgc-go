@@ -54,7 +54,6 @@ stackobj.go — SetFinalizer: heap object never collected under host GC
 stackobj3.go — SetFinalizer: needs precise stack-object GC
 strcopy.go — unsupported: unsafe (StringHeader Data compare)
 tinyfin.go — SetFinalizer no-op under host GC
-typeparam/chans.go — TestRanger needs SetFinalizer to close done chan (host GC: finalizers are no-ops; Send waits until time.After)
 uintptrescapes3.go — unsupported: unsafe
 unsafe_slice_data.go — unsupported: unsafe
 unsafe_string_data.go — unsupported: unsafe

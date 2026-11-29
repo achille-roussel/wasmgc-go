@@ -2993,6 +2993,10 @@ func (fl *funcLower) callExpr(e *ast.CallExpr, asValue bool) (resultTypes []ir.T
 		st, err := fl.builtinClose(e)
 		return nil, st, err
 	}
+	if fl.isRuntimeSetFinalizer(e) {
+		st, err := fl.lowerSetFinalizer(e)
+		return nil, st, err
+	}
 	if fl.isBuiltinCall(e) {
 		ex, st, err := fl.builtinAsValue(e, nil)
 		if err != nil {
@@ -3208,6 +3212,60 @@ func (fl *funcLower) callAsExpr(e *ast.CallExpr, resultTypes []ir.Type) (ir.Expr
 		return nil, nil, err
 	}
 	return &ir.Instr{Op: ir.OpCall, Func: name, Args: args}, stmts, nil
+}
+
+// isRuntimeSetFinalizer reports a call to runtime.SetFinalizer.
+func (fl *funcLower) isRuntimeSetFinalizer(e *ast.CallExpr) bool {
+	if e == nil || len(e.Args) != 2 {
+		return false
+	}
+	var obj types.Object
+	switch fun := e.Fun.(type) {
+	case *ast.SelectorExpr:
+		obj = fl.info.Uses[fun.Sel]
+	case *ast.Ident:
+		obj = fl.info.Uses[fun]
+	default:
+		return false
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok || fn.Name() != "SetFinalizer" || fn.Pkg() == nil {
+		return false
+	}
+	return fn.Pkg().Path() == "runtime"
+}
+
+// lowerSetFinalizer rewrites SetFinalizer(obj, fn) into
+// registerFinalizer(func(){ fn(obj) }) so GC can run a concrete call
+// (typeparam/chans TestRanger).
+func (fl *funcLower) lowerSetFinalizer(e *ast.CallExpr) ([]ir.Stmt, error) {
+	obj, fn := e.Args[0], e.Args[1]
+	lit := &ast.FuncLit{
+		Type: &ast.FuncType{
+			Func:   e.Pos(),
+			Params: &ast.FieldList{},
+		},
+		Body: &ast.BlockStmt{
+			List: []ast.Stmt{
+				&ast.ExprStmt{X: &ast.CallExpr{Fun: fn, Args: []ast.Expr{obj}}},
+			},
+		},
+	}
+	sig := types.NewSignatureType(nil, nil, nil, nil, nil, false)
+	if fl.info.Types == nil {
+		fl.info.Types = map[ast.Expr]types.TypeAndValue{}
+	}
+	fl.info.Types[lit] = types.TypeAndValue{Type: sig}
+	clos, stmts, err := fl.funcLit(lit, &ir.Ref{Null: true, Named: "$go.clos"})
+	if err != nil {
+		return nil, err
+	}
+	stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{
+		Op:   ir.OpCall,
+		Func: "runtime.registerFinalizer",
+		Args: []ir.Expr{clos},
+	}})
+	return stmts, nil
 }
 
 func (fl *funcLower) resolveCallee(e *ast.CallExpr) (name string, results []ir.Type, err error) {

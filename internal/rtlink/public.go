@@ -16,6 +16,7 @@ var publicStubSyms = []string{
 	"runtime.GOMAXPROCS",
 	"runtime.KeepAlive",
 	"runtime.SetFinalizer",
+	"runtime.registerFinalizer",
 	"runtime.FuncForPC",
 	"runtime.registerFuncPC",
 	"runtime.ClosFuncPC",
