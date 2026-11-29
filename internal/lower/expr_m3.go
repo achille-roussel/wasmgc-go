@@ -21,7 +21,10 @@ func (fl *funcLower) addrOfObjectIndex(ix *ast.IndexExpr, elemTy types.Type, ptr
 	if err != nil {
 		return nil, nil, err
 	}
-	if fl.pkg != nil && fl.pkg.pkg != nil && fl.pkg.pkg.Path() == "runtime" {
+	// Notes are for user &arr[i] consumed by fmt %p (bug260). Only inject
+	// in package main (any module path: gotestcase, command-line-arguments, …)
+	// so stdlib fmt programs stay lean.
+	if fl.pkg != nil && fl.pkg.pkg != nil && fl.pkg.pkg.Name() != "main" {
 		return elem, stmts, nil
 	}
 	if !exprSideEffectFree(ix.X) || !exprSideEffectFree(ix.Index) {

@@ -787,11 +787,9 @@ func (v Value) Pointer() uintptr {
 		if v.IsNil() {
 			return 0
 		}
-		data := v.dataWord()
-		if u, ok := runtime.LookupSynthAddr(data); ok {
-			return u
-		}
 		// Stable placeholder: Wasm GC has no integer address for heap objects.
+		// Packed &arr[i] addresses for fmt %p go through SynthAddr only —
+		// LookupSynthAddr here kept synth/map tables live in fmt hello.
 		return 1
 	default:
 		panic("reflect: call of Value.Pointer on " + v.Kind().String())

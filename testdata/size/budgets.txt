@@ -16,13 +16,10 @@ println	2048
 # stdlib18: ReflectSliceData stub (json slice-cycle keys via UnsafePointer) +
 # recursive named-slice Index/Elem stand-in handling add ~400 B when reflect
 # is live in fmt float; keep hello ≤250 KiB, raise float by 1 KiB only.
-# stdlib20: fmt %p consults LookupSynthAddr (bug260 packing deltas for &arr[i]
-# object elems). NoteElemAddr tables use map[unsafe.Pointer] (iface-boxed eq;
-# Go unsafe.Pointer == traps via ref.cast→eqref) kept in synthaddr.go so
-# EnsureMaps int-only hash specialization stays clean — but every &arr[i] of
-# struct/array elems pulls map runtime into fmt corpora ≈ +16 KiB hello /
-# +6 KiB float / +16 KiB quote vs slice-only tables.
-m8_fmt_hello	270000
+# stdlib20: NoteElemAddr / LookupSynthAddr for bug260 %p packing deltas use
+# slice tables + host refEq (not map[unsafe.Pointer]) so fmt hello does not
+# pull map hash runtime. Stay under prior ceilings.
+m8_fmt_hello	250000
 m8_fmt_map	300000
-m8_fmt_float	312000
-m8_fmt_quote	285000
+m8_fmt_float	301000
+m8_fmt_quote	270000

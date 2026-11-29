@@ -233,6 +233,11 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	if err := rtlink.EnsureReflect(mod, rewriteDir); err != nil {
 		return nil, err
 	}
+	// NoteElemAddr nop only — full synthaddr tables wait until after DCE.
+	if err := rtlink.EnsureNoteElemNop(mod); err != nil {
+		return nil, err
+	}
+	mapHold := rtlink.HoldMapRuntime(mod)
 	// Sched/maps may introduce printstring / printnl via fatal; link if still missing.
 	if err := rtlink.EnsurePrint(mod, rewriteDir); err != nil {
 		return nil, err
@@ -280,7 +285,22 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	ir.PruneDeadInits(mod)
 	// Drop funcs not reachable from exports / ref.func sites.
 	ir.PruneUnreachable(mod)
-	// Second scrub: DCE may have removed the only global.get of a table.
+	// LookupSynthAddr tables only if still reachable (bug260). Else strip nop calls.
+	hadLookup := mod.LookupFunc("runtime.LookupSynthAddr") != nil
+	if err := rtlink.EnsureSynthAddr(mod, rewriteDir, mapHold); err != nil {
+		return nil, err
+	}
+	linkedSynth := !hadLookup && mod.LookupFunc("runtime.LookupSynthAddr") != nil
+	if linkedSynth {
+		lower.LinkPendingInits(mod)
+		if err := desc.Populate(mod, prog); err != nil {
+			return nil, err
+		}
+		if err := lower.RuntimeOps(mod); err != nil {
+			return nil, err
+		}
+	}
+	// Second scrub after late synthaddr / restored maps / note stripping.
 	ir.PruneDeadInits(mod)
 	ir.PruneUnreachable(mod)
 	// Drop TypeDefs only interned by dead bodies (Call's $go.func.* sigs).

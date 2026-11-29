@@ -10,6 +10,10 @@ import "unsafe"
 // and keep every hash* (TestSpecializeMapHashesIntOnly). Map keys use the map
 // runtime's iface-boxed equality — Go unsafe.Pointer == ref.cast→eqref traps
 // on non-eq anyrefs (bug257/crypto).
+//
+// Linked only via EnsureSynthAddr after fmt verb prune / DCE when
+// LookupSynthAddr is still reachable. Otherwise NoteElemAddr is an IR no-op
+// (or stripped) so fmt hello never pulls these tables / map hash runtime.
 var (
 	synthBaseIDs   map[unsafe.Pointer]uintptr
 	synthElemAddrs map[unsafe.Pointer]uintptr
