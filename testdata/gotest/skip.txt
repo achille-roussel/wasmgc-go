@@ -5,6 +5,7 @@
 #
 # Stdlib (encoding/json, gob) StructOf skips live under stdlib/ — see README.
 
+abi/map.go — SetFinalizer: fake GC drains finalizers during map-key construction; no live-temp roots
 abi/part_live.go — unsupported: unsafe
 abi/part_live_2.go — unsupported: unsafe
 finprofiled.go — output mismatch: tiny alloc profiling unavailable under host GC

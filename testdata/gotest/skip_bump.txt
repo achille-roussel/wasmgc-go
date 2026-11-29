@@ -1,1 +1,1 @@
-Fake SetFinalizer lacks stack roots (issue30476/gcstring); encoding/xml Unmarshal still fails with required addr-taken cell preinstall (typeparam/issue48318).
+Fake SetFinalizer lacks reachability roots (issue30476/gcstring/abi/map); encoding/xml Unmarshal still fails with required addr-taken cell preinstall (typeparam/issue48318).
