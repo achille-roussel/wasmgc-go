@@ -36,6 +36,13 @@ type pkgLower struct {
 	// Only then do top-level func values use $go.clos.named + registerFuncPC
 	// (issue58300); gating keeps fmt hello/float under size budgets.
 	needFuncPC bool
+	// needFinRoots is set when this package calls runtime.SetFinalizer.
+	// Function prologues push root frames; pointer locals update slots so
+	// the fake GC can approximate stack/global reachability. Gated so fmt
+	// hello never emits enterRootFrame / noteGlobal.
+	needFinRoots bool
+	// globalRootSlot maps package vars to setGlobalRoot indices.
+	globalRootSlot map[types.Object]int
 }
 
 func (l *pkgLower) lower() error {
@@ -47,10 +54,12 @@ func (l *pkgLower) lower() error {
 	}
 	l.traceCaller = packageUsesCaller(l.info, l.files)
 	l.needFuncPC = packageUsesValuePointer(l.info, l.files)
+	l.needFinRoots = packageUsesSetFinalizer(l.info, l.files)
 	// Runtime stubs define pushFrame/Caller; instrumenting them would
 	// clearRecoverOk inside pushFrame and break deferred recover().
 	if l.pkg != nil && l.pkg.Path() == "runtime" {
 		l.traceCaller = false
+		l.needFinRoots = false
 	}
 	// reflect defines Value.Pointer itself; do not force named clos there.
 	if l.pkg != nil && l.pkg.Path() == "reflect" {
@@ -190,7 +199,7 @@ func (l *pkgLower) lower() error {
 			return err
 		}
 		initStmts = append(initStmts, stmts...)
-		initStmts = append(initStmts, fl.storeGlobalInit(vi.obj, vi.gname, ex))
+		initStmts = append(initStmts, fl.storeGlobalInit(vi.obj, vi.gname, ex)...)
 		return nil
 	}
 	for i := range zeroPending {
@@ -430,7 +439,7 @@ func (l *pkgLower) lowerPkgMultiValueSpec(fl *funcLower, names []*ast.Ident, rhs
 			stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{Op: ir.OpDrop, Args: []ir.Expr{ex}}})
 			continue
 		}
-		stmts = append(stmts, fl.storeGlobalInit(obj, g.Name, ex))
+		stmts = append(stmts, fl.storeGlobalInit(obj, g.Name, ex)...)
 	}
 	return stmts, nil
 }
@@ -479,11 +488,12 @@ func (l *pkgLower) collectAddrTakenGlobals() map[types.Object]bool {
 
 // storeGlobalInit writes the first value of a package global during init.
 // Address-taken scalars are wrapped in a freshly allocated $go.cell.*.
-func (fl *funcLower) storeGlobalInit(obj types.Object, gname string, ex ir.Expr) ir.Stmt {
+func (fl *funcLower) storeGlobalInit(obj types.Object, gname string, ex ir.Expr) []ir.Stmt {
+	var stmts []ir.Stmt
 	if _, ok := fl.pkg.globalCellElem[obj]; ok {
 		g := fl.pkg.globals[obj]
 		cellTy := g.Typ.(*ir.Ref).Named
-		return &ir.ExprStmt{X: &ir.Instr{
+		stmts = []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
 			Op:     ir.OpGlobalSet,
 			Global: gname,
 			Args: []ir.Expr{&ir.Instr{
@@ -491,13 +501,18 @@ func (fl *funcLower) storeGlobalInit(obj types.Object, gname string, ex ir.Expr)
 				Type: &ir.Ref{Named: cellTy},
 				Args: []ir.Expr{ex},
 			}},
-		}}
+		}}}
+	} else {
+		stmts = []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
+			Op:     ir.OpGlobalSet,
+			Global: gname,
+			Args:   []ir.Expr{ex},
+		}}}
 	}
-	return &ir.ExprStmt{X: &ir.Instr{
-		Op:     ir.OpGlobalSet,
-		Global: gname,
-		Args:   []ir.Expr{ex},
-	}}
+	if fl.pkg != nil && fl.pkg.needFinRoots && obj != nil && isFinRootGoType(obj.Type()) {
+		stmts = append(stmts, fl.emitSetGlobalRoot(obj, ex, obj.Type())...)
+	}
+	return stmts
 }
 
 // readGlobal loads a package var, unwrapping $go.cell.*.v when applicable.
@@ -516,9 +531,10 @@ func (fl *funcLower) readGlobal(obj types.Object, g *ir.Global) ir.Expr {
 
 // writeGlobal stores into a package var, updating $go.cell.*.v when applicable.
 func (fl *funcLower) writeGlobal(obj types.Object, g *ir.Global, rhs ir.Expr) []ir.Stmt {
+	var stmts []ir.Stmt
 	if _, ok := fl.pkg.globalCellElem[obj]; ok {
 		cellTy := g.Typ.(*ir.Ref).Named
-		return []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
+		stmts = []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
 			Op:    ir.OpStructSet,
 			Type:  &ir.Ref{Named: cellTy},
 			Field: "v",
@@ -527,12 +543,17 @@ func (fl *funcLower) writeGlobal(obj types.Object, g *ir.Global, rhs ir.Expr) []
 				rhs,
 			},
 		}}}
+	} else {
+		stmts = []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
+			Op:     ir.OpGlobalSet,
+			Global: g.Name,
+			Args:   []ir.Expr{rhs},
+		}}}
 	}
-	return []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
-		Op:     ir.OpGlobalSet,
-		Global: g.Name,
-		Args:   []ir.Expr{rhs},
-	}}}
+	if fl.pkg != nil && fl.pkg.needFinRoots && obj != nil && isFinRootGoType(obj.Type()) {
+		stmts = append(stmts, fl.emitSetGlobalRoot(obj, rhs, obj.Type())...)
+	}
+	return stmts
 }
 
 // needsHeapZero reports whether a package var with no explicit initializer
@@ -619,6 +640,12 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	fl, err := l.newFuncLower(fd, irName)
 	if err != nil {
 		return nil, err
+	}
+	// Enable setRoot during body lowering for named funcs only (wrapFinRoots
+	// later emits enter/leave). Closures keep finFrameActive false.
+	if l.needFinRoots {
+		fl.finFrameActive = true
+		fl.scanKeepAliveVars(fd.Body)
 	}
 
 	// Pre-scan for recover so the prologue is installed before body lowering
@@ -761,6 +788,13 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	}
 	if l.traceCaller {
 		seq = fl.wrapCallerTrace(fd, seq)
+	}
+	// Skip func literals: concurrent go func() { SetFinalizer } (deferfin)
+	// interleaved curFrame updates; named funcs cover abi/map, issue30476,
+	// stackobj. Literals still get setRoot via assigns when inside a named
+	// frame.
+	if l.needFinRoots && fd != nil {
+		seq = fl.wrapFinRoots(fd, seq)
 	}
 
 	locals := append(fl.namedResults, fl.extraLocals...)
