@@ -134,9 +134,7 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 	if err := fl.preinstallClosureCells(fd.Body); err != nil {
 		return nil, err
 	}
-	if err := fl.preinstallAddrTakenCells(fd.Body); err != nil {
-		return nil, err
-	}
+	// Skip preinstallAddrTakenCells — see pkg.go.
 
 	body, err := fl.stmtBlock(fd.Body)
 	if err != nil {

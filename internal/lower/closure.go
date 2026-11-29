@@ -494,9 +494,7 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 	if err := child.preinstallClosureCells(lit.Body); err != nil {
 		return err
 	}
-	if err := child.preinstallAddrTakenCells(lit.Body); err != nil {
-		return err
-	}
+	// Skip preinstallAddrTakenCells — see pkg.go.
 	body, err := child.stmtBlock(lit.Body)
 	if err != nil {
 		return err
