@@ -37,3 +37,12 @@ func (wg *WaitGroup) Wait() {
 		runtime.Semacquire(&wg.wait)
 	}
 }
+
+// Go calls f in a new goroutine and Add/Done around it (Go 1.25).
+func (wg *WaitGroup) Go(f func()) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		f()
+	}()
+}

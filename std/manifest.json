@@ -42,8 +42,8 @@
       "notes": "M9: Get/Head/Post/Do via fetch; ListenAndServe ErrUnsupported"
     },
     "net": {
-      "tier": "out",
-      "notes": "Sockets out of v1; HTTP client is rewrite net/http via fetch"
+      "tier": "rewrite",
+      "notes": "In-memory Pipe/IP only; sockets remain out of v1. HTTP client is rewrite net/http via fetch"
     },
     "slices": {
       "tier": "overlay",
@@ -174,6 +174,10 @@
       "tier": "vendor",
       "notes": "M9: json/v2 dependency"
     },
+    "encoding/gob": {
+      "tier": "rewrite",
+      "notes": "GobEncoder/GobDecoder round-trip only; enough for time.TestTimeGob"
+    },
     "encoding/json": {
       "tier": "vendor",
       "notes": "M9: v1 API backed by v2 (goexperiment.jsonv2); SliceOf/MapOf stay"
@@ -289,6 +293,14 @@
     "testing": {
       "tier": "rewrite",
       "notes": "M10: minimal T/M/MainStart for wasmgc-go test; no testdeps/fuzz"
+    },
+    "testing/synctest": {
+      "tier": "rewrite",
+      "notes": "Stub Test/Wait without fake-clock bubbles; enough for encoding/json TestSynctestMarshal"
+    },
+    "net/http/httptest": {
+      "tier": "rewrite",
+      "notes": "In-process NewServer/NewRequest/NewRecorder; no listen/TLS"
     },
     "internal/testenv": {
       "tier": "rewrite",

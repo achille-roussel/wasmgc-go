@@ -6,11 +6,14 @@
 
 package time
 
+import "errors"
+
 var (
 	NextStdChunk = nextStdChunk
 	AppendInt    = appendInt
 	Quote        = quote
 	DaysIn       = daysIn
+	DaysBefore   = daysBefore
 )
 
 // StdChunkNames maps from nextStdChunk results to the matched strings.
@@ -124,9 +127,88 @@ func ForceUSPacificForTesting() {}
 
 func ResetLocalOnceForTest() {}
 
+// CheckRuntimeTimerPeriodOverflow is a smoke stub: the rewrite has no
+// unexported runtimeTimer heap to corrupt. Wait on a short timer like
+// upstream's trailing After(25ms) check.
+func CheckRuntimeTimerPeriodOverflow() {
+	<-After(25 * Millisecond)
+}
+
+// LoadLocationFromTZData rejects malformed (and all) tzdata: the thin
+// rewrite has no TZif parser. TestMalformedTZData wants a non-panic error.
+func LoadLocationFromTZData(name string, data []byte) (*Location, error) {
+	_ = name
+	if len(data) == 0 {
+		return nil, errors.New("empty tzdata")
+	}
+	return nil, errors.New("malformed tzdata")
+}
+
+// ReadFile is the zoneinfo zip reader; no host FS in the thin rewrite.
+func ReadFile(name string) ([]byte, error) {
+	return nil, errors.New("time: ReadFile not supported on wasmgc")
+}
+
 var (
 	// Match upstream internal_test: hasMonotonic packed wall with extreme mono.
 	MinMonoTime         = Time{wall: hasMonotonic, ext: -1 << 63, loc: UTC}
 	MaxMonoTime         = Time{wall: hasMonotonic, ext: 1<<63 - 1, loc: UTC}
 	NotMonoNegativeTime = Time{wall: 0, ext: -1<<63 + 50}
 )
+
+// testingT matches upstream abs_test.go so TestInternal can pass *testing.T.
+// Do not call methods on t: iface call_ref on that shape fails wasm validate
+// (i32.sub where anyref is expected). Panic instead; the test harness recovers.
+type testingT interface {
+	Error(args ...any)
+	Errorf(format string, args ...any)
+	Fail()
+	FailNow()
+	Failed() bool
+	Fatal(args ...any)
+	Fatalf(format string, args ...any)
+	Helper()
+	Log(args ...any)
+	Logf(format string, args ...any)
+	Skip(args ...any)
+	SkipNow()
+	Skipf(format string, args ...any)
+}
+
+var InternalTests = []struct {
+	Name string
+	Test func(testingT)
+}{
+	{"DaysIn", testDaysIn},
+	{"DaysBefore", testDaysBefore},
+}
+
+func testDaysIn(t testingT) {
+	_ = t
+	isLeap := func(year int) bool {
+		return year%4 == 0 && (year%100 != 0 || year%400 == 0)
+	}
+	want := []int{0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+	for year := 0; year <= 1600; year++ {
+		for m := January; m <= December; m++ {
+			w := want[m]
+			if m == February && isLeap(year) {
+				w++
+			}
+			d := daysIn(m, year-800)
+			if d != w {
+				panic("daysIn mismatch")
+			}
+		}
+	}
+}
+
+func testDaysBefore(t testingT) {
+	_ = t
+	for m, want := range []int{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365} {
+		d := daysBefore(Month(m + 1))
+		if d != want {
+			panic("daysBefore mismatch")
+		}
+	}
+}

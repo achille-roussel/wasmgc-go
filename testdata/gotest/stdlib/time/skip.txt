@@ -1,30 +1,17 @@
 # time — wasmgc-go test skips
-TestAdjustTimers — lower/runtime gaps in time tests
+TestAdjustTimers — lower/runtime: fails under wasmgc (timer adjust)
 TestAfterFuncStarvation — lower/runtime gaps in time tests
 TestAndroidTzdata — lower/runtime gaps in time tests
-TestAusZoneAbbr — lower/runtime gaps in time tests
-TestChan — lower/runtime gaps in time tests
-TestCountMallocs — lower/runtime gaps in time tests
-TestEmbeddedTZData — lower/runtime gaps in time tests
-TestEnvTZUsage — lower/runtime gaps in time tests
-TestEnvVarUsage — lower/runtime gaps in time tests
-TestFirstZone — lower/runtime gaps in time tests
-TestInternal — lower/runtime gaps in time tests
-TestLinkname — lower/runtime gaps in time tests
-TestLoadLocationFromTZData — lower/runtime gaps in time tests
-TestLoadLocationFromTZDataSlim — lower/runtime gaps in time tests
-TestMalformedTZData — lower/runtime gaps in time tests
-TestOverflowPeriodRuntimeTimer — lower/runtime gaps in time tests
-TestOverflowSleep — lower/runtime gaps in time tests
-TestReadFileLimit — lower/runtime gaps in time tests
-TestReset — lower/runtime gaps in time tests
-TestResetResult — lower/runtime gaps in time tests
-TestTimeGob — lower/runtime gaps in time tests
-TestTimerModifiedEarlier — lower/runtime gaps in time tests
-TestTimeWithZoneTransition — lower/runtime gaps in time tests
-TestToEnglishName — lower/runtime gaps in time tests
-TestUSPacificZoneAbbr — lower/runtime gaps in time tests
+TestAusZoneAbbr — windows zoneinfo
+TestCountMallocs — alloc-counting: testing.AllocsPerRun always 0 under host GC
+TestEmbeddedTZData — time/tzdata zipdata not in rewrite
+TestLoadLocationFromTZData — no TZif parser in thin rewrite
+TestLoadLocationFromTZDataSlim — no TZif parser / testdata zip
+TestReadFileLimit — zoneinfo ReadFile has no host FS
+TestResetResult — 100k short timers OOM Node stack segments under joint suite
+TestEnvTZUsage — unix-only build tag; not compiled on wasmgc
+TestToEnglishName — windows zoneinfo
+TestUSPacificZoneAbbr — windows zoneinfo
 TestZeroTimer — hangs under joint time package after other timer tests
-TestZoneBounds — lower/runtime gaps in time tests
-TestTimerGC — TimerGC/Tick via Tick() leaks ticker; joint OOM before ConcurrentTimerReset
+TestTimerGC — TimerGC/Tick via Tick() leaks ticker; joint OOM
 TestLongAdjustTimers — lower/runtime: fails under wasmgc (timer adjust)

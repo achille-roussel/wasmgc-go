@@ -57,3 +57,13 @@ func GOROOT(t *testing.T) string {
 	t.Helper()
 	return ""
 }
+
+// SkipFlaky skips t unless the test binary was started with -flaky.
+// Signature is *testing.T (not testing.TB) to match other wasmgc stubs.
+func SkipFlaky(t *testing.T, issue int) {
+	t.Helper()
+	t.Skipf("skipping known flaky test; see golang.org/issue/%d", issue)
+}
+
+// SkipFlakyNet is a no-op: wasmgc tests do not run on flaky-net builders.
+func SkipFlakyNet(t *testing.T) {}

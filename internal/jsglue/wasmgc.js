@@ -156,6 +156,11 @@ function createScheduler(opts) {
     );
     let ms = Number(ns / 1000000n);
     if (ms < 0) ms = 0;
+    // Node/browsers store setTimeout delay as a signed 32-bit int; values
+    // above 2^31-1 wrap to a ~1ms timeout, so Sleep(max int64) returned
+    // immediately (TestOverflowSleep). Cap at the spec maximum.
+    const maxTimeoutMs = 2147483647;
+    if (ms > maxTimeoutMs) ms = maxTimeoutMs;
     if (timers.has(id)) {
       clearTimeout(timers.get(id));
       timers.delete(id);
