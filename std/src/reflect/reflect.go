@@ -965,7 +965,48 @@ func (v Value) Set(x Value) {
 		v.setSlot(packed)
 		return
 	}
+	// *Struct/*Array slots store the object ref (objptr), not $go.ptr.*.
+	// dataWord of New(T) Normalize-converts the box to a fat ptr; FatPtrSet
+	// then illegal-casts that into the *Struct slot (json nil *T alloc).
+	// *Slice/*Map/… keep the Normalize path — New([]T) boxes a slice header
+	// cell; the *[]T value is a pointer to that cell, not the slice itself.
+	if v.Kind() == Pointer && v.typ != nil {
+		if et := v.Type().Elem(); et != nil && (et.Kind() == Struct || et.Kind() == Array) {
+			var obj unsafe.Pointer
+			switch {
+			case x.flag&flagRefBox != 0:
+				obj = runtime.ReflectUnboxRef(x.data)
+			case x.flag&flagFatPtr != 0:
+				obj = runtime.ReflectFatPtrGet(x.data)
+			default:
+				obj = x.dataWord()
+			}
+			v.setSlotObjPtr(obj)
+			return
+		}
+	}
 	v.setSlot(x.dataWord())
+}
+
+// setSlotObjPtr stores an object-pointer word (*Struct/*Array) without
+// ReflectNormalizeScalarPtr (which would wrap a New box as $go.ptr.ref).
+func (v Value) setSlotObjPtr(obj unsafe.Pointer) {
+	if v.flag&flagField != 0 && v.baseTyp != nil && v.baseTyp.rt != nil {
+		runtime.ReflectCallSetField(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot, obj)
+		return
+	}
+	if v.flag&flagIndex != 0 && v.baseTyp != nil && v.baseTyp.rt != nil {
+		runtime.ReflectCallSetIndex(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot, obj)
+		return
+	}
+	if v.flag&flagFatPtr != 0 {
+		runtime.ReflectFatPtrSet(v.data, obj)
+		return
+	}
+	if v.flag&flagRefBox != 0 {
+		runtime.ReflectSetBoxRef(v.data, obj)
+		return
+	}
 }
 
 func (v Value) SetBool(x bool) {
@@ -1337,7 +1378,33 @@ func (v Value) SetMapIndex(key, elem Value) {
 		// delete — not required for json exit; no-op for now
 		return
 	}
-	runtime.ReflectMapAssign(v.dataWord(), key.Interface(), elem.Interface())
+	// Struct/array elems are object refs; Interface() would alias New().Elem()
+	// scratch that json reuses across keys. Snapshot before map storage.
+	var val any
+	switch elem.Kind() {
+	case Struct, Array:
+		dst := New(elem.Type()).Elem()
+		if elem.Kind() == Struct {
+			n := elem.NumField()
+			for i := 0; i < n; i++ {
+				df := dst.Field(i)
+				df.flag &^= flagRO
+				if df.flag&flagAddr == 0 {
+					continue
+				}
+				df.Set(elem.Field(i))
+			}
+		} else {
+			n := elem.Len()
+			for i := 0; i < n; i++ {
+				dst.Index(i).Set(elem.Index(i))
+			}
+		}
+		val = runtime.ReflectIface(elem.typ.rt, dst.dataWord())
+	default:
+		val = elem.Interface()
+	}
+	runtime.ReflectMapAssign(v.dataWord(), key.Interface(), val)
 }
 
 func (v Value) Grow(n int) {
