@@ -526,6 +526,26 @@ func namedSliceElemRefers(named *types.Named, elem types.Type) bool {
 	return walk(elem)
 }
 
+// namedRecursivePtrArray reports type T whose underlying is *[N]U where U
+// refers back to T (bug336: type T18 *[10]T19; type T19 T18).
+func namedRecursivePtrArray(named *types.Named) bool {
+	u := named.Underlying()
+	p, ok := u.(*types.Pointer)
+	if !ok {
+		return false
+	}
+	arr, ok := types.Unalias(p.Elem()).Underlying().(*types.Array)
+	if !ok {
+		return false
+	}
+	return namedSliceElemRefers(named, arr.Elem())
+}
+
+func namedRecursiveArrayName(named *types.Named) string {
+	pkg := pkgIRPrefix(named.Obj().Pkg())
+	return "$go.array.named." + pkg + "." + named.Obj().Name() + mono.NamedIRSuffix(named) + mono.LocalTypeSuffix(named.Obj())
+}
+
 func (l *pkgLower) mapArray(t *types.Array) (ir.Type, error) {
 	arrName, _, err := l.ensureArrayType(t.Elem())
 	if err != nil {
@@ -746,6 +766,22 @@ func (l *pkgLower) ensureArrayType(elem types.Type) (string, ir.Type, error) {
 			})
 			return "$go.i16s", ir.TypeI16, nil
 		}
+	}
+	// type T *[N]T (and type U T aliases): mapType(T) → mapPointer → mapArray
+	// → ensureArrayType(T) would recurse forever. Reserve a self-referential
+	// array whose elem is (ref null array) — same shape as *[N]T object ptrs.
+	if named, ok := elem.(*types.Named); ok && namedRecursivePtrArray(named) {
+		arrName := namedRecursiveArrayName(named)
+		if existing := l.mod.LookupType(arrName); existing != nil {
+			return arrName, &ir.Ref{Null: true, Named: arrName}, nil
+		}
+		l.mod.InternType(&ir.TypeDef{
+			Name:    arrName,
+			Kind:    ir.TypeArray,
+			Elem:    &ir.Ref{Null: true, Named: arrName},
+			ElemMut: true,
+		})
+		return arrName, &ir.Ref{Null: true, Named: arrName}, nil
 	}
 	elemIR, err := l.mapType(elem)
 	if err != nil {
