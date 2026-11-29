@@ -2714,10 +2714,10 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 			if keyGo := fl.goTypeOfLocal(keyVar); keyGo != nil && isIface(keyGo) && !isTypeParam(keyGo) {
 				kx = fl.boxIRToIface(keyEx, types.Typ[types.Int], keyGo)
 			}
-			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(keyVar, kx))
+			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignLocalSync(keyObj, keyVar, kx)...)
 		}
 		if valVar != nil {
-			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(valVar, elem))
+			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignLocalSync(valObj, valVar, elem)...)
 		}
 	}
 	// Same as forStmt: body locals are per-iteration (issue19113 args/n capture).

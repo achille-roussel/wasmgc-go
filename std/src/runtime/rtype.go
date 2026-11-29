@@ -353,89 +353,9 @@ func ClosFuncPC(clos unsafe.Pointer) uintptr
 // Body-less: desc fills when reflect.Value.Pointer / fmt %p needs it.
 func FatPtrBaseIndex(data unsafe.Pointer) (base unsafe.Pointer, index int32, ok bool)
 
-// Synthetic pointer addresses for reflect.Value.Pointer / fmt %p.
-// Wasm GC has no integer address space; invent stable uintptrs so consecutive
-// array element pointers differ by the Go element size (fixedbugs/bug260).
-//
-// &arr[i] for struct/array elems is an object pointer (the element ref), not a
-// fat pointer — lower.NoteElemAddr records baseID+index*elemsize keyed by that
-// element so Pointer/%p can still recover the packing delta.
-//
-// Use slices rather than map[unsafe.Pointer]T so int-only map programs do not
-// pull every runtime.hash* through this package (TestSpecializeMapHashesIntOnly).
-type synthPair struct {
-	p    unsafe.Pointer
-	addr uintptr
-}
-
-var (
-	synthBaseIDs   []synthPair
-	synthElemAddrs []synthPair
-	nextSynthBase  uintptr = 0x1000
-)
-
-func synthLookup(tab []synthPair, p unsafe.Pointer) (uintptr, bool) {
-	for i := range tab {
-		if tab[i].p == p {
-			return tab[i].addr, true
-		}
-	}
-	return 0, false
-}
-
-func synthStore(tab *[]synthPair, p unsafe.Pointer, addr uintptr) {
-	for i := range *tab {
-		if (*tab)[i].p == p {
-			(*tab)[i].addr = addr
-			return
-		}
-	}
-	*tab = append(*tab, synthPair{p: p, addr: addr})
-}
-
-// SynthBaseID returns a stable non-zero identity for a heap object used as a
-// fat-pointer base (or as a non-fat pointer value).
-func SynthBaseID(base unsafe.Pointer) uintptr {
-	if base == nil {
-		return 0
-	}
-	if id, ok := synthLookup(synthBaseIDs, base); ok {
-		return id
-	}
-	id := nextSynthBase
-	// Large stride so index*elemsize for one base cannot collide with the next.
-	nextSynthBase += 1 << 20
-	synthStore(&synthBaseIDs, base, id)
-	return id
-}
-
-// SynthPtrAddr builds baseID + index*elemSize for %p / Value.Pointer.
-func SynthPtrAddr(base unsafe.Pointer, index int32, elemSize uintptr) uintptr {
-	if base == nil {
-		return 0
-	}
-	if elemSize == 0 {
-		elemSize = 1
-	}
-	return SynthBaseID(base) + uintptr(index)*elemSize
-}
-
-// NoteElemAddr records a synthetic address for an object-pointer element of an
-// array/slice (lower injects this at &arr[i] for struct/array elems).
-func NoteElemAddr(elem, base unsafe.Pointer, index int32, elemSize uintptr) {
-	if elem == nil {
-		return
-	}
-	synthStore(&synthElemAddrs, elem, SynthPtrAddr(base, index, elemSize))
-}
-
-// LookupSynthAddr returns a previously NoteElemAddr'd synthetic address.
-func LookupSynthAddr(p unsafe.Pointer) (uintptr, bool) {
-	if p == nil {
-		return 0, false
-	}
-	return synthLookup(synthElemAddrs, p)
-}
+// Synthetic pointer addresses (NoteElemAddr / SynthBaseID / …) live in
+// synthaddr.go so EnsureMaps can typecheck rtype.go without map[unsafe.Pointer]
+// (TestSpecializeMapHashesIntOnly).
 
 // ReflectFuncNumIn reads $go.extra.func.numIn.
 func ReflectFuncNumIn(extra unsafe.Pointer) int

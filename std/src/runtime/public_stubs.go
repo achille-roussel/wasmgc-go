@@ -46,21 +46,53 @@ func clearFinalizer(obj any) {
 	}
 }
 
+// kept blocks finalizers for objects still "live" across GC (issue30476 /
+// gcstring). Real GC uses stack roots; we approximate with KeepAlive.
+// Slice not map — avoid pulling map runtime into every GC user.
+var kept []any
+
+func keptHas(x any) bool {
+	for _, y := range kept {
+		if y == x {
+			return true
+		}
+	}
+	return false
+}
+
 // GC is a no-op for collection (host GC). Yield so a goroutine spinning on
 // GC() cannot livelock the single JSPI activation (issue30977 / issue25897a).
-// Also runs SetFinalizer callbacks queued since the last GC (newest first).
+// Also runs SetFinalizer callbacks queued since the last GC (newest first),
+// skipping objects marked by KeepAlive since the previous GC.
 func GC() {
 	gcGosched()
 	q := finq
 	finq = nil
+	var rest []finentry
 	for i := len(q) - 1; i >= 0; i-- {
-		if q[i].fn != nil {
-			q[i].fn()
+		e := q[i]
+		if e.fn == nil {
+			continue
 		}
+		if keptHas(e.obj) {
+			rest = append(rest, e)
+			continue
+		}
+		e.fn()
 	}
+	// Preserve kept entries in original relative order for a later GC.
+	for i := len(rest) - 1; i >= 0; i-- {
+		finq = append(finq, rest[i])
+	}
+	kept = nil
 }
 
-func KeepAlive(x any) {}
+func KeepAlive(x any) {
+	if keptHas(x) {
+		return
+	}
+	kept = append(kept, x)
+}
 
 // SetFinalizer queues finalizer to run on the next GC. The lowerer rewrites
 // SetFinalizer(obj, fn) into registerFinalizer(func(){ fn(obj) }) so the

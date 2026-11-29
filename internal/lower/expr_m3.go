@@ -12,12 +12,20 @@ import (
 )
 
 // addrOfObjectIndex lowers &arr[i] / &s[i] when the element type is a struct or
-// array (object pointer). The result is still the element object ref, but we
-// also call runtime.NoteElemAddr so %p / Value.Pointer see base+index*size.
+// array (object pointer). The result is still the element object ref. When the
+// base and index are side-effect-free (and not in package runtime — select's
+// &scases[i] must not be re-evaluated), also call runtime.NoteElemAddr so %p
+// sees base+index*size (bug260).
 func (fl *funcLower) addrOfObjectIndex(ix *ast.IndexExpr, elemTy types.Type, ptrTy ir.Type) (ir.Expr, []ir.Stmt, error) {
 	elem, stmts, err := fl.expr(ix, ptrTy)
 	if err != nil {
 		return nil, nil, err
+	}
+	if fl.pkg != nil && fl.pkg.pkg != nil && fl.pkg.pkg.Path() == "runtime" {
+		return elem, stmts, nil
+	}
+	if !exprSideEffectFree(ix.X) || !exprSideEffectFree(ix.Index) {
+		return elem, stmts, nil
 	}
 	base, bstmts, err := fl.expr(ix.X, nil)
 	if err != nil {
@@ -77,6 +85,19 @@ func (fl *funcLower) addrOfObjectIndex(ix *ast.IndexExpr, elemTy types.Type, ptr
 		},
 	}})
 	return fl.useVar(ev), stmts, nil
+}
+
+func exprSideEffectFree(e ast.Expr) bool {
+	switch e := e.(type) {
+	case *ast.Ident, *ast.BasicLit:
+		return true
+	case *ast.ParenExpr:
+		return exprSideEffectFree(e.X)
+	case *ast.SelectorExpr:
+		return exprSideEffectFree(e.X)
+	default:
+		return false
+	}
 }
 
 func (fl *funcLower) addrOf(x ast.Expr, want ir.Type) (ir.Expr, []ir.Stmt, error) {

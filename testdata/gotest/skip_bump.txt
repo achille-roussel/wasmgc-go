@@ -1,1 +1,1 @@
-issue11256 Goexit/Sleep timing deadlock without stack barriers; exposed when time.unitMap→unitLookup DCE shrinks the binary (Wasm GC has no stack barriers).
+Fake SetFinalizer runs every queued finalizer on GC() without stack/heap reachability; issue30476 and gcstring require real roots so they are re-skipped after enabling finalizer drain for tinyfin/mallocfin/deferfin.

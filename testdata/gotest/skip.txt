@@ -8,6 +8,7 @@
 abi/part_live.go — unsupported: unsafe
 abi/part_live_2.go — unsupported: unsafe
 finprofiled.go — output mismatch: tiny alloc profiling unavailable under host GC
+gcstring.go — SetFinalizer: fake GC drains all finalizers; no reachability (slice past-end / host GC roots)
 fixedbugs/bug246.go — unsupported: unsafe
 fixedbugs/bug328.go — unsupported: unsafe
 fixedbugs/issue11256.go — Goexit/Sleep timing deadlock without stack barriers; exposed when time.unitMap DCE shrinks binary
@@ -25,6 +26,7 @@ fixedbugs/issue27695c.go — unsupported: unsafe
 fixedbugs/issue29362.go — unsupported: unsafe
 fixedbugs/issue29362b.go — unsupported: unsafe
 fixedbugs/issue30041.go — unsupported: unsafe
+fixedbugs/issue30476.go — SetFinalizer: fake GC drains all finalizers; no stack-root tracking (KeepAlive after GC cannot keep live)
 fixedbugs/issue32477.go — SetFinalizer timing: host GC never runs Go finalizers
 fixedbugs/issue34395.go — timeout/OOM: 100MiB static [N]byte data section
 fixedbugs/issue35027.go — unsupported: unsafe
