@@ -158,9 +158,14 @@ func goready(id int32) {
 }
 
 // Gosched yields to a macrotask so spawned goroutines and timers can run.
+// Save/restore $g: JSPI may clobber the global while other activations run.
+// Without this, Stop's Gosched during panic unwind (TestIssue5745) loses
+// gp.panic and recover returns nil.
 func Gosched() {
 	checkDeadlock(waitReasonGosched)
+	saved := gp
 	goschedImport()
+	gp = saved
 }
 
 // NumGoroutine returns started goroutines that have not returned.
@@ -174,10 +179,21 @@ func checkDeadlock(reason int32) {
 	if reason == waitReasonHostCallback {
 		return
 	}
+	// Gosched yields and resumes the current goroutine; it is not a
+	// permanent park. Treating it as one false-deadlocks ken/chan1
+	// (receivers parked, main Gosched before send).
+	if reason == waitReasonGosched {
+		return
+	}
 	// Runnable after this park: other unparked goroutines, the run queue,
 	// timers, and goroutines already readied but not yet resumed.
 	runnableElse := (ngo - nparked - 1) + runqLen + npendingReady
 	if runnableElse > 0 || ntimers > 0 {
+		return
+	}
+	// Another parked G may be the complementary end of an unbuffered
+	// send/recv (chan/nonblock.go: tickerLoop blocked on send, main recv).
+	if nparked > 0 && (reason == waitReasonChanSend || reason == waitReasonChanRecv || reason == waitReasonChanSelect) {
 		return
 	}
 	// Only this goroutine would remain, and it is about to park with no timer.

@@ -23,4 +23,17 @@ func GetArgc() int { return int(getArgc()) }
 func GetArg(i int) string { return getArgString(int32(i)) }
 
 // Getenv looks up key in the host environment (process.env on Node).
-func Getenv(key string) (string, bool) { return getEnvString(key) }
+// A single-slot Setenv override (no map) lets testing.T.Setenv work
+// without leaking hmap into fmt hello.
+var setenvKey, setenvVal string
+
+func Getenv(key string) (string, bool) {
+	if setenvKey != "" && key == setenvKey {
+		return setenvVal, true
+	}
+	return getEnvString(key)
+}
+
+func Setenv(key, value string) {
+	setenvKey, setenvVal = key, value
+}

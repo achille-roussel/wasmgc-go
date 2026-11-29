@@ -5,6 +5,7 @@ package http
 import (
 	"errors"
 	"io"
+	"sync"
 	"syscall/js"
 )
 
@@ -39,12 +40,19 @@ func (h *Header) Set(key, value string) {
 	h.pairs = append(h.pairs, headerKV{key, value})
 }
 
+// Common HTTP methods used by tests.
+const (
+	MethodGet  = "GET"
+	MethodPost = "POST"
+	MethodHead = "HEAD"
+)
+
 // Request is a minimal HTTP request for Do.
 type Request struct {
 	Method string
 	URL    string
 	Header Header
-	Body   io.Reader
+	Body   io.ReadCloser
 }
 
 // Body is the response body (concrete so Read needs no iface dispatch).
@@ -84,7 +92,11 @@ type Response struct {
 }
 
 // Get issues a GET to url via host js.httpGet (fetch + text).
+// httptest.NewServer URLs are served in-process (no listen/fetch).
 func Get(url string) (*Response, error) {
+	if resp, ok := serveTest(url); ok {
+		return resp, nil
+	}
 	status, body, err := js.HTTPGet(url)
 	if err != nil {
 		return nil, err
@@ -173,10 +185,139 @@ type Handler interface {
 	ServeHTTP(ResponseWriter, *Request)
 }
 
+// HandlerFunc adapts a function to Handler.
+type HandlerFunc func(ResponseWriter, *Request)
+
+func (f HandlerFunc) ServeHTTP(w ResponseWriter, r *Request) { f(w, r) }
+
 // ResponseWriter is a stub for the Handler interface.
 type ResponseWriter interface {
 	Header() Header
 	Write([]byte) (int, error)
 	WriteHeader(statusCode int)
+}
+
+// MaxBytesError is returned by MaxBytesReader when its read limit is exceeded.
+type MaxBytesError struct {
+	Limit int64
+}
+
+func (e *MaxBytesError) Error() string { return "http: request body too large" }
+
+type maxBytesReader struct {
+	r   io.ReadCloser
+	n   int64
+	lim int64
+	err error
+}
+
+// MaxBytesReader returns a ReadCloser that returns a MaxBytesError after n bytes.
+func MaxBytesReader(w ResponseWriter, r io.ReadCloser, n int64) io.ReadCloser {
+	_ = w
+	if n < 0 {
+		n = 0
+	}
+	return &maxBytesReader{r: r, n: n, lim: n}
+}
+
+func (l *maxBytesReader) Read(p []byte) (int, error) {
+	if l.err != nil {
+		return 0, l.err
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if int64(len(p))-1 > l.n {
+		p = p[:l.n+1]
+	}
+	n, err := l.r.Read(p)
+	if int64(n) <= l.n {
+		l.n -= int64(n)
+		l.err = err
+		return n, err
+	}
+	n = int(l.n)
+	l.n = 0
+	l.err = &MaxBytesError{Limit: l.lim}
+	return n, l.err
+}
+
+func (l *maxBytesReader) Close() error {
+	if l.r == nil {
+		return nil
+	}
+	return l.r.Close()
+}
+
+type memResponse struct {
+	hdr  Header
+	code int
+	buf  []byte
+}
+
+func (m *memResponse) Header() Header { return m.hdr }
+func (m *memResponse) WriteHeader(code int) {
+	if m.code == 0 {
+		m.code = code
+	}
+}
+func (m *memResponse) Write(b []byte) (int, error) {
+	if m.code == 0 {
+		m.code = 200
+	}
+	m.buf = append(m.buf, b...)
+	return len(b), nil
+}
+
+type testEntry struct {
+	url string
+	h   Handler
+}
+
+var (
+	testMu   sync.Mutex
+	testSvrs []testEntry
+)
+
+// RegisterTestServer routes Get(url) to h in-process (httptest.NewServer).
+func RegisterTestServer(url string, h Handler) {
+	testMu.Lock()
+	testSvrs = append(testSvrs, testEntry{url: url, h: h})
+	testMu.Unlock()
+}
+
+// UnregisterTestServer drops a RegisterTestServer route.
+func UnregisterTestServer(url string) {
+	testMu.Lock()
+	n := 0
+	for _, e := range testSvrs {
+		if e.url != url {
+			testSvrs[n] = e
+			n++
+		}
+	}
+	testSvrs = testSvrs[:n]
+	testMu.Unlock()
+}
+
+func serveTest(url string) (*Response, bool) {
+	testMu.Lock()
+	var h Handler
+	for _, e := range testSvrs {
+		if e.url == url {
+			h = e.h
+			break
+		}
+	}
+	testMu.Unlock()
+	if h == nil {
+		return nil, false
+	}
+	rec := &memResponse{code: 200}
+	h.ServeHTTP(rec, &Request{Method: MethodGet, URL: url})
+	return &Response{
+		StatusCode: rec.code,
+		Body:       &Body{s: string(rec.buf)},
+	}, true
 }
 

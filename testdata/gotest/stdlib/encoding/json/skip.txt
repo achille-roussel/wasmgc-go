@@ -1,7 +1,2 @@
 # encoding/json — wasmgc-go test skips
 BenchmarkTypeFieldsCache — reflect.StructOf (encoding/json/bench_test.go; field list not a constant struct in B)
-TestBlocking — lower/runtime/reflect gaps in encoding/json tests
-TestDecoderMaxBytesError — lower/runtime/reflect gaps in encoding/json tests
-TestHTTPDecoding — lower/runtime/reflect gaps in encoding/json tests
-TestInvalidUnmarshal — lower/runtime/reflect gaps in encoding/json tests
-TestSynctestMarshal — lower/runtime/reflect gaps in encoding/json tests

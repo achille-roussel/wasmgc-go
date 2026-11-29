@@ -322,7 +322,7 @@ func (t *T) SkipNow() {
 }
 func (t *T) Cleanup(f func())         { _ = f }
 func (t *T) TempDir() string          { t.Skip("TempDir not supported on wasmgc"); return "" }
-func (t *T) Setenv(key, value string) { _, _ = key, value }
+func (t *T) Setenv(key, value string) { _ = os.Setenv(key, value) }
 
 // Run runs a subtest.
 func (t *T) Run(name string, f func(t *T)) bool {

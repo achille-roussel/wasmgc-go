@@ -117,6 +117,15 @@ func Getenv(key string) string {
 	return v
 }
 
+func Setenv(key, value string) error {
+	runtime.Setenv(key, value)
+	return nil
+}
+
+func LookupEnv(key string) (string, bool) {
+	return runtime.Getenv(key)
+}
+
 func Environ() []string { return syscall.Environ() }
 
 func Getwd() (string, error) { return syscall.Getwd() }

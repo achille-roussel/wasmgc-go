@@ -284,7 +284,7 @@ func (fl *funcLower) deferClosure(call *ast.CallExpr) (ir.Expr, []ir.Stmt, error
 				for i := 0; i < nargs; i++ {
 					args = append(args, fieldOf("a"+deferItoa(i)))
 				}
-				return []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: target, Args: args}}, &ir.Return{}}, nil
+				return child.deferredDiscardCall(&ir.Instr{Op: ir.OpCall, Func: target, Args: args}, fsig)
 			}
 		} else if _, ok := obj.(*types.Var); ok {
 			// Func value variable.
@@ -384,7 +384,7 @@ func (fl *funcLower) deferClosure(call *ast.CallExpr) (ir.Expr, []ir.Stmt, error
 				} else {
 					call = &ir.Instr{Op: ir.OpCall, Func: target, Args: args}
 				}
-				return []ir.Stmt{&ir.ExprStmt{X: call}, &ir.Return{}}, nil
+				return child.deferredDiscardCall(call, msig)
 			}
 		} else {
 			// package.Func
@@ -403,7 +403,7 @@ func (fl *funcLower) deferClosure(call *ast.CallExpr) (ir.Expr, []ir.Stmt, error
 				for i := 0; i < nCap; i++ {
 					args = append(args, fieldOf("a"+deferItoa(i)))
 				}
-				return []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: name, Args: args}}, &ir.Return{}}, nil
+				return child.deferredDiscardCall(&ir.Instr{Op: ir.OpCall, Func: name, Args: args}, fsig)
 			}
 		}
 	case *ast.FuncLit:
@@ -918,11 +918,35 @@ func (fl *funcLower) emitCallRefStmts(fnVal ir.Expr, fsig *types.Signature, argA
 		callArgs = append(callArgs, argAt(i))
 	}
 	callArgs = append(callArgs, castFn)
-	return []ir.Stmt{
-		nilCheck,
-		&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCallRef, Type: &ir.Ref{Named: funcTy}, Args: callArgs}},
-		&ir.Return{},
-	}, nil
+	call := ir.Expr(&ir.Instr{Op: ir.OpCallRef, Type: &ir.Ref{Named: funcTy}, Args: callArgs})
+	body, err := fl.deferredDiscardCall(call, fsig)
+	if err != nil {
+		return nil, err
+	}
+	return append([]ir.Stmt{nilCheck}, body...), nil
+}
+
+// deferredDiscardCall runs call inside a func() defer thunk, assigning every
+// result to a temp so IR verify accepts multi-value callees (Write returns
+// (int, error); ExprStmt of that Call became a 1-dest assign in RuntimeOps).
+func (fl *funcLower) deferredDiscardCall(call ir.Expr, fsig *types.Signature) ([]ir.Stmt, error) {
+	nRes := 0
+	if fsig != nil {
+		nRes = fsig.Results().Len()
+	}
+	if nRes == 0 {
+		return []ir.Stmt{&ir.ExprStmt{X: call}, &ir.Return{}}, nil
+	}
+	lhs := make([]ir.Dest, nRes)
+	for i := 0; i < nRes; i++ {
+		ty, err := fl.mapType(fsig.Results().At(i).Type())
+		if err != nil {
+			return nil, err
+		}
+		t := fl.newTemp(ty)
+		lhs[i] = ir.Dest{Temp: t, Name: t.Name}
+	}
+	return []ir.Stmt{&ir.Assign{Lhs: lhs, Rhs: call}, &ir.Return{}}, nil
 }
 
 func deferItoa(i int) string {

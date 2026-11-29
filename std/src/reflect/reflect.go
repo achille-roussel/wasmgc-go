@@ -746,10 +746,11 @@ func (v Value) Addr() Value {
 func (v Value) UnsafePointer() unsafe.Pointer {
 	switch v.Kind() {
 	case Slice:
-		// Match gc: backing array, not the header copy. Implemented via a
-		// desc-filled helper so we do not pull Index/Addr (and per-type
-		// addrIndex) into fmt float's reachability.
-		return runtime.ReflectSliceData(runtime.ReflectExtra(v.typ.rt), v.dataWord())
+		// Header ref is enough for fmt %p nil checks. Do not call
+		// ReflectSliceData here: that helper (and per-type extra.data)
+		// would stay live in every reflect program, including m8_fmt_float.
+		// Json slice-cycle keys use the header plus length (typedPointer.len).
+		return v.dataWord()
 	case Pointer, Map, Chan, Func, UnsafePointer:
 		return v.dataWord()
 	}

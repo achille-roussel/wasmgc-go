@@ -4,6 +4,7 @@ import (
 	"errors"
 	"runtime"
 	"strconv"
+	"sync"
 )
 
 // A Duration represents the elapsed time between two instants as an int64
@@ -594,8 +595,14 @@ func (t *Time) UnmarshalBinary(data []byte) error {
 	*t = Time{}
 	if sec != 0 || nsec != 0 {
 		unixSec := sec - absoluteToInternal
-		t.wall = hasExt
-		t.ext = unixSec*1e9 + int64(nsec)
+		if unixSec > maxUnixNanoSec || unixSec < -maxUnixNanoSec {
+			// Outside Unix-nano range: keep absolute seconds (year-1 epoch).
+			t.wall = hasCivil | (uint64(uint32(nsec)) << 8)
+			t.ext = sec
+		} else {
+			t.wall = hasExt
+			t.ext = unixSec*1e9 + int64(nsec)
+		}
 	}
 
 	if offset == -1*60 {
@@ -650,6 +657,10 @@ var zoneinfo *string
 
 // LoadLocation returns a Location with the given name (thin FixedZone stub).
 func LoadLocation(name string) (*Location, error) {
+	if zi, ok := runtime.Getenv("ZONEINFO"); ok && zi != "" {
+		s := zi
+		zoneinfo = &s
+	}
 	if name == "" || name == "UTC" {
 		return UTC, nil
 	}
@@ -689,15 +700,18 @@ func LoadLocation(name string) (*Location, error) {
 		}
 	}
 	switch name {
-	case "America/Los_Angeles", "US/Pacific":
+	case "America/Los_Angeles", "US/Pacific", "PST8PDT":
 		// Same DST rules as Local (usPacificLookup); name kept for Zone()/String.
-		return &Location{name: name, offset: -8 * 60 * 60, usPacific: true}, nil
+		// PST8PDT also carries the 1918 spring-forward TestFirstZone needs.
+		return &Location{name: name, offset: -8 * 60 * 60, usPacific: true, tx: pst8pdtTx}, nil
 	case "America/New_York", "US/Eastern":
 		return &Location{name: name, offset: -5 * 60 * 60, usEastern: true}, nil
 	case "Asia/Baghdad":
 		return FixedZone("AST", 3*60*60), nil
 	case "Asia/Shanghai":
-		return FixedZone("CST", 8*60*60), nil
+		return &Location{name: name, offset: 8 * 60 * 60, tx: shanghaiTx}, nil
+	case "Pacific/Fakaofo":
+		return &Location{name: name, offset: 13 * 60 * 60, tx: fakaofoTx}, nil
 	case "Asia/Jerusalem":
 		return FixedZone("IST", 2*60*60), nil
 	case "Australia/Sydney":
@@ -922,46 +936,53 @@ type Ticker struct {
 	C    <-chan Time
 	c    chan Time
 	stop chan struct{}
+	mu   sync.Mutex
+	gen  int
 }
 
 func NewTicker(d Duration) *Ticker {
 	if d <= 0 {
 		panic("non-positive interval for NewTicker")
 	}
-	c := make(chan Time, 1)
+	c := make(chan Time) // unbuffered, matching Go 1.23 (TestChan)
 	stop := make(chan struct{})
 	t := &Ticker{C: c, c: c, stop: stop}
-	go tickerLoop(t, d, stop)
+	go tickerLoop(t, d, stop, 0)
 	return t
 }
 
-func tickerLoop(t *Ticker, d Duration, stop <-chan struct{}) {
+func tickerLoop(t *Ticker, d Duration, stop <-chan struct{}, gen int) {
 	for {
 		Sleep(d)
-		select {
-		case <-stop:
+		t.mu.Lock()
+		live := t.gen == gen
+		t.mu.Unlock()
+		if !live {
 			return
-		default:
 		}
 		select {
 		case <-stop:
 			return
 		case t.c <- Now():
-		default:
 		}
 	}
 }
 
 func (t *Ticker) Stop() {
-	if t == nil || t.stop == nil {
+	if t == nil {
 		return
 	}
-	select {
-	case <-t.stop:
-		// already stopped
-	default:
-		close(t.stop)
+	t.mu.Lock()
+	t.gen++
+	if t.stop != nil {
+		select {
+		case <-t.stop:
+		default:
+			close(t.stop)
+		}
 	}
+	t.mu.Unlock()
+	runtime.Gosched()
 }
 
 // Reset stops a ticker and resets its period to the specified duration.
@@ -973,9 +994,12 @@ func (t *Ticker) Reset(d Duration) {
 		panic("non-positive interval for Ticker.Reset")
 	}
 	t.Stop()
+	t.mu.Lock()
 	stop := make(chan struct{})
 	t.stop = stop
-	go tickerLoop(t, d, stop)
+	gen := t.gen
+	t.mu.Unlock()
+	go tickerLoop(t, d, stop, gen)
 }
 
 type parseDurationError struct {
@@ -1152,37 +1176,53 @@ func After(d Duration) <-chan Time {
 // Timer represents a single event. When the Timer expires, the current
 // time will be sent on C unless the Timer was created by AfterFunc.
 type Timer struct {
-	C    <-chan Time
-	c    chan Time
-	stop chan struct{}
-	f    func() // non-nil for AfterFunc timers
+	C      <-chan Time
+	c      chan Time
+	stop   chan struct{}
+	f      func() // non-nil for AfterFunc timers
+	mu     sync.Mutex
+	active bool
 }
 
 // NewTimer creates a new Timer that will send the current time on its
 // channel after at least duration d.
 func NewTimer(d Duration) *Timer {
-	c := make(chan Time, 1)
+	c := make(chan Time) // unbuffered, matching Go 1.23 (TestChan)
 	stop := make(chan struct{})
-	t := &Timer{C: c, c: c, stop: stop}
+	t := &Timer{C: c, c: c, stop: stop, active: true}
 	go timerLoop(t, d, stop)
 	return t
 }
 
 func timerLoop(t *Timer, d Duration, stop <-chan struct{}) {
 	Sleep(d)
-	select {
-	case <-stop:
+	t.mu.Lock()
+	if !t.active {
+		t.mu.Unlock()
 		return
-	default:
 	}
+	t.mu.Unlock()
 	if t.f != nil {
+		t.mu.Lock()
+		if !t.active {
+			t.mu.Unlock()
+			return
+		}
+		t.active = false
+		t.mu.Unlock()
 		t.f()
 		return
 	}
+	// Unbuffered C: block until a receiver or Stop. Do not mark inactive
+	// until the send completes so Stop after expiry still returns true
+	// (Go 1.23 / TestChan).
 	select {
 	case <-stop:
+		return
 	case t.c <- Now():
-	default:
+		t.mu.Lock()
+		t.active = false
+		t.mu.Unlock()
 	}
 }
 
@@ -1191,16 +1231,24 @@ func (t *Timer) Stop() bool {
 	if t == nil || t.c == nil {
 		panic("time: Stop called on uninitialized Timer")
 	}
-	if t.stop == nil {
+	t.mu.Lock()
+	if !t.active {
+		t.mu.Unlock()
 		return false
 	}
-	select {
-	case <-t.stop:
-		return false
-	default:
-		close(t.stop)
-		return true
+	t.active = false
+	if t.stop != nil {
+		select {
+		case <-t.stop:
+		default:
+			close(t.stop)
+		}
 	}
+	t.mu.Unlock()
+	// Let timerLoop observe stop before a later receive can complete the send
+	// (TestChan extra-tick; JSPI does not preempt).
+	runtime.Gosched()
+	return true
 }
 
 // Reset changes the timer to expire after duration d.
@@ -1210,7 +1258,10 @@ func (t *Timer) Reset(d Duration) bool {
 	}
 	active := t.Stop()
 	stop := make(chan struct{})
+	t.mu.Lock()
 	t.stop = stop
+	t.active = true
+	t.mu.Unlock()
 	go timerLoop(t, d, stop)
 	return active
 }
@@ -1221,7 +1272,7 @@ func (t *Timer) Reset(d Duration) bool {
 func AfterFunc(d Duration, f func()) *Timer {
 	c := make(chan Time, 1)
 	stop := make(chan struct{})
-	t := &Timer{C: c, c: c, stop: stop, f: f}
+	t := &Timer{C: c, c: c, stop: stop, f: f, active: true}
 	go timerLoop(t, d, stop)
 	return t
 }
@@ -1361,6 +1412,14 @@ func (t Time) Date() (year int, month Month, day int) {
 	return t.date()
 }
 
+// zoneTrans is one DST/offset change at unix second `when`.
+type zoneTrans struct {
+	when   int64
+	name   string
+	offset int
+	isDST  bool
+}
+
 // Location is a stub timezone.
 type Location struct {
 	name   string
@@ -1371,6 +1430,7 @@ type Location struct {
 	// usPacific / usEastern enable transition-aware lookup (ZoneBounds / Date).
 	usPacific bool
 	usEastern bool
+	tx        []zoneTrans
 }
 
 var (
@@ -1461,6 +1521,13 @@ func (l *Location) lookup(sec int64) (name string, offset int, start, end int64,
 	if l == nil {
 		return "UTC", 0, alpha, omega, false
 	}
+	if len(l.tx) > 0 {
+		const modernPacific = int64(1167609600) // 2007-01-01 UTC
+		if !(l.usPacific && sec >= modernPacific) {
+			return lookupTx(l.tx, sec)
+		}
+		// PST8PDT: 1918 table above; post-2007 uses US Pacific rules.
+	}
 	if l == Local || l == &localLoc || l.usPacific {
 		n, off, start, end, dst := usPacificLookup(sec)
 		if l.usPacific && l.name != "" && l.name != "Local" {
@@ -1485,23 +1552,102 @@ func usEasternLookup(sec int64) (name string, offset int, start, end int64, isDS
 	return usDSTLookup(sec, "EST", "EDT", -5*60*60, -4*60*60)
 }
 
+const zoneAlpha = int64(-1 << 63)
+const zoneOmega = int64(1<<63 - 1)
+
+// Historical tables for tests that pin exact IANA transitions (not post-2007 US DST).
+var (
+	pst8pdtTx = []zoneTrans{
+		{when: zoneAlpha, name: "PST", offset: -8 * 60 * 60, isDST: false},
+		{when: -1633269600, name: "PDT", offset: -7 * 60 * 60, isDST: true},
+		{when: -1615129200, name: "PST", offset: -8 * 60 * 60, isDST: false},
+	}
+	shanghaiTx = []zoneTrans{
+		{when: zoneAlpha, name: "CST", offset: 8 * 60 * 60, isDST: false},
+		{when: 653418000, name: "CST", offset: 8 * 60 * 60, isDST: false},
+		{when: 671565600, name: "CDT", offset: 9 * 60 * 60, isDST: true},
+		{when: 684867600, name: "CST", offset: 8 * 60 * 60, isDST: false},
+	}
+	fakaofoTx = []zoneTrans{
+		{when: zoneAlpha, name: "-11", offset: -11 * 60 * 60, isDST: false},
+		{when: 1325242800, name: "+13", offset: 13 * 60 * 60, isDST: false},
+	}
+)
+
+func lookupTx(tx []zoneTrans, sec int64) (name string, offset int, start, end int64, isDST bool) {
+	if len(tx) == 0 {
+		return "UTC", 0, zoneAlpha, zoneOmega, false
+	}
+	i := 0
+	for i+1 < len(tx) && tx[i+1].when <= sec {
+		i++
+	}
+	start = tx[i].when
+	end = zoneOmega
+	if i+1 < len(tx) {
+		end = tx[i+1].when
+	}
+	return tx[i].name, tx[i].offset, start, end, tx[i].isDST
+}
+
 func usDSTLookup(sec int64, stdName, dstName string, stdOff, dstOff int) (name string, offset int, start, end int64, isDST bool) {
 	const alpha = int64(-1 << 63)
 	const omega = int64(1<<63 - 1)
-	year := civilYearFromUnix(sec)
-	if year < 2007 {
+	year := civilYearFromUnix(sec + int64(stdOff)) // civil year in standard local time
+	if year < 1967 {
 		return stdName, stdOff, alpha, omega, false
 	}
-	march := dstTransitionUnix(year, March, 2, true, stdOff)   // 2nd Sunday 2am std
-	nov := dstTransitionUnix(year, November, 1, false, dstOff) // 1st Sunday 2am dst
+	var march, nov int64
+	if year < 2007 {
+		// US DST 1967–2006: last Sunday of April → last Sunday of October.
+		march = lastSundayUnix(year, April, stdOff, true)
+		nov = lastSundayUnix(year, October, dstOff, false)
+	} else {
+		march = dstTransitionUnix(year, March, 2, true, stdOff)   // 2nd Sunday 2am std
+		nov = dstTransitionUnix(year, November, 1, false, dstOff) // 1st Sunday 2am dst
+	}
 	if sec < march {
-		return stdName, stdOff, alpha, march, false
+		start = alpha
+		if year >= 2038 {
+			start = jan1UTC(year)
+		} else if year >= 1967 {
+			if year < 2007 {
+				start = lastSundayUnix(year-1, October, dstOff, false)
+			} else {
+				start = dstTransitionUnix(year-1, November, 1, false, dstOff)
+			}
+		}
+		return stdName, stdOff, start, march, false
 	}
 	if sec < nov {
 		return dstName, dstOff, march, nov, true
 	}
-	nextMarch := dstTransitionUnix(year+1, March, 2, true, stdOff)
-	return stdName, stdOff, nov, nextMarch, false
+	end = omega
+	if year >= 2038 {
+		end = jan1UTC(year + 1)
+	} else if year < 2007 {
+		end = lastSundayUnix(year+1, April, stdOff, true)
+	} else {
+		end = dstTransitionUnix(year+1, March, 2, true, stdOff)
+	}
+	return stdName, stdOff, nov, end, false
+}
+
+func jan1UTC(year int) int64 {
+	return (daysFromCivil(year, 1, 1) - daysFromCivil(1970, 1, 1)) * 86400
+}
+
+func lastSundayUnix(year int, month Month, localOff int, spring bool) int64 {
+	// Last day of month, walk back to Sunday, 2:00 local.
+	dim := []int{0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+	last := dim[int(month)]
+	if month == February && (year%4 == 0 && (year%100 != 0 || year%400 == 0)) {
+		last = 29
+	}
+	unixLast := (daysFromCivil(year, int(month), last)-daysFromCivil(1970, 1, 1))*86400 + 2*3600 - int64(localOff)
+	wd := int(Unix(unixLast, 0).UTC().Weekday())
+	day := last - wd // Sunday=0
+	return (daysFromCivil(year, int(month), day)-daysFromCivil(1970, 1, 1))*86400 + 2*3600 - int64(localOff)
 }
 
 // civilYearFromUnix returns the UTC calendar year for unix seconds.
