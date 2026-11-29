@@ -125,6 +125,14 @@ func PruneUnreachable(m *Module) {
 		if liveFn["syscall.js.valueToString"] {
 			markFn("syscall.js.jsStringCopy")
 		}
+		// FuncOf registers callbacks the host invokes via export _jsCallback
+		// (docs/design/07); keep it live and exported when makeFunc is used.
+		if liveFn["syscall.js.FuncOf"] || liveFn["syscall.js.jsMakeFunc"] {
+			if f := byName["syscall.js._jsCallback"]; f != nil {
+				f.Export = "_jsCallback"
+				markFn(f.Name)
+			}
+		}
 	}
 
 	out := m.Funcs[:0]

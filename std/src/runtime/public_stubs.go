@@ -10,10 +10,93 @@ func GOMAXPROCS(n int) int {
 	return 1
 }
 
-func GC() {}
+// gcGosched is go.runtime.gosched (suspending). Declared here so EnsurePublic
+// can typecheck public_stubs alone; codegen maps it like goschedImport.
+func gcGosched()
 
-func KeepAlive(x any) {}
+// finentry is one SetFinalizer registration.
+type finentry struct {
+	obj any
+	fn  func()
+}
 
+// finq holds finalizers in registration order (lower rewrites SetFinalizer into
+// registerFinalizer(obj, func(){ fn(obj) })). GC drains newest-first so an
+// object that holds another (mallocfin A→B) finalizes before its referent.
+// clear-with-nil removes by object identity. Not a real GC finalizer (docs/design/04).
+var finq []finentry
+
+func registerFinalizer(obj any, f func()) {
+	// Replace any prior entry for obj.
+	for i := range finq {
+		if finq[i].obj == obj {
+			finq[i].fn = f
+			return
+		}
+	}
+	finq = append(finq, finentry{obj: obj, fn: f})
+}
+
+func clearFinalizer(obj any) {
+	for i := range finq {
+		if finq[i].obj == obj {
+			finq = append(finq[:i], finq[i+1:]...)
+			return
+		}
+	}
+}
+
+// kept blocks finalizers for objects still "live" across GC (issue30476 /
+// gcstring). Real GC uses stack roots; we approximate with KeepAlive.
+// Slice not map — avoid pulling map runtime into every GC user.
+var kept []any
+
+func keptHas(x any) bool {
+	for _, y := range kept {
+		if y == x {
+			return true
+		}
+	}
+	return false
+}
+
+// GC is a no-op for collection (host GC). Yield so a goroutine spinning on
+// GC() cannot livelock the single JSPI activation (issue30977 / issue25897a).
+// Also runs SetFinalizer callbacks queued since the last GC (newest first),
+// skipping objects marked by KeepAlive since the previous GC.
+func GC() {
+	gcGosched()
+	q := finq
+	finq = nil
+	var rest []finentry
+	for i := len(q) - 1; i >= 0; i-- {
+		e := q[i]
+		if e.fn == nil {
+			continue
+		}
+		if keptHas(e.obj) {
+			rest = append(rest, e)
+			continue
+		}
+		e.fn()
+	}
+	// Preserve kept entries in original relative order for a later GC.
+	for i := len(rest) - 1; i >= 0; i-- {
+		finq = append(finq, rest[i])
+	}
+	kept = nil
+}
+
+func KeepAlive(x any) {
+	if keptHas(x) {
+		return
+	}
+	kept = append(kept, x)
+}
+
+// SetFinalizer queues finalizer to run on the next GC. The lowerer rewrites
+// SetFinalizer(obj, fn) into registerFinalizer(func(){ fn(obj) }) so the
+// concrete call is monomorphized; this stub remains for direct/linkname use.
 func SetFinalizer(obj any, finalizer any) {}
 
 // registerFuncPC records a synthetic PC→name mapping for reflect.Value.Pointer

@@ -1061,6 +1061,12 @@ func (g *gen) boxFieldToAny(ft types.Type, val ir.Expr) ir.Expr {
 		return &ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{ex}}
 	}
 	ft = types.Unalias(ft)
+	// js.Value is externref; it cannot be cast to anyref. Reflect Field(i)
+	// on a Func.Value slot returns a null data word (enough for NumField).
+	if n, ok := ft.(*types.Named); ok && n.Obj() != nil && n.Obj().Pkg() != nil &&
+		n.Obj().Pkg().Path() == "syscall/js" && n.Obj().Name() == "Value" {
+		return &ir.Instr{Op: ir.OpRefNull, Type: anyT}
+	}
 	switch u := ft.Underlying().(type) {
 	case *types.Basic:
 		switch u.Kind() {

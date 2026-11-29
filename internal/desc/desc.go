@@ -1866,6 +1866,12 @@ func (g *gen) fieldEqExpr(ft types.Type, a, b ir.Expr) ir.Expr {
 			return &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{a, b}}
 		}
 	case *types.Named:
+		// syscall/js.Value is externref — not in the eqref hierarchy, so
+		// ref.eq is illegal. Compare via host js.equal (Func embeds Value).
+		if u.Obj() != nil && u.Obj().Pkg() != nil &&
+			u.Obj().Pkg().Path() == "syscall/js" && u.Obj().Name() == "Value" {
+			return &ir.Instr{Op: ir.OpCall, Func: "syscall.js.jsEqual", Args: []ir.Expr{a, b}}
+		}
 		switch u.Underlying().(type) {
 		case *types.Struct, *types.Array:
 			// Nested named struct/array values: field-/element-wise via that
@@ -3305,6 +3311,13 @@ func isZeroSizeType(t types.Type) bool {
 	case *types.Array:
 		return t.Len() == 0 || isZeroSizeType(t.Elem())
 	case *types.Named:
+		// js.Value is externref in IR despite an empty Go struct underlying
+		// (same exception as lower.isZeroSize). Without this, getField for
+		// structs that embed Value (js.Func) maps id onto the Value slot.
+		if t.Obj() != nil && t.Obj().Pkg() != nil &&
+			t.Obj().Pkg().Path() == "syscall/js" && t.Obj().Name() == "Value" {
+			return false
+		}
 		return isZeroSizeType(t.Underlying())
 	default:
 		return false

@@ -540,9 +540,10 @@ func (p *pp) fmtBytes(v []byte, verb rune, typeString string) {
 	}
 }
 
+
 func (p *pp) fmtPointer(arg any, value reflect.Value, verb rune) {
-	// wasmgc overlay: no integer address for a GC object. Nil prints as 0x0 /
-	// <nil>; non-nil prints a stable placeholder (not a real address).
+	// wasmgc overlay: default stable placeholder 0x1 (keeps fmt hello small).
+	// When lower recorded a packing address (bug260 &arr[i]), print that hex.
 	switch value.Kind() {
 	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice, reflect.UnsafePointer:
 	default:
@@ -550,8 +551,10 @@ func (p *pp) fmtPointer(arg any, value reflect.Value, verb rune) {
 		return
 	}
 	nilPtr := value.IsNil()
-	// Use scrubbable hex (0x1), not "0x?": fmt_test replaces hex runs with
-	// "PTR", and a literal '?' becomes "0xPTR?" (TestSprintf).
+	synth := uintptr(0)
+	if !nilPtr {
+		synth = value.SynthAddr()
+	}
 	const ptrPlaceholder = "0x1"
 	switch verb {
 	case 'v':
@@ -561,6 +564,8 @@ func (p *pp) fmtPointer(arg any, value reflect.Value, verb rune) {
 			p.buf.writeString(")(")
 			if nilPtr {
 				p.buf.writeString(nilString)
+			} else if synth != 0 {
+				p.fmt0x64(uint64(synth), true)
 			} else {
 				p.buf.writeString(ptrPlaceholder)
 			}
@@ -568,7 +573,6 @@ func (p *pp) fmtPointer(arg any, value reflect.Value, verb rune) {
 		} else if nilPtr {
 			p.fmt.padString(nilAngleString)
 		} else if p.fmt.precPresent {
-			// %-20.16v on a pointer: same hex shape as %p so PTR scrub + width match.
 			hexDigits := func(n int) string {
 				if n <= 0 {
 					n = 1
@@ -580,14 +584,12 @@ func (p *pp) fmtPointer(arg any, value reflect.Value, verb rune) {
 				return digits[16-n:]
 			}
 			p.fmt.padString("0x" + hexDigits(p.fmt.prec))
+		} else if synth != 0 {
+			p.fmt0x64(uint64(synth), true)
 		} else {
 			p.fmt.padString(ptrPlaceholder)
 		}
 	case 'p':
-		// %#p omits the 0x prefix (upstream fmt0x64(..., !sharp)).
-		// With precision, emit that many hex digits so width padding matches
-		// 64-bit addresses after fmt_test's PTR scrub (e.g. %-20.16p → "0xPTR  ",
-		// %8.2p nil → "    0x00").
 		hexDigits := func(n int, nonNil bool) string {
 			if n <= 0 {
 				n = 1
@@ -611,6 +613,8 @@ func (p *pp) fmtPointer(arg any, value reflect.Value, verb rune) {
 				}
 			} else if p.fmt.precPresent {
 				p.fmt.padString(hexDigits(p.fmt.prec, true))
+			} else if synth != 0 {
+				p.fmt0x64(uint64(synth), false)
 			} else {
 				p.fmt.padString(hexDigits(16, true))
 			}
@@ -622,12 +626,16 @@ func (p *pp) fmtPointer(arg any, value reflect.Value, verb rune) {
 			}
 		} else if p.fmt.precPresent {
 			p.fmt.padString("0x" + hexDigits(p.fmt.prec, true))
+		} else if synth != 0 {
+			p.fmt0x64(uint64(synth), true)
 		} else {
 			p.fmt.padString(ptrPlaceholder)
 		}
 	case 'b', 'o', 'd', 'x', 'X':
 		if nilPtr {
 			p.fmtInteger(arg, value, 0, unsigned, verb)
+		} else if synth != 0 {
+			p.fmtInteger(arg, value, uint64(synth), unsigned, verb)
 		} else {
 			p.fmtInteger(arg, value, 1, unsigned, verb)
 		}

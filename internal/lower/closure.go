@@ -494,6 +494,7 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 	if err := child.preinstallClosureCells(lit.Body); err != nil {
 		return err
 	}
+	// Skip preinstallAddrTakenCells — see pkg.go.
 	body, err := child.stmtBlock(lit.Body)
 	if err != nil {
 		return err
@@ -867,6 +868,124 @@ func (fl *funcLower) monoInstFuncValue(inst *mono.Instance) (ir.Expr, []ir.Stmt,
 			&ir.Instr{Op: ir.OpRefFunc, Func: wrapper, Type: &ir.Ref{Named: funcTy}},
 		},
 	}, nil, nil
+}
+
+// monoInstMethodValue lowers x.m[T] / T.m[T] as a specialized method value or
+// method expression (genmeth1). MethodExpr has no captured receiver.
+func (fl *funcLower) monoInstMethodValue(e ast.Expr, selExpr *ast.SelectorExpr, inst *mono.Instance, selection *types.Selection) (ir.Expr, []ir.Stmt, error) {
+	if selection == nil || selection.Kind() == types.MethodExpr {
+		// Method expression: function value whose first arg is the receiver.
+		return fl.monoInstFuncValue(inst)
+	}
+	// Method value: capture receiver, call specialized IR body.
+	fn := selection.Obj().(*types.Func)
+	_ = fn
+	recvExpr := selExpr.X
+	wantRecv := inst.Sig.Recv().Type()
+	if wantRecv == nil {
+		wantRecv = fn.Type().(*types.Signature).Recv().Type()
+		if len(inst.Subst) > 0 {
+			wantRecv = inst.Subst.Apply(wantRecv)
+		}
+	}
+	captureIR, err := fl.mapType(wantRecv)
+	if err != nil {
+		return nil, nil, fl.errorf(selExpr, "%v", err)
+	}
+	recvVal, stmts, err := fl.methodRecvSel(recvExpr, selection, wantRecv, captureIR)
+	if err != nil {
+		return nil, nil, err
+	}
+	if needsValueClone(wantRecv) && !isFreshValueAlloc(recvVal) {
+		cloned, cstmts, cerr := fl.cloneValue(recvVal, wantRecv)
+		if cerr != nil {
+			return nil, nil, cerr
+		}
+		stmts = append(stmts, cstmts...)
+		recvVal = cloned
+	}
+	recvT := fl.newTemp(captureIR)
+	stmts = append(stmts, fl.assignTemp(recvT, recvVal))
+
+	capField := "recv"
+	closName := "$go.clos.method." + sanitizeTypeName(inst.IRName)
+	fl.pkg.ensureClosBase()
+	if fl.mod.LookupType(closName) == nil {
+		fl.mod.InternType(&ir.TypeDef{
+			Name:  closName,
+			Kind:  ir.TypeStruct,
+			Super: closBaseName,
+			Fields: []ir.Field{
+				{Name: "fn", Type: &ir.Ref{Null: true, Heap: ir.HeapFunc}},
+				{Name: capField, Type: captureIR},
+			},
+		})
+	}
+	msig := inst.Sig
+	valSig := types.NewSignatureType(nil, nil, nil, msig.Params(), msig.Results(), msig.Variadic())
+	wrapper := inst.IRName + "$mval"
+	if fl.mod.LookupFunc(wrapper) == nil {
+		if err := fl.pkg.emitMonoMethodValueWrapper(wrapper, inst, closName, capField, captureIR); err != nil {
+			return nil, nil, err
+		}
+	}
+	funcTy, err := fl.pkg.ensureFuncType(valSig, closBaseName)
+	if err != nil {
+		return nil, nil, err
+	}
+	ex := ir.Expr(&ir.Instr{
+		Op:   ir.OpStructNew,
+		Type: &ir.Ref{Named: closName},
+		Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpRefFunc, Func: wrapper, Type: &ir.Ref{Named: funcTy}},
+			fl.useTemp(recvT),
+		},
+	})
+	ex = &ir.Instr{Op: ir.OpRefCast, Type: &ir.Ref{Null: true, Named: closBaseName}, Args: []ir.Expr{ex}}
+	return ex, stmts, nil
+}
+
+func (l *pkgLower) emitMonoMethodValueWrapper(wrapper string, inst *mono.Instance, closName, field string, recvIR ir.Type) error {
+	msig := inst.Sig
+	closParam := &ir.Var{Name: "clos", Typ: &ir.Ref{Named: closBaseName}}
+	params := []*ir.Var{closParam}
+	typed := ir.Expr(&ir.Name{Raw: closParam.Name, Var: closParam})
+	if closName != closBaseName {
+		typed = &ir.Instr{Op: ir.OpRefCast, Type: &ir.Ref{Named: closName}, Args: []ir.Expr{typed}}
+	}
+	callArgs := []ir.Expr{&ir.Instr{
+		Op: ir.OpStructGet, Type: &ir.Ref{Named: closName}, Field: field, Args: []ir.Expr{typed},
+	}}
+	for i := 0; i < msig.Params().Len(); i++ {
+		p := msig.Params().At(i)
+		ty, err := l.mapType(p.Type())
+		if err != nil {
+			return err
+		}
+		name := p.Name()
+		if name == "" {
+			name = "a" + strconv.Itoa(i)
+		}
+		v := &ir.Var{Name: name, Typ: ty}
+		params = append(params, v)
+		callArgs = append(callArgs, &ir.Name{Raw: v.Name, Var: v})
+	}
+	var results []ir.Type
+	for i := 0; i < msig.Results().Len(); i++ {
+		ty, err := l.mapType(msig.Results().At(i).Type())
+		if err != nil {
+			return err
+		}
+		results = append(results, ty)
+	}
+	call := ir.Expr(&ir.Instr{Op: ir.OpCall, Func: inst.IRName, Args: callArgs})
+	body := wrapperCallBody(call, results)
+	l.mod.Funcs = append(l.mod.Funcs, &ir.Func{
+		Name: wrapper, Params: params, Results: results, Body: body,
+	})
+	valSig := types.NewSignatureType(nil, nil, nil, msig.Params(), msig.Results(), msig.Variadic())
+	_, err := l.ensureFuncType(valSig, closName)
+	return err
 }
 
 // methodValue lowers x.M as a closure capturing x.
@@ -1599,6 +1718,92 @@ func (fl *funcLower) preinstallClosureCells(body *ast.BlockStmt) error {
 	return first
 }
 
+// preinstallAddrTakenCells boxes locals whose address is taken (&x) or that
+// are used as the value receiver of a pointer-method call (x.M with *T recv)
+// before statement lowering. That way writeVar updates the cell from the first
+// assignment, and addrOf never needs a site-local plain→cell sync inside a
+// loop (which would wipe *h appends — chan/sieve2 / container/heap).
+func (fl *funcLower) preinstallAddrTakenCells(body *ast.BlockStmt) error {
+	if body == nil {
+		return nil
+	}
+	var first error
+	box := func(obj types.Object) {
+		if obj == nil {
+			return
+		}
+		fl.markAssigned(obj)
+		if err := fl.ensureCellEarly(obj, true); err != nil && first == nil {
+			first = err
+		}
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			// Nested lits run their own preinstallAddrTakenCells. Walking
+			// into them here would box their params into this function's
+			// vars map, then freeVars would capture those params as outer
+			// cells — duplicate var vs the lit's real param (time_test
+			// GetMono(&tt) / mono_test yes/no closures).
+			return false
+		case *ast.UnaryExpr:
+			if n.Op != token.AND {
+				return true
+			}
+			x := ast.Expr(n.X)
+			for {
+				if p, ok := x.(*ast.ParenExpr); ok {
+					x = p.X
+					continue
+				}
+				break
+			}
+			if id, ok := x.(*ast.Ident); ok {
+				obj := fl.info.Uses[id]
+				if obj == nil {
+					obj = fl.info.Defs[id]
+				}
+				box(obj)
+			}
+		case *ast.CallExpr:
+			sel, ok := n.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			s := fl.info.Selections[sel]
+			if s == nil || s.Kind() != types.MethodVal {
+				return true
+			}
+			recv := s.Recv()
+			if recv == nil || !isPointer(recv) {
+				return true
+			}
+			xt := fl.typeOf(sel.X)
+			if xt == nil || isPointer(xt) {
+				return true
+			}
+			// Value used as pointer receiver: &sel.X is implied.
+			x := ast.Expr(sel.X)
+			for {
+				if p, ok := x.(*ast.ParenExpr); ok {
+					x = p.X
+					continue
+				}
+				break
+			}
+			if id, ok := x.(*ast.Ident); ok {
+				obj := fl.info.Uses[id]
+				if obj == nil {
+					obj = fl.info.Defs[id]
+				}
+				box(obj)
+			}
+		}
+		return true
+	})
+	return first
+}
+
 // defsOutsideFuncLits collects objects defined in body, not entering FuncLit.
 func defsOutsideFuncLits(body *ast.BlockStmt, info *types.Info) map[types.Object]bool {
 	out := map[types.Object]bool{}
@@ -1754,8 +1959,28 @@ func freeVarsLoose(body *ast.BlockStmt, info *types.Info) []types.Object {
 	return out
 }
 
+// paramVarByName returns a function parameter IR var with the given name.
+func (fl *funcLower) paramVarByName(name string) *ir.Var {
+	if name == "" || name == "_" {
+		return nil
+	}
+	for _, p := range fl.params {
+		if p != nil && p.Name == name {
+			return p
+		}
+	}
+	return nil
+}
+
 func (fl *funcLower) ensureCaptureCellEarly(obj types.Object) error {
-	if obj == nil || fl.rangeIterVars[obj] {
+	return fl.ensureCellEarly(obj, false)
+}
+
+func (fl *funcLower) ensureCellEarly(obj types.Object, addrTaken bool) error {
+	if obj == nil {
+		return nil
+	}
+	if !addrTaken && fl.rangeIterVars[obj] {
 		return nil
 	}
 	if !fl.pkg.varNeedsCell(obj) {
@@ -1769,22 +1994,30 @@ func (fl *funcLower) ensureCaptureCellEarly(obj types.Object) error {
 		return nil
 	}
 	if fl.vars[obj] == nil {
-		objTy := obj.Type()
-		if len(fl.pkg.subst) > 0 {
-			objTy = fl.pkg.subst.Apply(objTy)
+		// Address-taken / captured params are already in fl.params under a
+		// possibly different types.Object key (origSig vs Uses). Reuse that
+		// IR var — do not allocate a second local named tt (duplicate VarDef
+		// vs param: time_test GetMono(&tt) / main.clos).
+		if p := fl.paramVarByName(obj.Name()); p != nil {
+			fl.vars[obj] = p
+		} else {
+			objTy := obj.Type()
+			if len(fl.pkg.subst) > 0 {
+				objTy = fl.pkg.subst.Apply(objTy)
+			}
+			ty, err := fl.mapType(objTy)
+			if err != nil {
+				return err
+			}
+			name := obj.Name()
+			base := name
+			for i := 0; fl.nameTaken(name); i++ {
+				name = base + strconv.Itoa(i+1)
+			}
+			irv := &ir.Var{Name: name, Typ: ty}
+			fl.vars[obj] = irv
+			fl.extraLocals = append(fl.extraLocals, irv)
 		}
-		ty, err := fl.mapType(objTy)
-		if err != nil {
-			return err
-		}
-		name := obj.Name()
-		base := name
-		for i := 0; fl.nameTaken(name); i++ {
-			name = base + strconv.Itoa(i+1)
-		}
-		irv := &ir.Var{Name: name, Typ: ty}
-		fl.vars[obj] = irv
-		fl.extraLocals = append(fl.extraLocals, irv)
 	}
 	elem := fl.vars[obj].Typ
 	cell, err := fl.pkg.ensureCellType(elem)

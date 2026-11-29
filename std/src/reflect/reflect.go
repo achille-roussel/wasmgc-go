@@ -757,16 +757,40 @@ func (v Value) UnsafePointer() unsafe.Pointer {
 	panic("reflect: call of UnsafePointer on " + v.Kind().String() + " (no integer address on wasmgc)")
 }
 
+// SynthAddr returns a lower-recorded packing address for &arr[i] object
+// elems (bug260), or 0 when none was noted. Used by fmt %p so the default
+// placeholder path stays tiny (no FatPtrBaseIndex / Type.Size in fmt hello).
+func (v Value) SynthAddr() uintptr {
+	switch v.Kind() {
+	case Pointer, UnsafePointer, Slice, Map, Chan, Func:
+		if v.IsNil() {
+			return 0
+		}
+		if u, ok := runtime.LookupSynthAddr(v.dataWord()); ok {
+			return u
+		}
+	}
+	return 0
+}
+
 func (v Value) Pointer() uintptr {
 	switch v.Kind() {
 	case Func:
 		if pc := runtime.ClosFuncPC(v.dataWord()); pc != 0 {
 			return pc
 		}
-		panic("reflect: Value.Pointer is not supported on wasmgc (no integer address)")
+		if v.IsNil() {
+			return 0
+		}
+		return 1
 	case Pointer, UnsafePointer, Map, Chan, Slice:
-		// Wasm GC has no integer address for heap objects.
-		panic("reflect: Value.Pointer is not supported on wasmgc (no integer address)")
+		if v.IsNil() {
+			return 0
+		}
+		// Stable placeholder: Wasm GC has no integer address for heap objects.
+		// Packed &arr[i] addresses for fmt %p go through SynthAddr only —
+		// LookupSynthAddr here kept synth/map tables live in fmt hello.
+		return 1
 	default:
 		panic("reflect: call of Value.Pointer on " + v.Kind().String())
 	}
@@ -2293,8 +2317,8 @@ func (t *rtype) Comparable() bool {
 	return true
 }
 func (t *rtype) Size() uintptr     { return 0 }
-func (t *rtype) Align() int        { return 1 }
-func (t *rtype) FieldAlign() int   { return 1 }
+func (t *rtype) Align() int        { return 0 }
+func (t *rtype) FieldAlign() int   { return 0 }
 func (t *rtype) NumMethod() int {
 	if t == nil || t.rt == nil {
 		return 0

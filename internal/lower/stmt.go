@@ -1301,6 +1301,11 @@ func (fl *funcLower) opAssignAddrOnceGet(lhs ast.Expr, tok token.Token, want ir.
 		if tok == token.ADD_ASSIGN && lhsGo != nil && isString(lhsGo) {
 			return &ir.Instr{Op: ir.OpCall, Func: "runtime.concatstrings", Type: typeString, Args: []ir.Expr{lhsEx, rhsEx}}, nil, nil
 		}
+		if lhsGo != nil && isComplex(lhsGo) &&
+			(tok == token.ADD_ASSIGN || tok == token.SUB_ASSIGN || tok == token.MUL_ASSIGN || tok == token.QUO_ASSIGN) {
+			out, err := fl.complexOpAssign(lhsEx, rhsEx, tok, lhsGo)
+			return out, nil, err
+		}
 		if tok == token.AND_NOT_ASSIGN {
 			if irNumWidth(want) == ir.I64 {
 				ynot := &ir.Instr{Op: ir.OpI64Xor, Args: []ir.Expr{rhsEx, fl.i64const(-1)}}
@@ -2709,10 +2714,10 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 			if keyGo := fl.goTypeOfLocal(keyVar); keyGo != nil && isIface(keyGo) && !isTypeParam(keyGo) {
 				kx = fl.boxIRToIface(keyEx, types.Typ[types.Int], keyGo)
 			}
-			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(keyVar, kx))
+			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignLocalSync(keyObj, keyVar, kx)...)
 		}
 		if valVar != nil {
-			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(valVar, elem))
+			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignLocalSync(valObj, valVar, elem)...)
 		}
 	}
 	// Same as forStmt: body locals are per-iteration (issue19113 args/n capture).

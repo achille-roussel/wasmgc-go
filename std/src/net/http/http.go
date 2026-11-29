@@ -153,7 +153,8 @@ func doMethod(method, url, contentType string) (*Response, error) {
 		headers.Set("Content-Type", contentType)
 		opts.SetValue("headers", headers)
 	}
-	p := fetch.Invoke(js.ValueOf(url), opts)
+	// InvokeValue: opts is js.Value; packing Value through any is not wired.
+	p := fetch.InvokeValue(js.ValueOf(url), opts)
 	respVal, err := js.Await(p)
 	if err != nil {
 		return nil, err

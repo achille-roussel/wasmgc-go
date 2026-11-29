@@ -1,1 +1,1 @@
-issue11256 Goexit/Sleep timing deadlock without stack barriers; exposed when time.unitMap→unitLookup DCE shrinks the binary (Wasm GC has no stack barriers).
+Fake SetFinalizer lacks reachability roots (issue30476/gcstring/abi/map).

@@ -134,6 +134,7 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 	if err := fl.preinstallClosureCells(fd.Body); err != nil {
 		return nil, err
 	}
+	// Skip preinstallAddrTakenCells — see pkg.go.
 
 	body, err := fl.stmtBlock(fd.Body)
 	if err != nil {
@@ -289,7 +290,14 @@ func (l *pkgLower) newFuncLowerInst(fd *ast.FuncDecl, inst *mono.Instance) (*fun
 	}
 
 	if recv := originSig.Recv(); recv != nil {
-		ty, err := l.mapType(recv.Type())
+		// Prefer concrete recv from inst.Sig (already substituted). Mapping the
+		// origin S[A,B] via subst can miss TypeParam identity mismatches
+		// (genmeth1).
+		rt := recv.Type()
+		if sig.Recv() != nil {
+			rt = sig.Recv().Type()
+		}
+		ty, err := l.mapType(rt)
 		if err != nil {
 			return nil, l.errorf(fd, "recv: %v", err)
 		}
@@ -303,7 +311,11 @@ func (l *pkgLower) newFuncLowerInst(fd *ast.FuncDecl, inst *mono.Instance) (*fun
 	}
 	for i := 0; i < originSig.Params().Len(); i++ {
 		p := originSig.Params().At(i)
-		ty, err := l.mapType(p.Type())
+		pt := p.Type()
+		if i < sig.Params().Len() {
+			pt = sig.Params().At(i).Type()
+		}
+		ty, err := l.mapType(pt)
 		if err != nil {
 			return nil, l.errorf(fd, "param %s: %v", p.Name(), err)
 		}
@@ -418,16 +430,33 @@ func (fl *funcLower) resolveGenericMethod(fun *ast.SelectorExpr) (name string, r
 	origSig := origin.Type().(*types.Signature)
 	// Method with its own type parameters (e.g. (*TypeMap).Set[T]): specialize
 	// via Instances on the selector, not receiver type args (issue80976).
+	// When the receiver is also generic (List[E].apply[P]), combine both
+	// via EnsureMethodFunc — types.Instantiate rejects RecvTypeParams (genmeth).
 	if tps := origSig.TypeParams(); tps != nil && tps.Len() > 0 {
 		instRec, has := fl.info.Instances[fun.Sel]
 		if !has {
 			return "", nil, false, fl.errorf(fun.Sel, "generic method %s missing Instance", fun.Sel.Name)
 		}
-		args := fl.concreteArgs(instRec.TypeArgs)
-		if args == nil {
+		methodArgs := fl.concreteArgs(instRec.TypeArgs)
+		if methodArgs == nil {
 			return "", nil, false, fl.errorf(fun.Sel, "generic method %s has unsubstituted type args", fun.Sel.Name)
 		}
-		inst, err := fl.pkg.mono.EnsureFunc(origin, args)
+		recv := fn.Type().(*types.Signature).Recv().Type()
+		if len(fl.pkg.subst) > 0 {
+			recv = fl.pkg.subst.Apply(recv)
+		}
+		if exprTy := fl.typeOf(fun.X); exprTy != nil {
+			if n := namedTypeOf(exprTy); n != nil && n.TypeArgs().Len() > 0 {
+				recv = exprTy
+			}
+		}
+		var inst *mono.Instance
+		var err error
+		if n := namedTypeOf(recv); n != nil && n.TypeArgs().Len() > 0 {
+			inst, err = fl.pkg.mono.EnsureMethodFunc(origin, recv, methodArgs)
+		} else {
+			inst, err = fl.pkg.mono.EnsureFunc(origin, methodArgs)
+		}
 		if err != nil {
 			return "", nil, false, fl.errorf(fun.Sel, "%v", err)
 		}

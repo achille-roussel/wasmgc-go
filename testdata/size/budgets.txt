@@ -16,6 +16,9 @@ println	2048
 # stdlib18: ReflectSliceData stub (json slice-cycle keys via UnsafePointer) +
 # recursive named-slice Index/Elem stand-in handling add ~400 B when reflect
 # is live in fmt float; keep hello ≤250 KiB, raise float by 1 KiB only.
+# stdlib20: NoteElemAddr / LookupSynthAddr for bug260 %p packing deltas use
+# slice tables + host refEq (not map[unsafe.Pointer]) so fmt hello does not
+# pull map hash runtime. Stay under prior ceilings.
 m8_fmt_hello	250000
 m8_fmt_map	300000
 m8_fmt_float	301000

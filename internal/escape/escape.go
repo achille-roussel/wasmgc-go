@@ -42,7 +42,12 @@ func analyzeFunc(f *ir.Func) error {
 }
 
 func collectAddrs(r ir.Region, addrs map[string]*addrInfo) {
-	walkStmts(r, func(s ir.Stmt) {
+	// Track if/switch nesting so p=&y inside `if` is not treated as a
+	// straight-line addr that *p outside the if can load through (issue8048:
+	// var x; if b { x=&y[0] }; println(*x) must keep the fat ptr + nil check).
+	// Loops are excluded: &local inside for must still rewrite when non-escaping.
+	var condDepth int
+	walkStmtsDepth(r, &condDepth, func(s ir.Stmt, inCond bool) {
 		as, ok := s.(*ir.Assign)
 		if !ok || len(as.Lhs) != 1 {
 			return
@@ -64,7 +69,12 @@ func collectAddrs(r ir.Region, addrs map[string]*addrInfo) {
 			in.I32 = 1
 			return
 		}
-		addrs[name] = &addrInfo{instr: in, name: name}
+		info := &addrInfo{instr: in, name: name}
+		if inCond {
+			info.escapes = true
+			in.I32 = 1
+		}
+		addrs[name] = info
 	})
 }
 
@@ -441,6 +451,11 @@ func structTypeOfBase(base ir.Expr) ir.Type {
 }
 
 func walkStmts(r ir.Region, fn func(ir.Stmt)) {
+	var depth int
+	walkStmtsDepth(r, &depth, func(s ir.Stmt, _ bool) { fn(s) })
+}
+
+func walkStmtsDepth(r ir.Region, condDepth *int, fn func(s ir.Stmt, inCond bool)) {
 	if r == nil {
 		return
 	}
@@ -449,7 +464,7 @@ func walkStmts(r ir.Region, fn func(ir.Stmt)) {
 		switch r := r.(type) {
 		case *ir.Seq:
 			for _, s := range r.Stmts {
-				fn(s)
+				fn(s, *condDepth > 0)
 				if sub, ok := s.(ir.Region); ok {
 					walkR(sub)
 				}
@@ -457,19 +472,30 @@ func walkStmts(r ir.Region, fn func(ir.Stmt)) {
 		case *ir.Block:
 			walkR(r.Body)
 		case *ir.Loop:
+			// Loops are not conditional value-flow: &h inside a for-loop must
+			// still rewrite to a local assign when it does not escape (sieve2 /
+			// container/heap Push through *PeekChHeap). Only if/switch nest.
 			walkR(r.Body)
 		case *ir.If:
+			*condDepth++
 			walkR(r.Then)
 			if r.Else != nil {
 				walkR(r.Else)
 			}
+			*condDepth--
 		case *ir.Switch:
+			*condDepth++
 			for _, c := range r.Cases {
 				walkR(c.Body)
 			}
 			if r.Default != nil {
 				walkR(r.Default)
 			}
+			*condDepth--
+		case *ir.Try:
+			// EH wrapper around the same Go stmts — not a value-flow branch.
+			walkR(r.Body)
+			walkR(r.Handler)
 		}
 	}
 	walkR(r)

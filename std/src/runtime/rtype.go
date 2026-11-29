@@ -348,6 +348,15 @@ func ReflectMakeFuncClos(t *Rtype, impl unsafe.Pointer) unsafe.Pointer
 // Body-less: desc fills when $go.clos.named is present.
 func ClosFuncPC(clos unsafe.Pointer) uintptr
 
+// FatPtrBaseIndex extracts base and index from a $go.ptr.* fat pointer.
+// ok is false when data is nil or not a fat pointer.
+// Body-less: desc fills when reflect.Value.Pointer / fmt %p needs it.
+func FatPtrBaseIndex(data unsafe.Pointer) (base unsafe.Pointer, index int32, ok bool)
+
+// Synthetic pointer addresses (NoteElemAddr / SynthBaseID / …) live in
+// synthaddr.go so EnsureMaps can typecheck rtype.go without map[unsafe.Pointer]
+// (TestSpecializeMapHashesIntOnly).
+
 // ReflectFuncNumIn reads $go.extra.func.numIn.
 func ReflectFuncNumIn(extra unsafe.Pointer) int
 

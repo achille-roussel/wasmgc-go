@@ -633,6 +633,9 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	if err := fl.preinstallClosureCells(fd.Body); err != nil {
 		return nil, err
 	}
+	// Skip preinstallAddrTakenCells: boxing every &x before lowering breaks
+	// encoding/base64 padding and encoding/xml Unmarshal. Lazy cells in
+	// addrOf + plainDirty/writeVar cover sieve2/escape.go.
 
 	body, err := fl.stmtBlock(fd.Body)
 	if err != nil {

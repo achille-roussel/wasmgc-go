@@ -120,6 +120,42 @@ func FuncIRName(origin *types.Func, args []types.Type) string {
 	return pkg + "." + origin.Name() + suffix
 }
 
+// MethodFuncIRName names a method specialized on both receiver type args and
+// method type args: List[int].apply[string] → main.List$int.apply$string.
+func MethodFuncIRName(origin *types.Func, recvArgs, methodArgs []types.Type) string {
+	sig := origin.Type().(*types.Signature)
+	pkg := "main"
+	if origin.Pkg() != nil {
+		pkg = origin.Pkg().Name()
+	}
+	recv := sig.Recv()
+	rt := recv.Type()
+	ptr := false
+	if p, ok := types.Unalias(rt).(*types.Pointer); ok {
+		ptr = true
+		rt = p.Elem()
+	}
+	named, _ := types.Unalias(rt).(*types.Named)
+	tname := "T"
+	if named != nil {
+		tname = named.Obj().Name()
+		if len(recvArgs) > 0 {
+			tname += "$" + typeArgsKey(recvArgs)
+		}
+		tname += LocalTypeSuffix(named.Obj())
+	} else if len(recvArgs) > 0 {
+		tname += "$" + typeArgsKey(recvArgs)
+	}
+	msuffix := ""
+	if len(methodArgs) > 0 {
+		msuffix = "$" + typeArgsKey(methodArgs)
+	}
+	if ptr {
+		return pkg + ".(*" + tname + ")." + origin.Name() + msuffix
+	}
+	return pkg + "." + tname + "." + origin.Name() + msuffix
+}
+
 // NamedIRSuffix returns the "$T1$T2" suffix for an instantiated named type.
 func NamedIRSuffix(t *types.Named) string {
 	if t == nil {

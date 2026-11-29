@@ -72,6 +72,10 @@ func jsTruthy(v Value) int32
 func jsTypeof(v Value) int32
 func jsEqual(a, b Value) int32
 
+// jsMakeFunc registers id with the host and returns a JS function that
+// calls export _jsCallback(id) (docs/design/07).
+func jsMakeFunc(id int32) Value
+
 // Codegen fills: Go string ↔ JS string via linear memory + js.value / js.stringCopy.
 func valueOfString(s string) Value
 func valueToString(v Value) string
@@ -97,10 +101,47 @@ func Undefined() Value {
 	return undefined
 }
 
-// ValueOf converts a Go string to a JS string. Other Go kinds use Bool/Int
-// helpers; Values use SetValue / InvokeValue (externref↔any is not wired).
-func ValueOf(x string) Value {
-	return valueOfString(x)
+// ValueOf converts a Go value to a JS value (subset of upstream).
+// Strings, bools, numbers, and Func are supported. js.Value must not be
+// passed through any — externref↔iface assert is not wired (box.i32).
+func ValueOf(x any) Value {
+	if x == nil {
+		return Null()
+	}
+	if f, ok := x.(Func); ok {
+		return f.Value
+	}
+	if s, ok := x.(string); ok {
+		return valueOfString(s)
+	}
+	if b, ok := x.(bool); ok {
+		return Bool(b)
+	}
+	if f, ok := x.(float64); ok {
+		return Float(f)
+	}
+	if f, ok := x.(float32); ok {
+		return Float(float64(f))
+	}
+	if i, ok := x.(int); ok {
+		return Float(float64(i))
+	}
+	if i, ok := x.(int32); ok {
+		return Float(float64(i))
+	}
+	if i, ok := x.(int64); ok {
+		return Float(float64(i))
+	}
+	if u, ok := x.(uint); ok {
+		return Float(float64(u))
+	}
+	if u, ok := x.(uint32); ok {
+		return Float(float64(u))
+	}
+	if u, ok := x.(uint64); ok {
+		return Float(float64(u))
+	}
+	panic("syscall/js: ValueOf of unsupported type")
 }
 
 func Bool(x bool) Value {
@@ -127,19 +168,42 @@ func (v Value) SetValue(name string, x Value) {
 	jsSet(v, valueOfString(name), x)
 }
 
-func (v Value) Call(name string, args ...Value) Value {
-	a0, a1, a2, n := packValueArgs(args)
+func (v Value) Call(name string, args ...any) Value {
+	a0, a1, a2, n := packAnyArgs(args)
 	return jsCall(v, valueOfString(name), a0, a1, a2, n)
 }
 
-func (v Value) Invoke(args ...Value) Value {
+func (v Value) Invoke(args ...any) Value {
+	a0, a1, a2, n := packAnyArgs(args)
+	return jsCall(v, Null(), a0, a1, a2, n)
+}
+
+// InvokeValue is Invoke for js.Value arguments (avoids boxing Value in any).
+func (v Value) InvokeValue(args ...Value) Value {
 	a0, a1, a2, n := packValueArgs(args)
 	return jsCall(v, Null(), a0, a1, a2, n)
 }
 
-func (v Value) New(args ...Value) Value {
-	a0, a1, a2, n := packValueArgs(args)
+func (v Value) New(args ...any) Value {
+	a0, a1, a2, n := packAnyArgs(args)
 	return jsNew(v, a0, a1, a2, n)
+}
+
+func packAnyArgs(args []any) (a0, a1, a2 Value, n int32) {
+	n = int32(len(args))
+	if n > 3 {
+		panic("syscall/js: at most 3 arguments supported")
+	}
+	if n > 0 {
+		a0 = ValueOf(args[0])
+	}
+	if n > 1 {
+		a1 = ValueOf(args[1])
+	}
+	if n > 2 {
+		a2 = ValueOf(args[2])
+	}
+	return
 }
 
 func packValueArgs(args []Value) (a0, a1, a2 Value, n int32) {
@@ -242,16 +306,44 @@ func (e Error) Error() string {
 	return "JavaScript error: " + e.Value.String()
 }
 
-// Func is a stub; makeFunc / callbacks are not in M9.
+// Func is a Go function exposed to JavaScript via js.makeFunc + _jsCallback.
+// Only embeds Value (externref): an extra i32 field breaks reflect field
+// accessors for mixed externref/i32 structs.
 type Func struct {
 	Value
 }
 
+var (
+	funcTable  = map[int32]func(Value, []Value) any{}
+	funcNextID int32 = 1
+)
+
+// FuncOf returns a function that can be passed to JS (docs/design/07).
+// The host invokes export _jsCallback(id); this package dispatches to fn.
+// this/args are empty for the minimal ABI (id only); enough for sync
+// callbacks that ignore arguments (fixedbugs/issue38093).
 func FuncOf(fn func(this Value, args []Value) any) Func {
-	return Func{}
+	id := funcNextID
+	funcNextID++
+	funcTable[id] = fn
+	return Func{Value: jsMakeFunc(id)}
 }
 
+// Release drops the Go callback. Minimal: no-op (id lives only in the JS
+// closure). Host may still call _jsCallback; the table entry stays until GC
+// of the whole module. Avoids ranging map[int32]Value (externref) which the
+// compiler does not yet lower.
 func (f Func) Release() {}
+
+// _jsCallback is exported as "_jsCallback" for the host (DCE seeds the export
+// when FuncOf/jsMakeFunc is live).
+func _jsCallback(id int32) {
+	fn := funcTable[id]
+	if fn == nil {
+		return
+	}
+	_ = fn(Undefined(), nil)
+}
 
 // CopyBytesToGo / CopyBytesToJS are deferred; HTTP Get uses Response.text().
 func CopyBytesToGo(dst []byte, src Value) int { return 0 }

@@ -581,7 +581,11 @@ func (fl *funcLower) binary(e *ast.BinaryExpr, want ir.Type) (ir.Expr, []ir.Stmt
 			}
 		}
 		// ref.eq for comparable pointer refs (object pointers, maps, chans, …)
+		// and unsafe.Pointer (anyref with empty Named — HeapAny).
 		if xt != nil {
+			if isUnsafePointer(xt) {
+				return fl.refCompare(e, e.Op)
+			}
 			if irt, err := fl.mapType(xt); err == nil {
 				if r, ok := irt.(*ir.Ref); ok && r.Named != "" && r.Named != "$go.string" {
 					return fl.refCompare(e, e.Op)
@@ -1730,6 +1734,10 @@ func (fl *funcLower) funcValueSig(fun ast.Expr) *types.Signature {
 		if fl.indexExprGenericFunc(fun) != nil {
 			return nil
 		}
+		// x.m[T](...) — method with type args: resolveGenericCallee, not call_ref.
+		if _, origin := fl.indexExprGenericMethod(fun); origin != nil {
+			return nil
+		}
 		tv := fl.info.Types[fun]
 		if tv.Type == nil {
 			return nil
@@ -1759,7 +1767,55 @@ func (fl *funcLower) funcValueSig(fun ast.Expr) *types.Signature {
 // genericInstFuncValue lowers a specialized generic function used as a value:
 // F[T] / F[T,U] (EqualFunc(m, m, equal[int])), or a bare name with reverse
 // type inference (f1 = g1 where g1 is generic — issue59338).
+// Also method instantiations used as values: S[A,B]{}.n[C,D] (genmeth1).
 func (fl *funcLower) genericInstFuncValue(e ast.Expr) (ir.Expr, []ir.Stmt, bool, error) {
+	if fl.pkg.mono == nil {
+		return nil, nil, false, nil
+	}
+	// Method with type args as a value: x.m[T] or T.m[T] (MethodExpr).
+	if sel, origin := fl.indexExprGenericMethod(e); origin != nil {
+		id := sel.Sel
+		instRec, has := fl.info.Instances[id]
+		if !has {
+			return nil, nil, true, fl.errorf(id, "generic method value %s missing Instance", id.Name)
+		}
+		methodArgs := fl.concreteArgs(instRec.TypeArgs)
+		if methodArgs == nil {
+			return nil, nil, true, fl.errorf(id, "generic method value %s has unsubstituted type args", id.Name)
+		}
+		selection := fl.info.Selections[sel]
+		var inst *mono.Instance
+		var err error
+		if selection != nil && selection.Kind() == types.MethodVal {
+			// Prefer expression type (subst-applied) over Selection.Recv(),
+			// which stays parameterized inside generic bodies (nVal[T]… → S[A,B]).
+			recv := fl.typeOf(sel.X)
+			if recv == nil {
+				recv = selection.Recv()
+				if len(fl.pkg.subst) > 0 {
+					recv = fl.pkg.subst.Apply(recv)
+				}
+			}
+			if n := namedTypeOf(recv); n != nil && n.TypeArgs().Len() > 0 {
+				inst, err = fl.pkg.mono.EnsureMethodFunc(origin, recv, methodArgs)
+			} else {
+				inst, err = fl.pkg.mono.EnsureFunc(origin, methodArgs)
+			}
+		} else {
+			// MethodExpr: S[A,B].n[C,D] — receiver type is sel.X's type.
+			recvTy := fl.typeOf(sel.X)
+			if n := namedTypeOf(recvTy); n != nil && n.TypeArgs().Len() > 0 {
+				inst, err = fl.pkg.mono.EnsureMethodFunc(origin, recvTy, methodArgs)
+			} else {
+				inst, err = fl.pkg.mono.EnsureFunc(origin, methodArgs)
+			}
+		}
+		if err != nil {
+			return nil, nil, true, fl.errorf(id, "%v", err)
+		}
+		ex, stmts, err := fl.monoInstMethodValue(e, sel, inst, selection)
+		return ex, stmts, true, err
+	}
 	origin := fl.indexExprGenericFunc(e)
 	id := identOf(e)
 	if origin == nil && id != nil {
@@ -1779,9 +1835,6 @@ func (fl *funcLower) genericInstFuncValue(e ast.Expr) (ir.Expr, []ir.Stmt, bool,
 	if origin == nil {
 		return nil, nil, false, nil
 	}
-	if fl.pkg.mono == nil {
-		return nil, nil, true, fl.errorf(e, "generic func value without mono table")
-	}
 	if id == nil {
 		return nil, nil, true, fl.errorf(e, "generic func value: no function ident")
 	}
@@ -1793,12 +1846,60 @@ func (fl *funcLower) genericInstFuncValue(e ast.Expr) (ir.Expr, []ir.Stmt, bool,
 	if args == nil {
 		return nil, nil, true, fl.errorf(id, "generic func value %s has unsubstituted type args", id.Name)
 	}
+	// Guard: methods with RecvTypeParams must not hit types.Instantiate.
+	if sig, _ := origin.Type().(*types.Signature); sig != nil {
+		if rtps := sig.RecvTypeParams(); rtps != nil && rtps.Len() > 0 {
+			return nil, nil, true, fl.errorf(id, "generic method %s needs receiver specialization", id.Name)
+		}
+	}
 	inst, err := fl.pkg.mono.EnsureFunc(origin, args)
 	if err != nil {
 		return nil, nil, true, fl.errorf(id, "%v", err)
 	}
 	ex, stmts, err := fl.monoInstFuncValue(inst)
 	return ex, stmts, true, err
+}
+
+// indexExprGenericMethod returns the SelectorExpr and method origin when e is
+// x.m[T] / x.m[T,U] naming a method with its own type parameters.
+func (fl *funcLower) indexExprGenericMethod(fun ast.Expr) (*ast.SelectorExpr, *types.Func) {
+	var x ast.Expr
+	switch fun := fun.(type) {
+	case *ast.IndexExpr:
+		x = fun.X
+	case *ast.IndexListExpr:
+		x = fun.X
+	default:
+		return nil, nil
+	}
+	sel, ok := x.(*ast.SelectorExpr)
+	if !ok {
+		return nil, nil
+	}
+	// Skip package-qualified functions (pkg.F[T]).
+	if id, ok := sel.X.(*ast.Ident); ok {
+		if _, isPkg := fl.info.Uses[id].(*types.PkgName); isPkg {
+			return nil, nil
+		}
+	}
+	fn, ok := fl.info.Uses[sel.Sel].(*types.Func)
+	if !ok {
+		if s := fl.info.Selections[sel]; s != nil {
+			fn, _ = s.Obj().(*types.Func)
+		}
+	}
+	if fn == nil {
+		return nil, nil
+	}
+	origin := fn.Origin()
+	if origin == nil {
+		origin = fn
+	}
+	sig, _ := origin.Type().(*types.Signature)
+	if sig == nil || sig.TypeParams() == nil || sig.TypeParams().Len() == 0 {
+		return nil, nil
+	}
+	return sel, origin
 }
 
 // indexExprGenericFunc returns the generic Func origin when fun is F[T] / F[T,U]
@@ -1917,6 +2018,13 @@ func (fl *funcLower) conversion(e *ast.CallExpr, want ir.Type) (ir.Expr, []ir.St
 	}
 	// unsafe.Pointer ↔ *T / ref: Wasm GC has no integer address; this is ref.cast
 	// (docs/design/05-unsafe-and-reflect.md).
+	// unsafe.Pointer → *[N]T: &s[i] is a fat pointer ($go.ptr.*), while *[N]T is
+	// a bare array ref — bare ref.cast traps (issue46938). Unwrap like
+	// sliceToArrayConv's off==0 share path.
+	if isUnsafePointer(src) && isPtrToArray(dst) {
+		ex, st, err := fl.unsafePointerToArrayPtr(x, dst, dstIR)
+		return ex, append(stmts, st...), err
+	}
 	if isUnsafePointer(src) || isUnsafePointer(dst) {
 		if isRefIR(dstIR) {
 			return &ir.Instr{Op: ir.OpRefCast, Type: dstIR, Args: []ir.Expr{x}}, stmts, nil
@@ -2475,6 +2583,185 @@ func (fl *funcLower) demoteComplex128(x ir.Expr) ir.Expr {
 	}
 }
 
+// complexOpAssign combines already-lowered complex IR for op= (*p *=, a[i] *=,
+// m[k] *=). binaryOpFromAssign would emit i32.mul on $go.complex* refs.
+func (fl *funcLower) complexOpAssign(x, y ir.Expr, tok token.Token, lhsGo types.Type) (ir.Expr, error) {
+	binTok := token.ADD
+	switch tok {
+	case token.ADD_ASSIGN:
+		binTok = token.ADD
+	case token.SUB_ASSIGN:
+		binTok = token.SUB
+	case token.MUL_ASSIGN:
+		binTok = token.MUL
+	case token.QUO_ASSIGN:
+		binTok = token.QUO
+	default:
+		return nil, fmt.Errorf("unsupported complex op-assign %v", tok)
+	}
+	name, elem := complexTypeShape(lhsGo, nil)
+	fl.ensureComplexType(name, elem)
+	cWant := &ir.Ref{Null: true, Named: name}
+	xre := &ir.Instr{Op: ir.OpStructGet, Type: cWant, Field: "real", Args: []ir.Expr{x}}
+	xim := &ir.Instr{Op: ir.OpStructGet, Type: cWant, Field: "imag", Args: []ir.Expr{x}}
+	yre := &ir.Instr{Op: ir.OpStructGet, Type: cWant, Field: "real", Args: []ir.Expr{y}}
+	yim := &ir.Instr{Op: ir.OpStructGet, Type: cWant, Field: "imag", Args: []ir.Expr{y}}
+	add, sub, mul := ir.OpF64Add, ir.OpF64Sub, ir.OpF64Mul
+	if elem == ir.TypeF32 {
+		add, sub, mul = ir.OpF32Add, ir.OpF32Sub, ir.OpF32Mul
+	}
+	switch binTok {
+	case token.ADD:
+		return &ir.Instr{
+			Op: ir.OpStructNew, Type: cWant,
+			Args: []ir.Expr{
+				&ir.Instr{Op: add, Args: []ir.Expr{xre, yre}},
+				&ir.Instr{Op: add, Args: []ir.Expr{xim, yim}},
+			},
+		}, nil
+	case token.SUB:
+		return &ir.Instr{
+			Op: ir.OpStructNew, Type: cWant,
+			Args: []ir.Expr{
+				&ir.Instr{Op: sub, Args: []ir.Expr{xre, yre}},
+				&ir.Instr{Op: sub, Args: []ir.Expr{xim, yim}},
+			},
+		}, nil
+	case token.MUL:
+		ac := &ir.Instr{Op: mul, Args: []ir.Expr{xre, yre}}
+		bd := &ir.Instr{Op: mul, Args: []ir.Expr{xim, yim}}
+		ad := &ir.Instr{Op: mul, Args: []ir.Expr{xre, yim}}
+		bc := &ir.Instr{Op: mul, Args: []ir.Expr{xim, yre}}
+		return &ir.Instr{
+			Op: ir.OpStructNew, Type: cWant,
+			Args: []ir.Expr{
+				&ir.Instr{Op: sub, Args: []ir.Expr{ac, bd}},
+				&ir.Instr{Op: add, Args: []ir.Expr{ad, bc}},
+			},
+		}, nil
+	case token.QUO:
+		c128 := &ir.Ref{Null: true, Named: "$go.complex128"}
+		fl.ensureComplexType("$go.complex128", ir.TypeF64)
+		num, den := x, y
+		if name == "$go.complex64" {
+			num = fl.promoteComplex64(x)
+			den = fl.promoteComplex64(y)
+		}
+		quo := &ir.Instr{
+			Op:   ir.OpCall,
+			Func: "runtime.complex128div",
+			Type: c128,
+			Args: []ir.Expr{num, den},
+		}
+		if name == "$go.complex64" {
+			return fl.demoteComplex128(quo), nil
+		}
+		return quo, nil
+	default:
+		return nil, fmt.Errorf("unsupported complex op %v", binTok)
+	}
+}
+
+// unsafePointerToArrayPtr lowers (*[N]T)(unsafe.Pointer). The anyref may be a
+// fat pointer from &s[i] ($go.ptr.*) whose base is the backing array — extract
+// that base (and copy when index≠0) instead of ref.cast, which would trap.
+func (fl *funcLower) unsafePointerToArrayPtr(x ir.Expr, dst types.Type, dstIR ir.Type) (ir.Expr, []ir.Stmt, error) {
+	p := types.Unalias(dst).Underlying().(*types.Pointer)
+	arr := types.Unalias(p.Elem()).Underlying().(*types.Array)
+	n := arr.Len()
+	arrIR, err := fl.mapType(arr)
+	if err != nil {
+		return nil, nil, err
+	}
+	arrName := refTypeName(arrIR)
+	if arrName == "" {
+		return nil, nil, fl.errorf(nil, "unsafe.Pointer→*[N]T: bad array IR type %v", arrIR)
+	}
+	arrRefNull := &ir.Ref{Null: true, Named: arrName}
+	arrRef := &ir.Ref{Named: arrName}
+
+	kind, err := fatPtrKind(arr.Elem())
+	if err != nil {
+		return nil, nil, fl.errorf(nil, "unsafe.Pointer→*[N]T: %v", err)
+	}
+	fl.pkg.ensureFatPtrTypes(kind)
+	ptrTy := &ir.Ref{Named: "$go.ptr." + kind}
+	ptrTyNull := &ir.Ref{Null: true, Named: "$go.ptr." + kind}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+
+	srcV := fl.newVar("u2a", anyT)
+	resV := fl.newVar("u2aRes", arrRefNull)
+	fpV := fl.newVar("u2aFp", ptrTyNull)
+	idxV := fl.newVar("u2aIdx", ir.TypeI32)
+	dataV := fl.newVar("u2aData", arrRefNull)
+
+	var stmts []ir.Stmt
+	stmts = append(stmts, fl.assignVar(srcV, x))
+	stmts = append(stmts, fl.assignVar(resV, &ir.Instr{Op: ir.OpRefNull, Type: arrRefNull}))
+
+	// Fresh zero array for the index≠0 copy path.
+	newZeroArr := func() ir.Expr {
+		if z, ok := fl.goZeroValue(arr, arrIR); ok {
+			return z
+		}
+		return &ir.Instr{Op: ir.OpArrayNewDefault, Type: arrRefNull, Args: []ir.Expr{fl.i32const(n)}}
+	}
+
+	// Fat-pointer path: base is the backing array; index 0 shares, else copy N.
+	fatThen := &ir.Seq{}
+	fatThen.Stmts = append(fatThen.Stmts,
+		fl.assignVar(fpV, &ir.Instr{Op: ir.OpRefCast, Type: ptrTyNull, Args: []ir.Expr{fl.useVar(srcV)}}),
+		fl.assignVar(idxV, &ir.Instr{
+			Op: ir.OpStructGet, Type: ptrTy, Field: "index",
+			Args: []ir.Expr{&ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{fl.useVar(fpV)}}},
+		}),
+		fl.assignVar(dataV, &ir.Instr{
+			Op: ir.OpRefCast, Type: arrRefNull,
+			Args: []ir.Expr{&ir.Instr{
+				Op: ir.OpStructGet, Type: ptrTy, Field: "base",
+				Args: []ir.Expr{&ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{fl.useVar(fpV)}}},
+			}},
+		}),
+	)
+	share := &ir.Seq{Stmts: []ir.Stmt{fl.assignVar(resV, fl.useVar(dataV))}}
+	copySeq := &ir.Seq{}
+	copySeq.Stmts = append(copySeq.Stmts, fl.assignVar(resV, newZeroArr()))
+	if n > 0 {
+		copySeq.Stmts = append(copySeq.Stmts, &ir.ExprStmt{X: &ir.Instr{
+			Op: ir.OpArrayCopy, Type: arrRef, Type2: arrRef,
+			Args: []ir.Expr{
+				&ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{fl.useVar(resV)}},
+				fl.i32const(0),
+				&ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{fl.useVar(dataV)}},
+				fl.useVar(idxV),
+				fl.i32const(n),
+			},
+		}})
+	}
+	fatThen.Stmts = append(fatThen.Stmts, &ir.If{
+		Cond: &ir.Instr{Op: ir.OpI32Eqz, Args: []ir.Expr{fl.useVar(idxV)}},
+		Then: share,
+		Else: copySeq,
+	})
+
+	// Already an array object pointer (or null): ordinary ref.cast.
+	castElse := &ir.Seq{Stmts: []ir.Stmt{
+		fl.assignVar(resV, &ir.Instr{Op: ir.OpRefCast, Type: arrRefNull, Args: []ir.Expr{fl.useVar(srcV)}}),
+	}}
+
+	stmts = append(stmts, &ir.If{
+		Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{fl.useVar(srcV)}},
+		Then: &ir.Seq{}, // res stays null
+		Else: &ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefTest, Type: ptrTy, Args: []ir.Expr{fl.useVar(srcV)}},
+			Then: fatThen,
+			Else: castElse,
+		},
+	})
+	_ = dstIR
+	return fl.useVar(resV), stmts, nil
+}
+
 // sliceToArrayConv lowers []T → [N]T (copy) and []T → *[N]T (share data when
 // off==0; copy when off!=0). Len < N panics via runtime.panicSliceToArray.
 func (fl *funcLower) sliceToArrayConv(x ir.Expr, src, dst types.Type, srcIR, dstIR ir.Type) (ir.Expr, []ir.Stmt, error) {
@@ -2671,6 +2958,13 @@ func (fl *funcLower) refCompare(e *ast.BinaryExpr, op token.Token) (ir.Expr, []i
 		return nil, nil, err
 	}
 	stmts := append(xstmts, ystmts...)
+	// unsafe.Pointer is anyref; ref.eq needs eqref. Cast both sides (struct /
+	// array object pointers are eq-compatible; null stays null).
+	if isUnsafePointer(fl.typeOf(e.X)) || isUnsafePointer(fl.typeOf(e.Y)) {
+		eqT := &ir.Ref{Null: true, Heap: ir.HeapEq}
+		x = &ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{x}}
+		y = &ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{y}}
+	}
 	eq := &ir.Instr{Op: ir.OpRefEq, Args: []ir.Expr{x, y}}
 	if op == token.NEQ {
 		return &ir.Instr{Op: ir.OpI32Eqz, Args: []ir.Expr{eq}}, stmts, nil
@@ -2815,6 +3109,10 @@ func (fl *funcLower) callExpr(e *ast.CallExpr, asValue bool) (resultTypes []ir.T
 	}
 	if fl.builtinName(e) == "close" {
 		st, err := fl.builtinClose(e)
+		return nil, st, err
+	}
+	if fl.isRuntimeSetFinalizer(e) {
+		st, err := fl.lowerSetFinalizer(e)
 		return nil, st, err
 	}
 	if fl.isBuiltinCall(e) {
@@ -3034,6 +3332,78 @@ func (fl *funcLower) callAsExpr(e *ast.CallExpr, resultTypes []ir.Type) (ir.Expr
 	return &ir.Instr{Op: ir.OpCall, Func: name, Args: args}, stmts, nil
 }
 
+// isRuntimeSetFinalizer reports a call to runtime.SetFinalizer.
+func (fl *funcLower) isRuntimeSetFinalizer(e *ast.CallExpr) bool {
+	if e == nil || len(e.Args) != 2 {
+		return false
+	}
+	var obj types.Object
+	switch fun := e.Fun.(type) {
+	case *ast.SelectorExpr:
+		obj = fl.info.Uses[fun.Sel]
+	case *ast.Ident:
+		obj = fl.info.Uses[fun]
+	default:
+		return false
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok || fn.Name() != "SetFinalizer" || fn.Pkg() == nil {
+		return false
+	}
+	return fn.Pkg().Path() == "runtime"
+}
+
+// lowerSetFinalizer rewrites SetFinalizer(obj, fn) into
+// registerFinalizer(obj, func(){ fn(obj) }) so GC can run a concrete call
+// (typeparam/chans TestRanger). SetFinalizer(obj, nil) clears.
+func (fl *funcLower) lowerSetFinalizer(e *ast.CallExpr) ([]ir.Stmt, error) {
+	obj, fn := e.Args[0], e.Args[1]
+	anyGo := types.Universe.Lookup("any").Type()
+	objEx, objSt, err := fl.coerceExpr(obj, anyGo, typeIface)
+	if err != nil {
+		return nil, err
+	}
+
+	// SetFinalizer(obj, nil) clears any pending finalizer for obj.
+	if isUntypedNil(fl.typeOf(fn)) || isNilIdent(fn) {
+		st := append([]ir.Stmt{}, objSt...)
+		st = append(st, &ir.ExprStmt{X: &ir.Instr{
+			Op:   ir.OpCall,
+			Func: "runtime.clearFinalizer",
+			Args: []ir.Expr{objEx},
+		}})
+		return st, nil
+	}
+
+	lit := &ast.FuncLit{
+		Type: &ast.FuncType{
+			Func:   e.Pos(),
+			Params: &ast.FieldList{},
+		},
+		Body: &ast.BlockStmt{
+			List: []ast.Stmt{
+				&ast.ExprStmt{X: &ast.CallExpr{Fun: fn, Args: []ast.Expr{obj}}},
+			},
+		},
+	}
+	sig := types.NewSignatureType(nil, nil, nil, nil, nil, false)
+	if fl.info.Types == nil {
+		fl.info.Types = map[ast.Expr]types.TypeAndValue{}
+	}
+	fl.info.Types[lit] = types.TypeAndValue{Type: sig}
+	clos, stmts, err := fl.funcLit(lit, &ir.Ref{Null: true, Named: "$go.clos"})
+	if err != nil {
+		return nil, err
+	}
+	stmts = append(objSt, stmts...)
+	stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{
+		Op:   ir.OpCall,
+		Func: "runtime.registerFinalizer",
+		Args: []ir.Expr{objEx, clos},
+	}})
+	return stmts, nil
+}
+
 func (fl *funcLower) resolveCallee(e *ast.CallExpr) (name string, results []ir.Type, err error) {
 	if name, results, ok, err := fl.resolveGenericCallee(e); ok || err != nil {
 		return name, results, err
@@ -3201,7 +3571,15 @@ func (fl *funcLower) lowerArgs(e *ast.CallExpr) ([]ir.Expr, []ir.Stmt, error) {
 	var recvExpr ir.Expr
 	var stmts []ir.Stmt
 
-	if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
+	// Unwrap x.m[T](...) type-arg indexes so MethodVal receiver is found (genmeth2).
+	fun := e.Fun
+	switch x := fun.(type) {
+	case *ast.IndexExpr:
+		fun = x.X
+	case *ast.IndexListExpr:
+		fun = x.X
+	}
+	if sel, ok := fun.(*ast.SelectorExpr); ok {
 		if s := fl.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
 			fn := s.Obj().(*types.Func)
 			sig = fn.Type().(*types.Signature)
