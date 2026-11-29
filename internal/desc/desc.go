@@ -3092,6 +3092,8 @@ func (g *gen) loadRecvPtrFromBoxOrFatPtr(data *ir.Var, ptrIR ir.Type, boxName st
 		&ir.If{
 			Cond: &ir.Instr{Op: ir.OpRefTest, Type: boxTy, Args: []ir.Expr{dataName}},
 			Then: &ir.Seq{Stmts: []ir.Stmt{
+				// Keep Args typed as the box so expandAddr resolves
+				// $go.class.<box>.v (not $go.object).
 				&ir.Assign{Lhs: []ir.Dest{{Name: lname, Var: recv}}, Rhs: &ir.Instr{
 					Op:    ir.OpAddr,
 					Type:  recvTy,

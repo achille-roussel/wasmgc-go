@@ -52,6 +52,9 @@ func ReflectCallGetField(extra unsafe.Pointer, data unsafe.Pointer, i int) unsaf
 // ReflectCallSetField calls $go.extra.struct.setField(data, i, v).
 func ReflectCallSetField(extra unsafe.Pointer, data unsafe.Pointer, i int, v unsafe.Pointer)
 
+// ReflectCallAddrField calls $go.extra.struct.addrField(data, i) → fat/*T ptr.
+func ReflectCallAddrField(extra unsafe.Pointer, data unsafe.Pointer, i int) unsafe.Pointer
+
 // ReflectCallIndex calls $go.extra.slice.index(data, i) → anyref.
 func ReflectCallIndex(extra unsafe.Pointer, data unsafe.Pointer, i int) unsafe.Pointer
 

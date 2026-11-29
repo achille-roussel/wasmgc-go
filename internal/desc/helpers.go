@@ -150,6 +150,7 @@ func (g *gen) fillReflectHelpers() error {
 	g.fillReflectPackAny()
 	g.fillReflectCallGetField()
 	g.fillReflectCallSetField()
+	g.fillReflectCallAddrField()
 	g.fillReflectCallIndex()
 	g.fillReflectCallSetIndex()
 	g.fillReflectCallLen()
@@ -667,6 +668,52 @@ func (g *gen) fillReflectCallSetField() {
 		},
 	}}
 	g.replaceBody(name, []*ir.Var{extra, data, i, val}, nil, body)
+}
+
+func (g *gen) fillReflectCallAddrField() {
+	name := "runtime.ReflectCallAddrField"
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	extra := &ir.Var{Name: "extra", Typ: anyT}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	i := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	if g.mod.LookupType("$go.extra.struct") == nil || g.mod.LookupType("$go.fn.addrField") == nil {
+		g.replaceBody(name, []*ir.Var{extra, data, i}, []ir.Type{anyT}, &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpRefNull, Type: anyT}}},
+		}})
+		return
+	}
+	exTy := &ir.Ref{Named: "$go.extra.struct"}
+	fnTy := &ir.Ref{Named: "$go.fn.addrField"}
+	ex := &ir.Var{Name: "ex", Typ: exTy}
+	fn := &ir.Var{Name: "fn", Typ: fnTy}
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: ex}, &ir.VarDef{Var: fn},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "extra", Var: extra}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+				&ir.Instr{Op: ir.OpRefNull, Type: anyT},
+			}}}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Assign{Lhs: []ir.Dest{{Name: "ex", Var: ex}}, Rhs: &ir.Instr{
+					Op: ir.OpRefCast, Type: exTy, Args: []ir.Expr{&ir.Name{Raw: "extra", Var: extra}},
+				}},
+				&ir.Assign{Lhs: []ir.Dest{{Name: "fn", Var: fn}}, Rhs: &ir.Instr{
+					Op: ir.OpStructGet, Type: exTy, Field: "addrField",
+					Args: []ir.Expr{&ir.Name{Raw: "ex", Var: ex}},
+				}},
+				&ir.Return{Results: []ir.Expr{&ir.Instr{
+					Op: ir.OpCallRef, Type: fnTy,
+					Args: []ir.Expr{
+						&ir.Name{Raw: "data", Var: data},
+						&ir.Name{Raw: "i", Var: i},
+						&ir.Name{Raw: "fn", Var: fn},
+					},
+				}}},
+			}},
+		},
+		&ir.Unreachable{},
+	}}
+	g.replaceBody(name, []*ir.Var{extra, data, i}, []ir.Type{anyT}, body)
 }
 
 func (g *gen) fillReflectCallIndex() {

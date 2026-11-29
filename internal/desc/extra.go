@@ -25,6 +25,12 @@ func (g *gen) ensureExtraShapes() {
 		Params: []ir.Type{anyT, ir.TypeI32, anyT},
 	})
 	g.mod.InternType(&ir.TypeDef{
+		Name:    "$go.fn.addrField",
+		Kind:    ir.TypeFunc,
+		Params:  []ir.Type{anyT, ir.TypeI32},
+		Results: []ir.Type{anyT},
+	})
+	g.mod.InternType(&ir.TypeDef{
 		Name:    "$go.fn.index",
 		Kind:    ir.TypeFunc,
 		Params:  []ir.Type{anyT, ir.TypeI32},
@@ -69,6 +75,7 @@ func (g *gen) ensureExtraShapes() {
 		{Name: "numField", Type: ir.TypeI32},
 		{Name: "getField", Type: &ir.Ref{Named: "$go.fn.getField"}},
 		{Name: "setField", Type: &ir.Ref{Named: "$go.fn.setField"}},
+		{Name: "addrField", Type: &ir.Ref{Named: "$go.fn.addrField"}},
 		{Name: "fieldType", Type: &ir.Ref{Named: "$go.fn.fieldType"}},
 		{Name: "fieldName", Type: &ir.Ref{Named: "$go.fn.fieldName"}},
 		{Name: "fieldTag", Type: &ir.Ref{Named: "$go.fn.fieldTag"}},
@@ -369,6 +376,10 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 	if g.needsPerTypeSetField() {
 		setFn = g.emitSetFieldFunc(tr, st, wasmName)
 	}
+	addrFn := g.sharedAddrFieldStub()
+	if g.callsFunc("runtime.ReflectCallAddrField") {
+		addrFn = g.emitAddrFieldFunc(tr, st, wasmName)
+	}
 	ftFn := g.emitFieldTypeFunc(tr, fields)
 	fnFn := g.emitFieldNameFunc(tr, fields)
 	tagFn := g.emitFieldTagFunc(tr, st, fields)
@@ -379,6 +390,7 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 			&ir.Const{Op: ir.OpI32Const, I64: int64(len(fields))},
 			&ir.Instr{Op: ir.OpRefFunc, Func: getFn},
 			&ir.Instr{Op: ir.OpRefFunc, Func: setFn},
+			&ir.Instr{Op: ir.OpRefFunc, Func: addrFn},
 			&ir.Instr{Op: ir.OpRefFunc, Func: ftFn},
 			&ir.Instr{Op: ir.OpRefFunc, Func: fnFn},
 			&ir.Instr{Op: ir.OpRefFunc, Func: tagFn},
@@ -487,6 +499,145 @@ func (g *gen) sharedSetFieldStub() string {
 		Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
 	})
 	return name
+}
+
+func (g *gen) sharedAddrFieldStub() string {
+	const name = "$go.addrField.stub"
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name: name,
+		Params: []*ir.Var{
+			{Name: "data", Typ: anyT},
+			{Name: "i", Typ: ir.TypeI32},
+		},
+		Results: []ir.Type{anyT},
+		Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+			&ir.Instr{Op: ir.OpRefNull, Type: anyT},
+		}}}},
+	})
+	return name
+}
+
+// emitAddrFieldFunc returns a fat pointer (or object ptr) to field i so
+// reflect.Value.Addr().Interface().(*T) works for scalar/string fields
+// (json Number Unmarshal into struct fields).
+func (g *gen) emitAddrFieldFunc(tr *typeRec, st *types.Struct, wasmName string) string {
+	name := "$go.addrField." + sanitize(tr.key)
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	g.ensureStructWasmType(wasmName, st)
+	g.ensureFatPtrRefTypes()
+	g.ensureFatPtrScalarTypes()
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	sty := &ir.Ref{Named: wasmName}
+	sv := &ir.Var{Name: "s", Typ: sty}
+
+	var wasmSlot []int
+	wasmI := 0
+	for i := 0; i < st.NumFields(); i++ {
+		if isZeroSizeType(st.Field(i).Type()) {
+			wasmSlot = append(wasmSlot, -1)
+			continue
+		}
+		wasmSlot = append(wasmSlot, wasmI)
+		wasmI++
+	}
+	var wasmFields []ir.Field
+	if td := g.mod.LookupType(wasmName); td != nil {
+		wasmFields = td.Fields
+	}
+	nullRet := &ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpRefNull, Type: anyT}}}
+	var chain ir.Stmt = nullRet
+	for fi := st.NumFields() - 1; fi >= 0; fi-- {
+		f := st.Field(fi)
+		var then *ir.Seq
+		if wi := wasmSlot[fi]; wi < 0 {
+			then = &ir.Seq{Stmts: []ir.Stmt{nullRet}}
+		} else {
+			fname := f.Name()
+			if wi < len(wasmFields) {
+				fname = wasmFields[wi].Name
+			} else if fname == "_" {
+				fname = fmt.Sprintf("_%d", fi)
+			}
+			ft := f.Type()
+			// *Struct / *[N]T / map / slice / iface / chan / func: object or
+			// composite ref is already the pointer data (getField shape).
+			if isStruct(ft) || isArray(ft) {
+				get := &ir.Instr{Op: ir.OpStructGet, Type: sty, Field: fname, Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}}}
+				then = &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+					&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{get}},
+				}}}}
+			} else {
+				kind := descFatPtrKind(ft)
+				ptrTy := &ir.Ref{Named: "$go.ptr." + kind}
+				// OpAddr → RuntimeOps builds class + fat ptr to field.
+				addr := &ir.Instr{
+					Op:    ir.OpAddr,
+					Type:  ptrTy,
+					Field: fname,
+					Str:   wasmName,
+					Args:  []ir.Expr{&ir.Name{Raw: "s", Var: sv}},
+				}
+				then = &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+					&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{addr}},
+				}}}}
+			}
+		}
+		chain = &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+				&ir.Name{Raw: "i", Var: idx},
+				&ir.Const{Op: ir.OpI32Const, I64: int64(fi)},
+			}},
+			Then: then,
+			Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
+		}
+	}
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: sv},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "s", Var: sv}}, Rhs: &ir.Instr{
+			Op: ir.OpRefCast, Type: sty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+		}},
+		chain,
+		&ir.Unreachable{},
+	}}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name: name, Params: []*ir.Var{data, idx}, Results: []ir.Type{anyT},
+		Body: body,
+	})
+	return name
+}
+
+// descFatPtrKind mirrors lower.fatPtrKind for field Addr fat pointers.
+func descFatPtrKind(t types.Type) string {
+	t = types.Unalias(t)
+	if n, ok := t.(*types.Named); ok {
+		t = n.Underlying()
+	}
+	switch u := t.(type) {
+	case *types.Basic:
+		switch u.Kind() {
+		case types.Bool, types.Int, types.Int8, types.Int16, types.Int32,
+			types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uintptr:
+			return "i32"
+		case types.Int64, types.Uint64:
+			return "i64"
+		case types.Float32:
+			return "f32"
+		case types.Float64:
+			return "f64"
+		default:
+			return "ref" // string, unsafe.Pointer, …
+		}
+	default:
+		return "ref"
+	}
 }
 
 func (g *gen) structShape(tr *typeRec) (*types.Struct, string) {
