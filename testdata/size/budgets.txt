@@ -16,7 +16,11 @@ println	2048
 # stdlib18: ReflectSliceData stub (json slice-cycle keys via UnsafePointer) +
 # recursive named-slice Index/Elem stand-in handling add ~400 B when reflect
 # is live in fmt float; keep hello ≤250 KiB, raise float by 1 KiB only.
-m8_fmt_hello	250000
+# stdlib20: fmt %p consults LookupSynthAddr (bug260 packing deltas for &arr[i]
+# object elems). Tiny slice-backed table + SynthAddr method ≈ +1.5 KiB in
+# fmt-using corpora; raise hello +1 KiB and float +2 KiB (still under prior
+# #77 float ceiling of 310 KiB).
+m8_fmt_hello	251000
 m8_fmt_map	300000
-m8_fmt_float	301000
+m8_fmt_float	303000
 m8_fmt_quote	270000

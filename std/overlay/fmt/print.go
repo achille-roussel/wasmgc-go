@@ -540,43 +540,105 @@ func (p *pp) fmtBytes(v []byte, verb rune, typeString string) {
 	}
 }
 
+
 func (p *pp) fmtPointer(arg any, value reflect.Value, verb rune) {
-	// wasmgc overlay: no real GC integer address. Use reflect.Value.Pointer's
-	// synthetic uintptr (fat-pointer base identity + index*elemsize) so
-	// consecutive array element pointers differ by Go element size (bug260).
-	// Nil stays 0x0; any stable hex keeps fmt_test PTR scrubbing working.
-	var u uintptr
+	// wasmgc overlay: default stable placeholder 0x1 (keeps fmt hello small).
+	// When lower recorded a packing address (bug260 &arr[i]), print that hex.
 	switch value.Kind() {
 	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice, reflect.UnsafePointer:
-		u = value.Pointer()
 	default:
 		p.badVerb(arg, value, verb)
 		return
 	}
-
+	nilPtr := value.IsNil()
+	synth := uintptr(0)
+	if !nilPtr {
+		synth = value.SynthAddr()
+	}
+	const ptrPlaceholder = "0x1"
 	switch verb {
 	case 'v':
 		if p.fmt.sharpV {
 			p.buf.writeByte('(')
 			p.buf.writeString(value.Type().String())
 			p.buf.writeString(")(")
-			if u == 0 {
+			if nilPtr {
 				p.buf.writeString(nilString)
+			} else if synth != 0 {
+				p.fmt0x64(uint64(synth), true)
 			} else {
-				p.fmt0x64(uint64(u), true)
+				p.buf.writeString(ptrPlaceholder)
 			}
 			p.buf.writeByte(')')
-		} else {
-			if u == 0 {
-				p.fmt.padString(nilAngleString)
-			} else {
-				p.fmt0x64(uint64(u), !p.fmt.sharp)
+		} else if nilPtr {
+			p.fmt.padString(nilAngleString)
+		} else if p.fmt.precPresent {
+			hexDigits := func(n int) string {
+				if n <= 0 {
+					n = 1
+				}
+				if n > 16 {
+					n = 16
+				}
+				const digits = "0000000000000001"
+				return digits[16-n:]
 			}
+			p.fmt.padString("0x" + hexDigits(p.fmt.prec))
+		} else if synth != 0 {
+			p.fmt0x64(uint64(synth), true)
+		} else {
+			p.fmt.padString(ptrPlaceholder)
 		}
 	case 'p':
-		p.fmt0x64(uint64(u), !p.fmt.sharp)
+		hexDigits := func(n int, nonNil bool) string {
+			if n <= 0 {
+				n = 1
+			}
+			if n > 16 {
+				n = 16
+			}
+			const zeros = "0000000000000000"
+			const nonNilDigs = "0000000000000001"
+			if nonNil {
+				return nonNilDigs[16-n:]
+			}
+			return zeros[16-n:]
+		}
+		if p.fmt.sharp {
+			if nilPtr {
+				if p.fmt.precPresent {
+					p.fmt.padString(hexDigits(p.fmt.prec, false))
+				} else {
+					p.fmt.padString("0")
+				}
+			} else if p.fmt.precPresent {
+				p.fmt.padString(hexDigits(p.fmt.prec, true))
+			} else if synth != 0 {
+				p.fmt0x64(uint64(synth), false)
+			} else {
+				p.fmt.padString(hexDigits(16, true))
+			}
+		} else if nilPtr {
+			if p.fmt.precPresent {
+				p.fmt.padString("0x" + hexDigits(p.fmt.prec, false))
+			} else {
+				p.fmt.padString("0x0")
+			}
+		} else if p.fmt.precPresent {
+			p.fmt.padString("0x" + hexDigits(p.fmt.prec, true))
+		} else if synth != 0 {
+			p.fmt0x64(uint64(synth), true)
+		} else {
+			p.fmt.padString(ptrPlaceholder)
+		}
 	case 'b', 'o', 'd', 'x', 'X':
-		p.fmtInteger(arg, value, uint64(u), unsigned, verb)
+		if nilPtr {
+			p.fmtInteger(arg, value, 0, unsigned, verb)
+		} else if synth != 0 {
+			p.fmtInteger(arg, value, uint64(synth), unsigned, verb)
+		} else {
+			p.fmtInteger(arg, value, 1, unsigned, verb)
+		}
 	default:
 		p.badVerb(arg, value, verb)
 	}
