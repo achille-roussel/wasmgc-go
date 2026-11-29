@@ -317,6 +317,7 @@ func (g *gen) fillReflectNormalizeScalarPtr() {
 	g.ensureFatPtrScalarTypes()
 	g.ensureFatPtrRefTypes()
 	g.ensureBoxString()
+	g.ensureBoxRef()
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
 	v := &ir.Var{Name: "v", Typ: anyT}
 	// Fallthrough: already a fat ptr / unknown — return as-is.
@@ -347,6 +348,8 @@ func (g *gen) fillReflectNormalizeScalarPtr() {
 			},
 		}}
 	}
+	// New(*T) / New(map)/… boxes → $go.ptr.ref; scalars → typed $go.ptr.*.
+	chain = wrapBox("$go.box.ref", "$go.ptr.ref", chain)
 	chain = wrapBox("$go.box.string", "$go.ptr.ref", chain)
 	chain = wrapBox("$go.box.f64", "$go.ptr.f64", chain)
 	chain = wrapBox("$go.box.f32", "$go.ptr.f32", chain)

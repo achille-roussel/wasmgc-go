@@ -116,6 +116,10 @@ func (g *gen) ensureExtraShapes() {
 			Fields: structExtraFields,
 		})
 	}
+	// addrIndex shares addrField's signature (any,i32)→any.
+	if g.needsAddrField() {
+		// $go.fn.addrField already interned above when needsAddrField.
+	}
 	sliceExtraFields := []ir.Field{
 		{Name: "elem", Type: &ir.Ref{Named: "$go.type"}},
 		{Name: "index", Type: &ir.Ref{Named: "$go.fn.index"}},
@@ -127,6 +131,13 @@ func (g *gen) ensureExtraShapes() {
 			ir.Field{Name: "cap", Type: &ir.Ref{Named: "$go.fn.len"}}, // same sig as len
 			ir.Field{Name: "setLen", Type: &ir.Ref{Named: "$go.fn.setLen"}},
 		)
+	}
+	// addrIndex only when Value.Addr is live — same gate as struct addrField
+	// (json *CallCheck via slice Index().Addr(); keeps println at 1394).
+	if g.needsAddrField() {
+		sliceExtraFields = append(sliceExtraFields, ir.Field{
+			Name: "addrIndex", Type: &ir.Ref{Named: "$go.fn.addrField"},
+		})
 	}
 	sliceExtraFields = append(sliceExtraFields,
 		// Fixed length for KindArray (0 for slices). Used by reflect.Type.Len
@@ -1129,11 +1140,20 @@ func (g *gen) unboxAnyToField(ft types.Type, val ir.Expr, fieldIR ir.Type) ir.Ex
 				cast := &ir.Instr{Op: ir.OpRefCast, Type: box, Args: []ir.Expr{val}}
 				return &ir.Instr{Op: ir.OpStructGet, Type: box, Field: "v", Args: []ir.Expr{cast}}
 			case types.String:
+				// Zero/New may pass $go.box.string; ValueOf passes $go.string.
+				// ReflectString accepts box | fat-ptr | bare string (SetZero into
+				// []string / [N]CallCheck; json PointerReceiver Unmarshal).
 				want := fieldIR
 				if want == nil {
 					want = &ir.Ref{Named: "$go.string"}
 				}
-				return &ir.Instr{Op: ir.OpRefCast, Type: want, Args: []ir.Expr{val}}
+				g.ensureReflectString()
+				return &ir.Instr{
+					Op:   ir.OpCall,
+					Func: "runtime.ReflectString",
+					Type: want,
+					Args: []ir.Expr{val},
+				}
 			}
 		}
 	}
@@ -1215,6 +1235,13 @@ func (g *gen) emitSliceExtra(tr *typeRec) ir.Expr {
 			&ir.Instr{Op: ir.OpRefFunc, Func: setLenFn},
 		)
 	}
+	if extraHasField(slTd, "addrIndex") {
+		addrFn := g.sharedAddrFieldStub()
+		if g.needsAddrField() {
+			addrFn = g.emitAddrIndexFunc(tr)
+		}
+		args = append(args, &ir.Instr{Op: ir.OpRefFunc, Func: addrFn})
+	}
 	args = append(args, &ir.Const{Op: ir.OpI32Const, I64: fixedN})
 	return &ir.Instr{
 		Op:   ir.OpStructNew,
@@ -1250,6 +1277,160 @@ func (g *gen) elemOf(tr *typeRec) (string, types.Type) {
 		return ek, builtinType(ek)
 	}
 	return "", nil
+}
+
+// emitAddrIndexFunc returns a fat pointer to element i of a slice/array so
+// reflect.Value.Index(i).Addr().Interface().(*T) works for scalars/strings
+// (json CallCheck pointer-receiver MarshalJSON).
+func (g *gen) emitAddrIndexFunc(tr *typeRec) string {
+	name := "$go.addrIndex." + sanitize(tr.key)
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	g.ensureFatPtrRefTypes()
+	g.ensureFatPtrScalarTypes()
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	nullRet := &ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpRefNull, Type: anyT}}}
+
+	var elemGo types.Type
+	if tr.goType != nil {
+		switch u := tr.goType.Underlying().(type) {
+		case *types.Slice:
+			elemGo = u.Elem()
+		case *types.Array:
+			elemGo = u.Elem()
+		}
+	}
+	// Struct/array elems: the object/array ref is already *T (getIndex shape).
+	if elemGo != nil && (isStruct(elemGo) || isArray(elemGo)) {
+		// Reuse index (returns boxed object ref) as Addr data.
+		indexFn := g.emitIndexFunc(tr)
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name:    name,
+			Params:  []*ir.Var{data, idx},
+			Results: []ir.Type{anyT},
+			Body: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Return{Results: []ir.Expr{&ir.Instr{
+					Op:   ir.OpCall,
+					Func: indexFn,
+					Type: anyT,
+					Args: []ir.Expr{
+						&ir.Name{Raw: "data", Var: data},
+						&ir.Name{Raw: "i", Var: idx},
+					},
+				}}},
+			}},
+		})
+		return name
+	}
+	// Only scalars/strings get OpAddr fat ptrs. Fat-ptr elem.set accessors for
+	// []any / []*T / iface arrays mis-type array.set (ref null any vs concrete
+	// ref) and fail wasm validate — stub those; CallCheck is named string.
+	elem := elemGo
+	if elem != nil {
+		if n, ok := types.Unalias(elem).(*types.Named); ok {
+			elem = n.Underlying()
+		}
+	}
+	if _, isBasic := elem.(*types.Basic); elemGo == nil || !isBasic {
+		stub := g.sharedAddrFieldStub()
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name:    name,
+			Params:  []*ir.Var{data, idx},
+			Results: []ir.Type{anyT},
+			Body: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Return{Results: []ir.Expr{&ir.Instr{
+					Op:   ir.OpCall,
+					Func: stub,
+					Type: anyT,
+					Args: []ir.Expr{
+						&ir.Name{Raw: "data", Var: data},
+						&ir.Name{Raw: "i", Var: idx},
+					},
+				}}},
+			}},
+		})
+		return name
+	}
+
+	kind := descFatPtrKind(elemGo)
+	ptrTy := &ir.Ref{Named: "$go.ptr." + kind}
+
+	if tr.kind == KindArray {
+		arrName := g.arrayIRName(tr)
+		if arrName == "" {
+			g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+				Name: name, Params: []*ir.Var{data, idx}, Results: []ir.Type{anyT},
+				Body: &ir.Seq{Stmts: []ir.Stmt{nullRet}},
+			})
+			return name
+		}
+		aty := &ir.Ref{Named: arrName}
+		av := &ir.Var{Name: "a", Typ: aty}
+		addr := &ir.Instr{
+			Op:   ir.OpAddr,
+			Type: ptrTy,
+			Str:  "elem",
+			Args: []ir.Expr{&ir.Name{Raw: "a", Var: av}, &ir.Name{Raw: "i", Var: idx}},
+		}
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name:    name,
+			Params:  []*ir.Var{data, idx},
+			Results: []ir.Type{anyT},
+			Body: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.VarDef{Var: av},
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{nullRet}},
+					Else: &ir.Seq{Stmts: []ir.Stmt{
+						&ir.Assign{Lhs: []ir.Dest{{Name: "a", Var: av}}, Rhs: &ir.Instr{
+							Op: ir.OpRefCast, Type: aty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+						}},
+						&ir.Return{Results: []ir.Expr{&ir.Instr{
+							Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{addr},
+						}}},
+					}},
+				},
+				&ir.Unreachable{},
+			}},
+		})
+		return name
+	}
+
+	_, sliceName := g.sliceElemIR(tr)
+	if sliceName == "" {
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name: name, Params: []*ir.Var{data, idx}, Results: []ir.Type{anyT},
+			Body: &ir.Seq{Stmts: []ir.Stmt{nullRet}},
+		})
+		return name
+	}
+	sty := &ir.Ref{Named: sliceName}
+	sv := &ir.Var{Name: "s", Typ: sty}
+	// OpAddr Str:"elem" unwraps slice→array+off in RuntimeOps.
+	addr := &ir.Instr{
+		Op:   ir.OpAddr,
+		Type: ptrTy,
+		Str:  "elem",
+		Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}, &ir.Name{Raw: "i", Var: idx}},
+	}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:    name,
+		Params:  []*ir.Var{data, idx},
+		Results: []ir.Type{anyT},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.VarDef{Var: sv},
+			&ir.Assign{Lhs: []ir.Dest{{Name: "s", Var: sv}}, Rhs: &ir.Instr{
+				Op: ir.OpRefCast, Type: sty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+			}},
+			&ir.Return{Results: []ir.Expr{&ir.Instr{
+				Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{addr},
+			}}},
+		}},
+	})
+	return name
 }
 
 func (g *gen) emitIndexFunc(tr *typeRec) string {

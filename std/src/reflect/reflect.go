@@ -286,6 +286,11 @@ func (v Value) IsNil() bool {
 	case Pointer:
 		// New(*T).Elem() stores the *T in a $go.box.ref; nil means boxed null.
 		if v.flag&flagRefBox != 0 {
+			// New(*T) itself (no flagAddr) is always non-nil: data is the box.
+			// Only Elem()'s view of the boxed *U may be nil.
+			if v.flag&flagAddr == 0 {
+				return v.data == nil
+			}
 			return runtime.ReflectUnboxRef(v.data) == nil
 		}
 		// flagFatPtr / flagField / flagIndex: data addresses a slot; nil means
@@ -557,8 +562,12 @@ func (v Value) dataWord() unsafe.Pointer {
 		return runtime.ReflectFatPtrGet(v.data)
 	}
 	if v.flag&flagRefBox != 0 {
-		// New(T).Elem() for T pointer/map/slice/iface: data is $go.box.ref;
-		// readers need the boxed value (json v2 newAddressableValue).
+		// New(*T) (Pointer, no flagAddr): data is the box; the *T value is
+		// addr of .v — Set/Interface must store that fat ptr, not Unbox(null).
+		// New(T).Elem() (flagAddr): readers need the boxed T itself.
+		if v.Kind() == Pointer && v.flag&flagAddr == 0 {
+			return runtime.ReflectNormalizeScalarPtr(v.data)
+		}
 		return runtime.ReflectUnboxRef(v.data)
 	}
 	return v.data
@@ -687,8 +696,19 @@ func (v Value) Addr() Value {
 		default:
 			data = v.dataWord()
 		}
-	case v.flag&flagIndex != 0:
-		data = v.dataWord()
+	case v.flag&flagIndex != 0 && v.baseTyp != nil && v.baseTyp.rt != nil:
+		// Scalar/string elems: Index stores the value; Addr must yield a fat
+		// pointer to the array slot (json *CallCheck MarshalJSON via Addr).
+		// Struct/array elems: the object/array ref is already the *T data.
+		switch v.Kind() {
+		case Bool, Int, Int8, Int16, Int32, Int64,
+			Uint, Uint8, Uint16, Uint32, Uint64, Uintptr,
+			Float32, Float64, Complex64, Complex128, String:
+			data = runtime.ReflectCallAddrIndex(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot)
+			return Value{typ: asRtype(pt), data: data}
+		default:
+			data = v.dataWord()
+		}
 	}
 	return Value{typ: asRtype(pt), data: data}
 }

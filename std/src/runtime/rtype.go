@@ -55,6 +55,10 @@ func ReflectCallSetField(extra unsafe.Pointer, data unsafe.Pointer, i int, v uns
 // ReflectCallAddrField calls $go.extra.struct.addrField(data, i) → fat/*T ptr.
 func ReflectCallAddrField(extra unsafe.Pointer, data unsafe.Pointer, i int) unsafe.Pointer
 
+// ReflectCallAddrIndex calls $go.extra.slice.addrIndex(data, i) → fat/*T ptr
+// to a slice/array element slot (json CallCheck Addr().(Marshaler)).
+func ReflectCallAddrIndex(extra unsafe.Pointer, data unsafe.Pointer, i int) unsafe.Pointer
+
 // ReflectCallIndex calls $go.extra.slice.index(data, i) → anyref.
 func ReflectCallIndex(extra unsafe.Pointer, data unsafe.Pointer, i int) unsafe.Pointer
 
@@ -271,9 +275,10 @@ func ReflectFatPtrGet(data unsafe.Pointer) unsafe.Pointer
 // Body-less: desc fills call_ref through ptr.class.set.
 func ReflectFatPtrSet(data unsafe.Pointer, v unsafe.Pointer)
 
-// ReflectNormalizeScalarPtr converts reflect.New's $go.box.* *scalar into a
-// $go.ptr.* fat pointer (or leaves fat ptrs / null unchanged) so Set into an
-// addressable *scalar slot type-checks (json InterfaceSet nil *int fill).
+// ReflectNormalizeScalarPtr converts reflect.New's $go.box.* (scalars or
+// $go.box.ref for *T/map/slice) into a $go.ptr.* fat pointer (or leaves fat
+// ptrs / null unchanged) so Set into an addressable pointer slot type-checks
+// (json InterfaceSet nil *int / **int fill).
 func ReflectNormalizeScalarPtr(v unsafe.Pointer) unsafe.Pointer
 
 // ReflectMakeMap allocates an empty hmap (all map types share one layout).
