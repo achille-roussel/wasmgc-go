@@ -7,8 +7,8 @@
 
 abi/part_live.go — unsupported: unsafe
 abi/part_live_2.go — unsupported: unsafe
-deferfin.go — unsupported: unsafe
-finprofiled.go — output mismatch
+deferfin.go — SetFinalizer no-op under host GC (defers must not pin; finalizers never run)
+finprofiled.go — output mismatch: tiny alloc profiling unavailable under host GC
 fixedbugs/bug246.go — unsupported: unsafe
 fixedbugs/bug260.go — %p is stable 0x1 placeholder (no integer GC addresses); packing delta test cannot pass
 fixedbugs/bug328.go — unsupported: unsafe
@@ -21,39 +21,39 @@ fixedbugs/issue19078.go — unsupported: unsafe
 fixedbugs/issue21221.go — unsupported: unsafe
 fixedbugs/issue24491a.go — unsupported: unsafe
 fixedbugs/issue24491b.go — unsupported: unsafe
-fixedbugs/issue27518b.go — compile error: codegen
-fixedbugs/issue27695b.go — compile error: build: load: typecheck
-fixedbugs/issue27695c.go — compile error: build: load: typecheck
+fixedbugs/issue27518b.go — SetFinalizer timing: host GC never runs Go finalizers (heap object finalized at wrong time)
+fixedbugs/issue27695b.go — unsupported: unsafe
+fixedbugs/issue27695c.go — unsupported: unsafe
 fixedbugs/issue29362.go — unsupported: unsafe
 fixedbugs/issue29362b.go — unsupported: unsafe
-fixedbugs/issue30041.go — compile error: build: load: typecheck
-fixedbugs/issue32477.go — compile error: codegen
-fixedbugs/issue34395.go — timeout
+fixedbugs/issue30041.go — unsupported: unsafe
+fixedbugs/issue32477.go — SetFinalizer timing: host GC never runs Go finalizers
+fixedbugs/issue34395.go — timeout/OOM: 100MiB static [N]byte data section
 fixedbugs/issue35027.go — unsupported: unsafe
 fixedbugs/issue35073a.go — unsupported: unsafe
 fixedbugs/issue40917.go — unsupported: unsafe
 fixedbugs/issue45045.go — unsupported: unsafe
-fixedbugs/issue4585.go — runtime error
-fixedbugs/issue46725.go — compile error: multi-value call / runtime.GC finalizers (needs multi-value + GC)
-fixedbugs/issue46938.go — failed: build: pipeline: IR verify: cannot assign ref ref any to var h14789 of type i32 in main.main pipelin…
+fixedbugs/issue4585.go — unsupported: unsafe (padding/blank-field hash via Pointer arithmetic)
+fixedbugs/issue46725.go — SetFinalizer + multi-value: panic never GC'd under host GC
+fixedbugs/issue46938.go — unsupported: unsafe (checkptr slice of Pointer)
 fixedbugs/issue48536.go — unsupported: unsafe
 fixedbugs/issue52612.go — unsupported: unsafe
-fixedbugs/issue54343.go — compile error: codegen
-fixedbugs/issue5493.go — unsupported: unsafe
-fixedbugs/issue57823.go — runtime error: panic: never GC'd (SliceData compiles; needs GC)
-fixedbugs/issue75365.go — output mismatch
+fixedbugs/issue54343.go — SetFinalizer: panic never GC'd under host GC
+fixedbugs/issue5493.go — SetFinalizer no-op under host GC (finalizers never called)
+fixedbugs/issue57823.go — SetFinalizer: panic never GC'd (SliceData compiles; needs GC)
+fixedbugs/issue75365.go — unsupported: unsafe (StringHeader / uintptr view of string)
 fixedbugs/issue80004.go — unsupported: unsafe
-fixedbugs/issue8004.go — runtime error
-heapsampling.go — output mismatch
-init1.go — output mismatch
-mallocfin.go — compile error: codegen
-maymorestack.go — compile error: codegen
+fixedbugs/issue8004.go — unsupported: unsafe (SliceHeader via Pointer)
+heapsampling.go — timeout: heap sampling / MemProfile unavailable under host GC
+init1.go — output mismatch: MemStats / GC counters stay 0 under host GC
+mallocfin.go — SetFinalizer no-op under host GC
+maymorestack.go — needs -d=maymorestack hook (not implemented)
 nilptr.go — unsupported: unsafe
-slicecap.go — compile error: codegen
-stackobj.go — compile error: codegen
-stackobj3.go — compile error: codegen
-strcopy.go — runtime error
-tinyfin.go — output mismatch
+slicecap.go — unsupported: unsafe (uintptr of slice/string headers)
+stackobj.go — SetFinalizer: heap object never collected under host GC
+stackobj3.go — SetFinalizer: needs precise stack-object GC
+strcopy.go — unsupported: unsafe (StringHeader Data compare)
+tinyfin.go — SetFinalizer no-op under host GC
 typeparam/chans.go — TestRanger needs SetFinalizer to close done chan (host GC: finalizers are no-ops; Send waits until time.After)
 uintptrescapes3.go — unsupported: unsafe
 unsafe_slice_data.go — unsupported: unsafe
