@@ -856,7 +856,7 @@ func (g *gen) fillReflectCallCap() {
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	data := &ir.Var{Name: "data", Typ: anyT}
-	if g.mod.LookupType("$go.extra.slice") == nil || g.mod.LookupType("$go.fn.len") == nil {
+	if !g.needsSliceCapSetLen() || g.mod.LookupType("$go.extra.slice") == nil || g.mod.LookupType("$go.fn.len") == nil {
 		g.replaceBody(name, []*ir.Var{extra, data}, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}},
 		}})
@@ -901,7 +901,7 @@ func (g *gen) fillReflectCallSetLen() {
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	data := &ir.Var{Name: "data", Typ: anyT}
 	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
-	if g.mod.LookupType("$go.extra.slice") == nil || g.mod.LookupType("$go.fn.setLen") == nil {
+	if !g.needsSliceCapSetLen() || g.mod.LookupType("$go.extra.slice") == nil || g.mod.LookupType("$go.fn.setLen") == nil {
 		g.replaceBody(name, []*ir.Var{extra, data, n}, nil, &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}})
 		return
 	}
@@ -1353,7 +1353,7 @@ func (g *gen) fillReflectStructFieldAnonymous() {
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	i := &ir.Var{Name: "i", Typ: ir.TypeI32}
-	if g.mod.LookupType("$go.extra.struct") == nil {
+	if !g.needsAnonBits() || g.mod.LookupType("$go.extra.struct") == nil {
 		g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}},
 		}})

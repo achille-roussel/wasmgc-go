@@ -50,11 +50,15 @@ func (g *gen) ensureExtraShapes() {
 		Results: []ir.Type{ir.TypeI32},
 	})
 	// Cap shares $go.fn.len's signature (any)→i32 so arrays can reuse lenFn.
-	g.mod.InternType(&ir.TypeDef{
-		Name:   "$go.fn.setLen",
-		Kind:   ir.TypeFunc,
-		Params: []ir.Type{anyT, ir.TypeI32},
-	})
+	// setLen / slice.cap+setLen only when Cap/SetLen are live — keeps
+	// println's type section at the 1394 golden (no ReflectCallCap).
+	if g.needsSliceCapSetLen() {
+		g.mod.InternType(&ir.TypeDef{
+			Name:   "$go.fn.setLen",
+			Kind:   ir.TypeFunc,
+			Params: []ir.Type{anyT, ir.TypeI32},
+		})
+	}
 	g.mod.InternType(&ir.TypeDef{
 		Name:    "$go.fn.fieldType",
 		Kind:    ir.TypeFunc,
@@ -74,30 +78,30 @@ func (g *gen) ensureExtraShapes() {
 		Results: []ir.Type{&ir.Ref{Named: "$go.string"}},
 	})
 	// anonBits: bit i set ⇒ field i is embedded (go/types Var.Embedded).
-	// Cheap i32 vs name-heuristic; required for *T embeddings (json AnonymousFields).
+	// Only when ReflectStructFieldAnonymous is live (json AnonymousFields);
+	// omitting the i32 keeps println / empty_main type sections small.
 	structExtraFields := []ir.Field{
 		{Name: "numField", Type: ir.TypeI32},
-		{Name: "anonBits", Type: ir.TypeI32},
-		{Name: "getField", Type: &ir.Ref{Named: "$go.fn.getField"}},
-		{Name: "setField", Type: &ir.Ref{Named: "$go.fn.setField"}},
-		{Name: "fieldType", Type: &ir.Ref{Named: "$go.fn.fieldType"}},
-		{Name: "fieldName", Type: &ir.Ref{Named: "$go.fn.fieldName"}},
-		{Name: "fieldTag", Type: &ir.Ref{Named: "$go.fn.fieldTag"}},
 	}
+	if g.needsAnonBits() {
+		structExtraFields = append(structExtraFields, ir.Field{Name: "anonBits", Type: ir.TypeI32})
+	}
+	structExtraFields = append(structExtraFields,
+		ir.Field{Name: "getField", Type: &ir.Ref{Named: "$go.fn.getField"}},
+		ir.Field{Name: "setField", Type: &ir.Ref{Named: "$go.fn.setField"}},
+	)
 	// addrField only when Value.Addr / ReflectCallAddrField is live — keeps
 	// fmt float under budget (one ref.func per struct type otherwise).
 	if g.needsAddrField() {
-		structExtraFields = []ir.Field{
-			{Name: "numField", Type: ir.TypeI32},
-			{Name: "anonBits", Type: ir.TypeI32},
-			{Name: "getField", Type: &ir.Ref{Named: "$go.fn.getField"}},
-			{Name: "setField", Type: &ir.Ref{Named: "$go.fn.setField"}},
-			{Name: "addrField", Type: &ir.Ref{Named: "$go.fn.addrField"}},
-			{Name: "fieldType", Type: &ir.Ref{Named: "$go.fn.fieldType"}},
-			{Name: "fieldName", Type: &ir.Ref{Named: "$go.fn.fieldName"}},
-			{Name: "fieldTag", Type: &ir.Ref{Named: "$go.fn.fieldTag"}},
-		}
+		structExtraFields = append(structExtraFields, ir.Field{
+			Name: "addrField", Type: &ir.Ref{Named: "$go.fn.addrField"},
+		})
 	}
+	structExtraFields = append(structExtraFields,
+		ir.Field{Name: "fieldType", Type: &ir.Ref{Named: "$go.fn.fieldType"}},
+		ir.Field{Name: "fieldName", Type: &ir.Ref{Named: "$go.fn.fieldName"}},
+		ir.Field{Name: "fieldTag", Type: &ir.Ref{Named: "$go.fn.fieldTag"}},
+	)
 	if td := g.mod.LookupType("$go.extra.struct"); td != nil {
 		td.Fields = structExtraFields
 	} else {
@@ -111,12 +115,18 @@ func (g *gen) ensureExtraShapes() {
 		{Name: "index", Type: &ir.Ref{Named: "$go.fn.index"}},
 		{Name: "setIndex", Type: &ir.Ref{Named: "$go.fn.setIndex"}},
 		{Name: "len", Type: &ir.Ref{Named: "$go.fn.len"}},
-		{Name: "cap", Type: &ir.Ref{Named: "$go.fn.len"}}, // same sig as len
-		{Name: "setLen", Type: &ir.Ref{Named: "$go.fn.setLen"}},
+	}
+	if g.needsSliceCapSetLen() {
+		sliceExtraFields = append(sliceExtraFields,
+			ir.Field{Name: "cap", Type: &ir.Ref{Named: "$go.fn.len"}}, // same sig as len
+			ir.Field{Name: "setLen", Type: &ir.Ref{Named: "$go.fn.setLen"}},
+		)
+	}
+	sliceExtraFields = append(sliceExtraFields,
 		// Fixed length for KindArray (0 for slices). Used by reflect.Type.Len
 		// / Type.String so fmt %#v can print [N]T instead of bare "array".
-		{Name: "n", Type: ir.TypeI32},
-	}
+		ir.Field{Name: "n", Type: ir.TypeI32},
+	)
 	if td := g.mod.LookupType("$go.extra.slice"); td != nil {
 		td.Fields = sliceExtraFields
 	} else {
@@ -402,18 +412,22 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 	if !structHasTags(st, fields) {
 		tagFn = g.sharedEmptyFieldTagStub()
 	}
-	var anonBits int64
-	for i, f := range fields {
-		if i < 32 && f.Embedded() {
-			anonBits |= 1 << uint(i)
-		}
-	}
 	args := []ir.Expr{
 		&ir.Const{Op: ir.OpI32Const, I64: int64(len(fields))},
-		&ir.Const{Op: ir.OpI32Const, I64: anonBits},
+	}
+	if g.needsAnonBits() {
+		var anonBits int64
+		for i, f := range fields {
+			if i < 32 && f.Embedded() {
+				anonBits |= 1 << uint(i)
+			}
+		}
+		args = append(args, &ir.Const{Op: ir.OpI32Const, I64: anonBits})
+	}
+	args = append(args,
 		&ir.Instr{Op: ir.OpRefFunc, Func: getFn},
 		&ir.Instr{Op: ir.OpRefFunc, Func: setFn},
-	}
+	)
 	if g.needsAddrField() {
 		addrFn := g.sharedAddrFieldStub()
 		if g.callsFunc("runtime.ReflectCallAddrField") {
@@ -439,6 +453,18 @@ func (g *gen) needsPerTypeSetField() bool {
 
 func (g *gen) needsAddrField() bool {
 	return g.callsFunc("runtime.ReflectCallAddrField") || g.callsFunc("reflect.Value.Addr")
+}
+
+// needsAnonBits reports whether $go.extra.struct.anonBits is required.
+func (g *gen) needsAnonBits() bool {
+	return g.callsFunc("runtime.ReflectStructFieldAnonymous")
+}
+
+// needsSliceCapSetLen reports whether $go.extra.slice.cap/setLen (and
+// $go.fn.setLen) are required. fmt hello/float / println never call Cap or
+// SetLen — omitting the fields recovers the println 1394 golden.
+func (g *gen) needsSliceCapSetLen() bool {
+	return g.callsFunc("runtime.ReflectCallCap") || g.callsFunc("runtime.ReflectCallSetLen")
 }
 
 func structHasTags(st *types.Struct, fields []*types.Var) bool {
@@ -1048,34 +1074,40 @@ func (g *gen) emitSliceExtra(tr *typeRec) ir.Expr {
 	indexFn := g.emitIndexFunc(tr)
 	setIdxFn := g.emitSetIndexFunc(tr)
 	lenFn := g.emitLenFunc(tr)
-	// Arrays: Cap == Len. Slices: real .cap only when ReflectCallCap is live
-	// (fmt hello/float never call Cap — avoid per-type $go.cap.* bloat).
-	capFn := lenFn
-	if tr.kind != KindArray && g.callsFunc("runtime.ReflectCallCap") {
-		capFn = g.emitCapFunc(tr)
-	}
-	setLenFn := g.emitSetLenNop()
-	if tr.kind != KindArray && g.callsFunc("runtime.ReflectCallSetLen") {
-		setLenFn = g.emitSetLenFunc(tr)
-	}
 	var fixedN int64
 	if tr.kind == KindArray && tr.goType != nil {
 		if a, ok := tr.goType.Underlying().(*types.Array); ok {
 			fixedN = a.Len()
 		}
 	}
+	args := []ir.Expr{
+		&ir.Instr{Op: ir.OpGlobalGet, Global: "$go.type." + elemKey},
+		&ir.Instr{Op: ir.OpRefFunc, Func: indexFn},
+		&ir.Instr{Op: ir.OpRefFunc, Func: setIdxFn},
+		&ir.Instr{Op: ir.OpRefFunc, Func: lenFn},
+	}
+	// Arrays: Cap == Len. Slices: real .cap only when ReflectCallCap is live
+	// (fmt hello/float never call Cap — avoid per-type $go.cap.* bloat).
+	// When Cap/SetLen are dead, omit the fields entirely (println size).
+	if g.needsSliceCapSetLen() {
+		capFn := lenFn
+		if tr.kind != KindArray && g.callsFunc("runtime.ReflectCallCap") {
+			capFn = g.emitCapFunc(tr)
+		}
+		setLenFn := g.emitSetLenNop()
+		if tr.kind != KindArray && g.callsFunc("runtime.ReflectCallSetLen") {
+			setLenFn = g.emitSetLenFunc(tr)
+		}
+		args = append(args,
+			&ir.Instr{Op: ir.OpRefFunc, Func: capFn},
+			&ir.Instr{Op: ir.OpRefFunc, Func: setLenFn},
+		)
+	}
+	args = append(args, &ir.Const{Op: ir.OpI32Const, I64: fixedN})
 	return &ir.Instr{
 		Op:   ir.OpStructNew,
 		Type: &ir.Ref{Named: "$go.extra.slice"},
-		Args: []ir.Expr{
-			&ir.Instr{Op: ir.OpGlobalGet, Global: "$go.type." + elemKey},
-			&ir.Instr{Op: ir.OpRefFunc, Func: indexFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: setIdxFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: lenFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: capFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: setLenFn},
-			&ir.Const{Op: ir.OpI32Const, I64: fixedN},
-		},
+		Args: args,
 	}
 }
 
