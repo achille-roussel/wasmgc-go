@@ -136,6 +136,10 @@ type gen struct {
 	// cached needsFuncParamAPI (NumIn/In reachable via real call).
 	funcParamAPI    bool
 	funcParamAPISet bool
+	// reachableFuncs / callsFunc caches: both walk the whole call graph;
+	// emitAll invokes them per-type (slice Cap/SetLen, struct Addr, …).
+	reachableCache map[string]bool
+	callsFuncCache map[string]bool
 	// uniqLocal increments for unique Var names inside shared helpers
 	// (ReflectMethodValue inlines loadRecv many times in one function).
 	uniqLocal int
@@ -635,6 +639,9 @@ func (g *gen) synthesizeAssertItabs() {
 		assertKeys = append(assertKeys, k)
 	}
 	sortStrings(assertKeys)
+	// Hoist once: callsFunc walks the whole reachable call graph; invoking it
+	// inside asserts×concretes never terminates in practice for encoding/json.
+	addrLive := g.callsFunc("reflect.Value.Addr")
 	for _, ifaceKey := range assertKeys {
 		if ifaceKey == "any" || ifaceKey == "interface{}" {
 			continue
@@ -673,7 +680,7 @@ func (g *gen) synthesizeAssertItabs() {
 				case *types.Basic:
 					// Only when Addr is live (json va.Addr().(Marshaler)); skip
 					// in fmt float where Stringer×named-basics would bloat *T itabs.
-					addPtr = g.callsFunc("reflect.Value.Addr") && g.implementsForItab(c.typ, iface)
+					addPtr = addrLive && g.implementsForItab(c.typ, iface)
 				}
 				if addPtr {
 					pt := types.NewPointer(c.typ)

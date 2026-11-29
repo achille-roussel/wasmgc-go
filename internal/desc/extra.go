@@ -501,7 +501,14 @@ func (g *gen) sharedEmptyFieldTagStub() string {
 // EnsureReflect links all Reflect* decls; an uncalled Value.Set body still
 // mentions ReflectCallSetField, so presence/any-body is not enough for size.
 func (g *gen) callsFunc(name string) bool {
+	if g.callsFuncCache == nil {
+		g.callsFuncCache = map[string]bool{}
+	}
+	if v, ok := g.callsFuncCache[name]; ok {
+		return v
+	}
 	live := g.reachableFuncs()
+	found := false
 	for fn := range live {
 		if fn == name {
 			continue
@@ -510,7 +517,6 @@ func (g *gen) callsFunc(name string) bool {
 		if f == nil || f.Body == nil {
 			continue
 		}
-		found := false
 		walkRegion(f.Body, func(e ir.Expr) {
 			in, ok := e.(*ir.Instr)
 			if ok && in.Op == ir.OpCall && in.Func == name {
@@ -518,13 +524,17 @@ func (g *gen) callsFunc(name string) bool {
 			}
 		})
 		if found {
-			return true
+			break
 		}
 	}
-	return false
+	g.callsFuncCache[name] = found
+	return found
 }
 
 func (g *gen) reachableFuncs() map[string]bool {
+	if g.reachableCache != nil {
+		return g.reachableCache
+	}
 	live := map[string]bool{}
 	var q []string
 	for _, seed := range []string{"main.run", "main.main", "runtime.init", "main.init"} {
@@ -575,6 +585,7 @@ func (g *gen) reachableFuncs() map[string]bool {
 			}
 		})
 	}
+	g.reachableCache = live
 	return live
 }
 
