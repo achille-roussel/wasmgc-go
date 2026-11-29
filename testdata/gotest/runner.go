@@ -311,7 +311,8 @@ func compileAndRun(opts Options, c Case, src string, action Action) (stdout, std
 		return "", msg, 1, fmt.Errorf("build: %s", msg)
 	}
 
-	runArgs := []string{glue, wasmPath}
+	// Deep recursion (json cycle depth 1000) overflows default V8 stacks.
+	runArgs := []string{"--experimental-wasm-growable-stacks", "--stack-size=65536", glue, wasmPath}
 	if len(progArgs) > 0 {
 		runArgs = append(runArgs, "--")
 		runArgs = append(runArgs, progArgs...)

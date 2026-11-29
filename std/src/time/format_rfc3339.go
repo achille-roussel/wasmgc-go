@@ -144,8 +144,16 @@ func parseRFC3339String(s string) (Time, bool) {
 
 func parseStrictRFC3339(b []byte) (Time, error) {
 	t, ok := parseRFC3339String(string(b))
-	if !ok {
-		return Time{}, &ParseError{Layout: RFC3339, Value: string(b), Message: "invalid RFC3339"}
+	if ok {
+		return t, nil
+	}
+	// Match upstream: fall back to Parse(RFC3339). Strict field checks are
+	// GODEBUG-gated off (case true → accept) so UnmarshalJSON accepts
+	// single-digit hours, comma fractions, and out-of-range offsets
+	// (TestUnmarshalInvalidTimes).
+	t, err := Parse(RFC3339, string(b))
+	if err != nil {
+		return Time{}, err
 	}
 	return t, nil
 }

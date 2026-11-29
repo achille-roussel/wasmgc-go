@@ -133,6 +133,11 @@ type gen struct {
 	// emitting tracks type globals currently being built so recursive /
 	// cyclic types (type T []T) do not re-enter emitTypeGlobal forever.
 	emitting map[string]bool
+	// cyclicFixups: type T []T descriptors cannot global.get themselves in a
+	// Wasm constant init (index N in global N). Emit a mutable placeholder,
+	// then $go.desc.fixupCyclicTypes (called from main.run) installs the real
+	// init that self-references (json RecursiveSlice / UnsupportedValues).
+	cyclicFixups []cyclicTypeFixup
 	// cached needsFuncParamAPI (NumIn/In reachable via real call).
 	funcParamAPI    bool
 	funcParamAPISet bool
@@ -143,6 +148,14 @@ type gen struct {
 	// uniqLocal increments for unique Var names inside shared helpers
 	// (ReflectMethodValue inlines loadRecv many times in one function).
 	uniqLocal int
+}
+
+// FixupCyclicTypesFunc is prepended to export "run" when present.
+const FixupCyclicTypesFunc = "$go.desc.fixupCyclicTypes"
+
+type cyclicTypeFixup struct {
+	global string
+	init   ir.Expr
 }
 
 func (g *gen) ensurePreludeShapes() {
@@ -1157,7 +1170,35 @@ func (g *gen) emitAll() error {
 	if err := g.emitMissingItabTypes(); err != nil {
 		return err
 	}
+	g.emitCyclicTypeFixups()
 	return nil
+}
+
+// emitCyclicTypeFixups writes $go.desc.fixupCyclicTypes when type T []T
+// descriptors need a post-init global.set (Wasm forbids self global.get in
+// constant initializers).
+func (g *gen) emitCyclicTypeFixups() {
+	if len(g.cyclicFixups) == 0 {
+		return
+	}
+	if g.mod.LookupFunc(FixupCyclicTypesFunc) != nil {
+		return
+	}
+	body := &ir.Seq{}
+	for _, fx := range g.cyclicFixups {
+		body.Stmts = append(body.Stmts, &ir.ExprStmt{
+			X: &ir.Instr{
+				Op:     ir.OpGlobalSet,
+				Global: fx.global,
+				Args:   []ir.Expr{fx.init},
+			},
+		})
+	}
+	body.Stmts = append(body.Stmts, &ir.Return{})
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name: FixupCyclicTypesFunc,
+		Body: body,
+	})
 }
 
 // emitMissingItabTypes declares any $go.itabtype.* referenced by OpIfaceCall
@@ -1287,7 +1328,9 @@ func (g *gen) emitTypeGlobal(tr *typeRec) error {
 	// init, so those deps must appear earlier in the globals list.
 	switch tr.kind {
 	case KindSlice, KindArray, KindPointer:
-		if ek, _ := g.elemOf(tr); ek != "" {
+		// Skip self elem (type T []T) — Wasm forbids self global.get in init;
+		// emitSliceExtra uses cyclicSliceElemStandIn instead.
+		if ek, _ := g.elemOf(tr); ek != "" && ek != tr.key {
 			if dep := g.types[ek]; dep != nil {
 				if err := g.emitTypeGlobal(dep); err != nil {
 					return err
@@ -2597,6 +2640,12 @@ func mapTypeApprox(t types.Type) (ir.Type, error) {
 			return &ir.Ref{Null: true, Named: structName(t)}, nil
 		case *types.Array:
 			return mapArrayApprox(u)
+		case *types.Slice:
+			// type RecursiveSlice []RecursiveSlice — match lower.mapNamedSlice
+			// so descriptor approx does not recurse forever (json UnsupportedValues).
+			if namedSliceElemRefersApprox(t, u.Elem()) {
+				return &ir.Ref{Null: true, Named: namedSliceTypeNameApprox(t)}, nil
+			}
 		}
 		return mapTypeApprox(t.Underlying())
 	case *types.Slice:
@@ -2667,6 +2716,11 @@ func mapArrayApprox(t *types.Array) (ir.Type, error) {
 // same $go.slice.* the method expects (named []struct receivers like intPairs).
 func sliceIRApprox(elem types.Type) ir.Type {
 	elem = types.Unalias(elem)
+	if n, ok := elem.(*types.Named); ok {
+		if u, ok := n.Underlying().(*types.Slice); ok && namedSliceElemRefersApprox(n, u.Elem()) {
+			return &ir.Ref{Null: true, Named: namedSliceTypeNameApprox(n)}
+		}
+	}
 	elemIR, err := mapTypeApprox(elem)
 	if err != nil {
 		elemIR = &ir.Ref{Null: true, Heap: ir.HeapAny}
@@ -2681,6 +2735,43 @@ func sliceIRApprox(elem types.Type) ir.Type {
 		}
 	}
 	return &ir.Ref{Null: true, Named: sliceNameFor(arrayNameForElem(elem, elemIR))}
+}
+
+// namedSliceTypeNameApprox mirrors lower.namedSliceTypeName.
+func namedSliceTypeNameApprox(t *types.Named) string {
+	pkg := pkgIRPrefix(t.Obj().Pkg())
+	return "$go.slice.named." + pkg + "." + t.Obj().Name() + mono.NamedIRSuffix(t) + mono.LocalTypeSuffix(t.Obj())
+}
+
+// namedSliceElemRefersApprox mirrors lower.namedSliceElemRefers.
+func namedSliceElemRefersApprox(named *types.Named, elem types.Type) bool {
+	seen := map[types.Type]bool{}
+	var walk func(types.Type) bool
+	walk = func(t types.Type) bool {
+		t = types.Unalias(t)
+		if t == nil || seen[t] {
+			return false
+		}
+		seen[t] = true
+		if n, ok := t.(*types.Named); ok {
+			if n == named {
+				return true
+			}
+			return walk(n.Underlying())
+		}
+		switch e := t.(type) {
+		case *types.Pointer:
+			return walk(e.Elem())
+		case *types.Slice:
+			return walk(e.Elem())
+		case *types.Array:
+			return walk(e.Elem())
+		case *types.Map:
+			return walk(e.Key()) || walk(e.Elem())
+		}
+		return false
+	}
+	return walk(elem)
 }
 
 func structName(t *types.Named) string {

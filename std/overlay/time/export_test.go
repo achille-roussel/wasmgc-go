@@ -111,20 +111,22 @@ func DisablePlatformSources() (undo func()) {
 	return func() {}
 }
 
-// Mono stubs: wall high bit unused in thin rewrite; expose so mono_test /
-// TestSub link. setMono/mono are no-ops until monotonic clock lands.
-func (t *Time) setMono(m int64) {}
-func (t Time) mono() int64      { return 0 }
-
-var (
-	SetMono = (*Time).setMono
-	GetMono = (*Time).mono
-)
+// Mono helpers wrap Time.setMono/mono. Prefer funcs over method-values so
+// wasmgc lowering always emits a real call (TestMonotonicSub).
+func SetMono(t *Time, m int64) { t.setMono(m) }
+func GetMono(t *Time) int64    { return t.mono() }
 
 const UnixToInternal = absoluteToInternal
 
+// ForceUSPacificForTesting keeps Local as US Pacific with DST (thin rewrite
+// default). Upstream reloads zoneinfo.zip; we already implement usPacificLookup.
+func ForceUSPacificForTesting() {}
+
+func ResetLocalOnceForTest() {}
+
 var (
-	MinMonoTime           = Time{wall: hasExt, ext: -1 << 63, loc: UTC}
-	MaxMonoTime           = Time{wall: hasExt, ext: 1<<63 - 1, loc: UTC}
-	NotMonoNegativeTime   = Time{wall: 0, ext: -1<<63 + 50}
+	// Match upstream internal_test: hasMonotonic packed wall with extreme mono.
+	MinMonoTime         = Time{wall: hasMonotonic, ext: -1 << 63, loc: UTC}
+	MaxMonoTime         = Time{wall: hasMonotonic, ext: 1<<63 - 1, loc: UTC}
+	NotMonoNegativeTime = Time{wall: 0, ext: -1<<63 + 50}
 )

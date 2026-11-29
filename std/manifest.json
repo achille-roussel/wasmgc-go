@@ -137,6 +137,13 @@
     "math": {
       "tier": "vendor"
     },
+    "math/big": {
+      "tier": "overlay",
+      "overlays": [
+        "arith_decl.go"
+      ],
+      "notes": "wasmgc: pure-Go arith (no arith_$GOARCH.s); unlocks time.TestTruncateRound"
+    },
     "math/bits": {
       "tier": "overlay",
       "overlays": [
@@ -271,6 +278,13 @@
     "unique": {
       "tier": "rewrite",
       "notes": "Stub Make/Handle without upstream unsafe canon maps; enough for issue68415"
+    },
+    "testing/quick": {
+      "tier": "overlay",
+      "overlays": [
+        "quick.go"
+      ],
+      "notes": "wasmgc: Check type-switches TruncateRound funcs; keeps reflect.Call lean for float size"
     },
     "testing": {
       "tier": "rewrite",
