@@ -541,96 +541,42 @@ func (p *pp) fmtBytes(v []byte, verb rune, typeString string) {
 }
 
 func (p *pp) fmtPointer(arg any, value reflect.Value, verb rune) {
-	// wasmgc overlay: no integer address for a GC object. Nil prints as 0x0 /
-	// <nil>; non-nil prints a stable placeholder (not a real address).
+	// wasmgc overlay: no real GC integer address. Use reflect.Value.Pointer's
+	// synthetic uintptr (fat-pointer base identity + index*elemsize) so
+	// consecutive array element pointers differ by Go element size (bug260).
+	// Nil stays 0x0; any stable hex keeps fmt_test PTR scrubbing working.
+	var u uintptr
 	switch value.Kind() {
 	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice, reflect.UnsafePointer:
+		u = value.Pointer()
 	default:
 		p.badVerb(arg, value, verb)
 		return
 	}
-	nilPtr := value.IsNil()
-	// Use scrubbable hex (0x1), not "0x?": fmt_test replaces hex runs with
-	// "PTR", and a literal '?' becomes "0xPTR?" (TestSprintf).
-	const ptrPlaceholder = "0x1"
+
 	switch verb {
 	case 'v':
 		if p.fmt.sharpV {
 			p.buf.writeByte('(')
 			p.buf.writeString(value.Type().String())
 			p.buf.writeString(")(")
-			if nilPtr {
+			if u == 0 {
 				p.buf.writeString(nilString)
 			} else {
-				p.buf.writeString(ptrPlaceholder)
+				p.fmt0x64(uint64(u), true)
 			}
 			p.buf.writeByte(')')
-		} else if nilPtr {
-			p.fmt.padString(nilAngleString)
-		} else if p.fmt.precPresent {
-			// %-20.16v on a pointer: same hex shape as %p so PTR scrub + width match.
-			hexDigits := func(n int) string {
-				if n <= 0 {
-					n = 1
-				}
-				if n > 16 {
-					n = 16
-				}
-				const digits = "0000000000000001"
-				return digits[16-n:]
-			}
-			p.fmt.padString("0x" + hexDigits(p.fmt.prec))
 		} else {
-			p.fmt.padString(ptrPlaceholder)
+			if u == 0 {
+				p.fmt.padString(nilAngleString)
+			} else {
+				p.fmt0x64(uint64(u), !p.fmt.sharp)
+			}
 		}
 	case 'p':
-		// %#p omits the 0x prefix (upstream fmt0x64(..., !sharp)).
-		// With precision, emit that many hex digits so width padding matches
-		// 64-bit addresses after fmt_test's PTR scrub (e.g. %-20.16p → "0xPTR  ",
-		// %8.2p nil → "    0x00").
-		hexDigits := func(n int, nonNil bool) string {
-			if n <= 0 {
-				n = 1
-			}
-			if n > 16 {
-				n = 16
-			}
-			const zeros = "0000000000000000"
-			const nonNilDigs = "0000000000000001"
-			if nonNil {
-				return nonNilDigs[16-n:]
-			}
-			return zeros[16-n:]
-		}
-		if p.fmt.sharp {
-			if nilPtr {
-				if p.fmt.precPresent {
-					p.fmt.padString(hexDigits(p.fmt.prec, false))
-				} else {
-					p.fmt.padString("0")
-				}
-			} else if p.fmt.precPresent {
-				p.fmt.padString(hexDigits(p.fmt.prec, true))
-			} else {
-				p.fmt.padString(hexDigits(16, true))
-			}
-		} else if nilPtr {
-			if p.fmt.precPresent {
-				p.fmt.padString("0x" + hexDigits(p.fmt.prec, false))
-			} else {
-				p.fmt.padString("0x0")
-			}
-		} else if p.fmt.precPresent {
-			p.fmt.padString("0x" + hexDigits(p.fmt.prec, true))
-		} else {
-			p.fmt.padString(ptrPlaceholder)
-		}
+		p.fmt0x64(uint64(u), !p.fmt.sharp)
 	case 'b', 'o', 'd', 'x', 'X':
-		if nilPtr {
-			p.fmtInteger(arg, value, 0, unsigned, verb)
-		} else {
-			p.fmtInteger(arg, value, 1, unsigned, verb)
-		}
+		p.fmtInteger(arg, value, uint64(u), unsigned, verb)
 	default:
 		p.badVerb(arg, value, verb)
 	}

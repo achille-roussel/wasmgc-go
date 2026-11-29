@@ -14,28 +14,49 @@ func GOMAXPROCS(n int) int {
 // can typecheck public_stubs alone; codegen maps it like goschedImport.
 func gcGosched()
 
-// finq holds finalizers registered by SetFinalizer (lower rewrites each call
-// into registerFinalizer(func(){ fn(obj) })). GC drains the queue. Enough for
-// language tests that only need "run on next GC" (typeparam/chans TestRanger);
-// not a real GC finalizer (docs/design/04).
-var finq []func()
+// finentry is one SetFinalizer registration.
+type finentry struct {
+	obj any
+	fn  func()
+}
 
-func registerFinalizer(f func()) {
-	if f == nil {
-		return
+// finq holds finalizers in registration order (lower rewrites SetFinalizer into
+// registerFinalizer(obj, func(){ fn(obj) })). GC drains newest-first so an
+// object that holds another (mallocfin A→B) finalizes before its referent.
+// clear-with-nil removes by object identity. Not a real GC finalizer (docs/design/04).
+var finq []finentry
+
+func registerFinalizer(obj any, f func()) {
+	// Replace any prior entry for obj.
+	for i := range finq {
+		if finq[i].obj == obj {
+			finq[i].fn = f
+			return
+		}
 	}
-	finq = append(finq, f)
+	finq = append(finq, finentry{obj: obj, fn: f})
+}
+
+func clearFinalizer(obj any) {
+	for i := range finq {
+		if finq[i].obj == obj {
+			finq = append(finq[:i], finq[i+1:]...)
+			return
+		}
+	}
 }
 
 // GC is a no-op for collection (host GC). Yield so a goroutine spinning on
 // GC() cannot livelock the single JSPI activation (issue30977 / issue25897a).
-// Also runs SetFinalizer callbacks queued since the last GC.
+// Also runs SetFinalizer callbacks queued since the last GC (newest first).
 func GC() {
 	gcGosched()
 	q := finq
 	finq = nil
-	for _, f := range q {
-		f()
+	for i := len(q) - 1; i >= 0; i-- {
+		if q[i].fn != nil {
+			q[i].fn()
+		}
 	}
 }
 

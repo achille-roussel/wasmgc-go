@@ -209,6 +209,7 @@ func (g *gen) fillReflectHelpers() error {
 		return err
 	}
 	g.fillClosFuncPC()
+	g.fillFatPtrBaseIndex()
 	return nil
 }
 

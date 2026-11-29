@@ -11,6 +11,74 @@ import (
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
 )
 
+// addrOfObjectIndex lowers &arr[i] / &s[i] when the element type is a struct or
+// array (object pointer). The result is still the element object ref, but we
+// also call runtime.NoteElemAddr so %p / Value.Pointer see base+index*size.
+func (fl *funcLower) addrOfObjectIndex(ix *ast.IndexExpr, elemTy types.Type, ptrTy ir.Type) (ir.Expr, []ir.Stmt, error) {
+	elem, stmts, err := fl.expr(ix, ptrTy)
+	if err != nil {
+		return nil, nil, err
+	}
+	base, bstmts, err := fl.expr(ix.X, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	stmts = append(stmts, bstmts...)
+	idx, istmts, err := fl.expr(ix.Index, ir.TypeI32)
+	if err != nil {
+		return nil, nil, err
+	}
+	stmts = append(stmts, istmts...)
+
+	xt := fl.typeOf(ix.X)
+	// &p[i] through nil *[N]T must panic (same as fat-pointer IndexExpr path).
+	if xt != nil && isPointer(xt) && isObjectPointer(xt) {
+		xPtrTy, err := fl.mapType(xt)
+		if err != nil {
+			return nil, nil, err
+		}
+		pv := fl.newVar("onoi", xPtrTy)
+		stmts = append(stmts, fl.assignVar(pv, base))
+		stmts = append(stmts, fl.panicIfNilRef(fl.useVar(pv)))
+		base = fl.useVar(pv)
+	}
+	// Slice header → backing array + off, so notes share the array identity.
+	if xt != nil && isSlice(xt) {
+		st, err := fl.mapType(xt)
+		if err != nil {
+			return nil, nil, err
+		}
+		sv := fl.newVar("onos", st)
+		stmts = append(stmts, fl.assignVar(sv, base))
+		dataEx := &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "data", Args: []ir.Expr{fl.useVar(sv)}}
+		offEx := &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "off", Args: []ir.Expr{fl.useVar(sv)}}
+		dv := fl.newVar("onod", &ir.Ref{Null: true, Heap: ir.HeapAny})
+		ov := fl.newVar("onoo", ir.TypeI32)
+		stmts = append(stmts,
+			fl.assignVar(dv, &ir.Instr{Op: ir.OpRefCast, Type: dv.Typ, Args: []ir.Expr{dataEx}}),
+			fl.assignVar(ov, offEx),
+		)
+		base = fl.useVar(dv)
+		idx = &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{fl.useVar(ov), idx}}
+	}
+
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	ev := fl.newVar("onoe", ptrTy)
+	stmts = append(stmts, fl.assignVar(ev, elem))
+	elemSize := Sizes.Sizeof(elemTy)
+	stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{
+		Op:   ir.OpCall,
+		Func: "runtime.NoteElemAddr",
+		Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{fl.useVar(ev)}},
+			&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{base}},
+			idx,
+			fl.i32const(elemSize),
+		},
+	}})
+	return fl.useVar(ev), stmts, nil
+}
+
 func (fl *funcLower) addrOf(x ast.Expr, want ir.Type) (ir.Expr, []ir.Stmt, error) {
 	ptrTy := want
 	// Blank `_ = &x` used to pass want=i32 via lhsType("_"); ignore non-pointer
@@ -40,6 +108,15 @@ func (fl *funcLower) addrOf(x ast.Expr, want ir.Type) (ir.Expr, []ir.Stmt, error
 	// Named structs / arrays are heap refs: *T and T share the same IR type, so
 	// &x is just x (the object ref). Fat pointers are only for scalars and for
 	// addressable slots of non-object element types.
+	//
+	// Exception: &arr[i] / &s[i] of a struct/array element still evaluates to
+	// the element object, but we record base+index*elemsize so fmt %p /
+	// reflect.Value.Pointer can report consecutive packing (bug260).
+	if ix, ok := x.(*ast.IndexExpr); ok {
+		if xt := fl.typeOf(x); xt != nil && isObjectPointer(types.NewPointer(xt)) {
+			return fl.addrOfObjectIndex(ix, xt, ptrTy)
+		}
+	}
 	if xt := fl.typeOf(x); xt != nil && isObjectPointer(types.NewPointer(xt)) {
 		return fl.expr(x, ptrTy)
 	}

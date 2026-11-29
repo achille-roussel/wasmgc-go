@@ -348,6 +348,75 @@ func ReflectMakeFuncClos(t *Rtype, impl unsafe.Pointer) unsafe.Pointer
 // Body-less: desc fills when $go.clos.named is present.
 func ClosFuncPC(clos unsafe.Pointer) uintptr
 
+// FatPtrBaseIndex extracts base and index from a $go.ptr.* fat pointer.
+// ok is false when data is nil or not a fat pointer.
+// Body-less: desc fills when reflect.Value.Pointer / fmt %p needs it.
+func FatPtrBaseIndex(data unsafe.Pointer) (base unsafe.Pointer, index int32, ok bool)
+
+// Synthetic pointer addresses for reflect.Value.Pointer / fmt %p.
+// Wasm GC has no integer address space; invent stable uintptrs so consecutive
+// array element pointers differ by the Go element size (fixedbugs/bug260).
+//
+// &arr[i] for struct/array elems is an object pointer (the element ref), not a
+// fat pointer — lower.NoteElemAddr records baseID+index*elemsize keyed by that
+// element so Pointer/%p can still recover the packing delta.
+var (
+	synthBaseIDs   map[unsafe.Pointer]uintptr
+	synthElemAddrs map[unsafe.Pointer]uintptr
+	nextSynthBase  uintptr = 0x1000
+)
+
+// SynthBaseID returns a stable non-zero identity for a heap object used as a
+// fat-pointer base (or as a non-fat pointer value).
+func SynthBaseID(base unsafe.Pointer) uintptr {
+	if base == nil {
+		return 0
+	}
+	if synthBaseIDs == nil {
+		synthBaseIDs = make(map[unsafe.Pointer]uintptr)
+	}
+	if id, ok := synthBaseIDs[base]; ok {
+		return id
+	}
+	id := nextSynthBase
+	// Large stride so index*elemsize for one base cannot collide with the next.
+	nextSynthBase += 1 << 20
+	synthBaseIDs[base] = id
+	return id
+}
+
+// SynthPtrAddr builds baseID + index*elemSize for %p / Value.Pointer.
+func SynthPtrAddr(base unsafe.Pointer, index int32, elemSize uintptr) uintptr {
+	if base == nil {
+		return 0
+	}
+	if elemSize == 0 {
+		elemSize = 1
+	}
+	return SynthBaseID(base) + uintptr(index)*elemSize
+}
+
+// NoteElemAddr records a synthetic address for an object-pointer element of an
+// array/slice (lower injects this at &arr[i] for struct/array elems).
+func NoteElemAddr(elem, base unsafe.Pointer, index int32, elemSize uintptr) {
+	if elem == nil {
+		return
+	}
+	if synthElemAddrs == nil {
+		synthElemAddrs = make(map[unsafe.Pointer]uintptr)
+	}
+	synthElemAddrs[elem] = SynthPtrAddr(base, index, elemSize)
+}
+
+// LookupSynthAddr returns a previously NoteElemAddr'd synthetic address.
+func LookupSynthAddr(p unsafe.Pointer) (uintptr, bool) {
+	if p == nil || synthElemAddrs == nil {
+		return 0, false
+	}
+	u, ok := synthElemAddrs[p]
+	return u, ok
+}
+
 // ReflectFuncNumIn reads $go.extra.func.numIn.
 func ReflectFuncNumIn(extra unsafe.Pointer) int
 

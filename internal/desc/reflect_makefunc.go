@@ -28,6 +28,58 @@ const (
 
 const closNamedTy = "$go.clos.named"
 
+// fillFatPtrBaseIndex implements runtime.FatPtrBaseIndex: ref.test each
+// $go.ptr.* shape and return (base, index, true). Used by reflect.Value.Pointer
+// for synthetic %p addresses (fixedbugs/bug260).
+func (g *gen) fillFatPtrBaseIndex() {
+	name := "runtime.FatPtrBaseIndex"
+	f := g.mod.LookupFunc(name)
+	if f == nil || !emptyBody(f) {
+		return
+	}
+	g.ensureFatPtrRefTypes()
+	g.ensureFatPtrScalarTypes()
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	nullA := &ir.Instr{Op: ir.OpRefNull, Type: anyT}
+	zero := &ir.Const{Op: ir.OpI32Const, I64: 0}
+	one := &ir.Const{Op: ir.OpI32Const, I64: 1}
+	fail := &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{nullA, zero, zero}}}}
+
+	var chain ir.Region = fail
+	for _, kind := range []string{"ref", "f64", "f32", "i64", "i32"} {
+		ptrTy := &ir.Ref{Named: "$go.ptr." + kind}
+		p := &ir.Var{Name: "p_" + kind, Typ: ptrTy}
+		chain = &ir.Seq{Stmts: []ir.Stmt{
+			&ir.VarDef{Var: p},
+			&ir.If{
+				Cond: &ir.Instr{Op: ir.OpRefTest, Type: ptrTy, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.Assign{Lhs: []ir.Dest{{Name: p.Name, Var: p}}, Rhs: &ir.Instr{
+						Op: ir.OpRefCast, Type: ptrTy, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+					}},
+					&ir.Return{Results: []ir.Expr{
+						&ir.Instr{Op: ir.OpStructGet, Type: ptrTy, Field: "base", Args: []ir.Expr{&ir.Name{Raw: p.Name, Var: p}}},
+						&ir.Instr{Op: ir.OpStructGet, Type: ptrTy, Field: "index", Args: []ir.Expr{&ir.Name{Raw: p.Name, Var: p}}},
+						one,
+					}},
+				}},
+				Else: chain,
+			},
+		}}
+	}
+
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+			Then: fail,
+			Else: chain,
+		},
+		&ir.Unreachable{},
+	}}
+	g.replaceBody(name, []*ir.Var{data}, []ir.Type{anyT, ir.TypeI32, ir.TypeI32}, body)
+}
+
 // fillClosFuncPC implements runtime.ClosFuncPC: cast clos to $go.clos.named
 // and return its pc field (issue58300). Returns 0 when the named type is
 // absent or the value is not a named top-level func clos.

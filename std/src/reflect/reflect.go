@@ -763,10 +763,34 @@ func (v Value) Pointer() uintptr {
 		if pc := runtime.ClosFuncPC(v.dataWord()); pc != 0 {
 			return pc
 		}
-		panic("reflect: Value.Pointer is not supported on wasmgc (no integer address)")
+		// Unnamed / closure without a registered PC: stable non-zero placeholder.
+		if v.IsNil() {
+			return 0
+		}
+		return runtime.SynthPtrAddr(v.dataWord(), 0, 1)
 	case Pointer, UnsafePointer, Map, Chan, Slice:
-		// Wasm GC has no integer address for heap objects.
-		panic("reflect: Value.Pointer is not supported on wasmgc (no integer address)")
+		if v.IsNil() {
+			return 0
+		}
+		data := v.dataWord()
+		// Object-pointer array/slice elems: lower recorded base+index*size.
+		if u, ok := runtime.LookupSynthAddr(data); ok {
+			return u
+		}
+		if base, idx, ok := runtime.FatPtrBaseIndex(data); ok {
+			elemSize := uintptr(1)
+			switch v.Kind() {
+			case Pointer, Slice:
+				if et := v.typ.Elem(); et != nil {
+					if s := et.Size(); s > 0 {
+						elemSize = s
+					}
+				}
+			}
+			return runtime.SynthPtrAddr(base, idx, elemSize)
+		}
+		// Object pointer / map / chan / slice header: identity of the ref.
+		return runtime.SynthPtrAddr(data, 0, 1)
 	default:
 		panic("reflect: call of Value.Pointer on " + v.Kind().String())
 	}
@@ -2292,9 +2316,99 @@ func (t *rtype) Comparable() bool {
 	}
 	return true
 }
-func (t *rtype) Size() uintptr     { return 0 }
-func (t *rtype) Align() int        { return 1 }
-func (t *rtype) FieldAlign() int   { return 1 }
+// Size returns the Go 32-bit layout size (StdSizes WordSize=4, MaxAlign=4).
+// Used by Value.Pointer synthetic addresses (index * elemsize) for %p.
+func (t *rtype) Size() uintptr {
+	if t == nil {
+		return 0
+	}
+	switch t.Kind() {
+	case Bool, Int8, Uint8:
+		return 1
+	case Int16, Uint16:
+		return 2
+	case Int32, Uint32, Int, Uint, Uintptr, Float32,
+		UnsafePointer, Chan, Func, Map, Pointer:
+		return 4
+	case Int64, Uint64, Float64, Complex64:
+		return 8
+	case Complex128:
+		return 16
+	case String:
+		return 8
+	case Interface:
+		return 8
+	case Slice:
+		return 12
+	case Array:
+		return t.Elem().Size() * uintptr(t.Len())
+	case Struct:
+		var off uintptr
+		align := uintptr(1)
+		n := t.NumField()
+		for i := 0; i < n; i++ {
+			f := t.Field(i)
+			if f.Type == nil {
+				continue
+			}
+			fs := f.Type.Size()
+			fa := uintptr(f.Type.Align())
+			if fa == 0 {
+				fa = 1
+			}
+			if fa > align {
+				align = fa
+			}
+			if off%fa != 0 {
+				off += fa - off%fa
+			}
+			off += fs
+		}
+		if align > 0 && off%align != 0 {
+			off += align - off%align
+		}
+		return off
+	}
+	return 0
+}
+
+func (t *rtype) Align() int {
+	if t == nil {
+		return 1
+	}
+	switch t.Kind() {
+	case Bool, Int8, Uint8:
+		return 1
+	case Int16, Uint16:
+		return 2
+	case Array:
+		return t.Elem().Align()
+	case Struct:
+		a := 1
+		n := t.NumField()
+		for i := 0; i < n; i++ {
+			f := t.Field(i)
+			if f.Type == nil {
+				continue
+			}
+			if fa := f.Type.Align(); fa > a {
+				a = fa
+			}
+		}
+		if a > 4 {
+			a = 4
+		}
+		if a < 1 {
+			a = 1
+		}
+		return a
+	default:
+		// Word-sized and larger: MaxAlign 4 on wasmgc's 32-bit layout fiction.
+		return 4
+	}
+}
+
+func (t *rtype) FieldAlign() int { return t.Align() }
 func (t *rtype) NumMethod() int {
 	if t == nil || t.rt == nil {
 		return 0

@@ -2014,6 +2014,13 @@ func (fl *funcLower) conversion(e *ast.CallExpr, want ir.Type) (ir.Expr, []ir.St
 	}
 	// unsafe.Pointer ↔ *T / ref: Wasm GC has no integer address; this is ref.cast
 	// (docs/design/05-unsafe-and-reflect.md).
+	// unsafe.Pointer → *[N]T: &s[i] is a fat pointer ($go.ptr.*), while *[N]T is
+	// a bare array ref — bare ref.cast traps (issue46938). Unwrap like
+	// sliceToArrayConv's off==0 share path.
+	if isUnsafePointer(src) && isPtrToArray(dst) {
+		ex, st, err := fl.unsafePointerToArrayPtr(x, dst, dstIR)
+		return ex, append(stmts, st...), err
+	}
 	if isUnsafePointer(src) || isUnsafePointer(dst) {
 		if isRefIR(dstIR) {
 			return &ir.Instr{Op: ir.OpRefCast, Type: dstIR, Args: []ir.Expr{x}}, stmts, nil
@@ -2651,6 +2658,106 @@ func (fl *funcLower) complexOpAssign(x, y ir.Expr, tok token.Token, lhsGo types.
 	}
 }
 
+// unsafePointerToArrayPtr lowers (*[N]T)(unsafe.Pointer). The anyref may be a
+// fat pointer from &s[i] ($go.ptr.*) whose base is the backing array — extract
+// that base (and copy when index≠0) instead of ref.cast, which would trap.
+func (fl *funcLower) unsafePointerToArrayPtr(x ir.Expr, dst types.Type, dstIR ir.Type) (ir.Expr, []ir.Stmt, error) {
+	p := types.Unalias(dst).Underlying().(*types.Pointer)
+	arr := types.Unalias(p.Elem()).Underlying().(*types.Array)
+	n := arr.Len()
+	arrIR, err := fl.mapType(arr)
+	if err != nil {
+		return nil, nil, err
+	}
+	arrName := refTypeName(arrIR)
+	if arrName == "" {
+		return nil, nil, fl.errorf(nil, "unsafe.Pointer→*[N]T: bad array IR type %v", arrIR)
+	}
+	arrRefNull := &ir.Ref{Null: true, Named: arrName}
+	arrRef := &ir.Ref{Named: arrName}
+
+	kind, err := fatPtrKind(arr.Elem())
+	if err != nil {
+		return nil, nil, fl.errorf(nil, "unsafe.Pointer→*[N]T: %v", err)
+	}
+	fl.pkg.ensureFatPtrTypes(kind)
+	ptrTy := &ir.Ref{Named: "$go.ptr." + kind}
+	ptrTyNull := &ir.Ref{Null: true, Named: "$go.ptr." + kind}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+
+	srcV := fl.newVar("u2a", anyT)
+	resV := fl.newVar("u2aRes", arrRefNull)
+	fpV := fl.newVar("u2aFp", ptrTyNull)
+	idxV := fl.newVar("u2aIdx", ir.TypeI32)
+	dataV := fl.newVar("u2aData", arrRefNull)
+
+	var stmts []ir.Stmt
+	stmts = append(stmts, fl.assignVar(srcV, x))
+	stmts = append(stmts, fl.assignVar(resV, &ir.Instr{Op: ir.OpRefNull, Type: arrRefNull}))
+
+	// Fresh zero array for the index≠0 copy path.
+	newZeroArr := func() ir.Expr {
+		if z, ok := fl.goZeroValue(arr, arrIR); ok {
+			return z
+		}
+		return &ir.Instr{Op: ir.OpArrayNewDefault, Type: arrRefNull, Args: []ir.Expr{fl.i32const(n)}}
+	}
+
+	// Fat-pointer path: base is the backing array; index 0 shares, else copy N.
+	fatThen := &ir.Seq{}
+	fatThen.Stmts = append(fatThen.Stmts,
+		fl.assignVar(fpV, &ir.Instr{Op: ir.OpRefCast, Type: ptrTyNull, Args: []ir.Expr{fl.useVar(srcV)}}),
+		fl.assignVar(idxV, &ir.Instr{
+			Op: ir.OpStructGet, Type: ptrTy, Field: "index",
+			Args: []ir.Expr{&ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{fl.useVar(fpV)}}},
+		}),
+		fl.assignVar(dataV, &ir.Instr{
+			Op: ir.OpRefCast, Type: arrRefNull,
+			Args: []ir.Expr{&ir.Instr{
+				Op: ir.OpStructGet, Type: ptrTy, Field: "base",
+				Args: []ir.Expr{&ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{fl.useVar(fpV)}}},
+			}},
+		}),
+	)
+	share := &ir.Seq{Stmts: []ir.Stmt{fl.assignVar(resV, fl.useVar(dataV))}}
+	copySeq := &ir.Seq{}
+	copySeq.Stmts = append(copySeq.Stmts, fl.assignVar(resV, newZeroArr()))
+	if n > 0 {
+		copySeq.Stmts = append(copySeq.Stmts, &ir.ExprStmt{X: &ir.Instr{
+			Op: ir.OpArrayCopy, Type: arrRef, Type2: arrRef,
+			Args: []ir.Expr{
+				&ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{fl.useVar(resV)}},
+				fl.i32const(0),
+				&ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{fl.useVar(dataV)}},
+				fl.useVar(idxV),
+				fl.i32const(n),
+			},
+		}})
+	}
+	fatThen.Stmts = append(fatThen.Stmts, &ir.If{
+		Cond: &ir.Instr{Op: ir.OpI32Eqz, Args: []ir.Expr{fl.useVar(idxV)}},
+		Then: share,
+		Else: copySeq,
+	})
+
+	// Already an array object pointer (or null): ordinary ref.cast.
+	castElse := &ir.Seq{Stmts: []ir.Stmt{
+		fl.assignVar(resV, &ir.Instr{Op: ir.OpRefCast, Type: arrRefNull, Args: []ir.Expr{fl.useVar(srcV)}}),
+	}}
+
+	stmts = append(stmts, &ir.If{
+		Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{fl.useVar(srcV)}},
+		Then: &ir.Seq{}, // res stays null
+		Else: &ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefTest, Type: ptrTy, Args: []ir.Expr{fl.useVar(srcV)}},
+			Then: fatThen,
+			Else: castElse,
+		},
+	})
+	_ = dstIR
+	return fl.useVar(resV), stmts, nil
+}
+
 // sliceToArrayConv lowers []T → [N]T (copy) and []T → *[N]T (share data when
 // off==0; copy when off!=0). Len < N panics via runtime.panicSliceToArray.
 func (fl *funcLower) sliceToArrayConv(x ir.Expr, src, dst types.Type, srcIR, dstIR ir.Type) (ir.Expr, []ir.Stmt, error) {
@@ -3236,10 +3343,27 @@ func (fl *funcLower) isRuntimeSetFinalizer(e *ast.CallExpr) bool {
 }
 
 // lowerSetFinalizer rewrites SetFinalizer(obj, fn) into
-// registerFinalizer(func(){ fn(obj) }) so GC can run a concrete call
-// (typeparam/chans TestRanger).
+// registerFinalizer(obj, func(){ fn(obj) }) so GC can run a concrete call
+// (typeparam/chans TestRanger). SetFinalizer(obj, nil) clears.
 func (fl *funcLower) lowerSetFinalizer(e *ast.CallExpr) ([]ir.Stmt, error) {
 	obj, fn := e.Args[0], e.Args[1]
+	anyGo := types.Universe.Lookup("any").Type()
+	objEx, objSt, err := fl.coerceExpr(obj, anyGo, typeIface)
+	if err != nil {
+		return nil, err
+	}
+
+	// SetFinalizer(obj, nil) clears any pending finalizer for obj.
+	if isUntypedNil(fl.typeOf(fn)) || isNilIdent(fn) {
+		st := append([]ir.Stmt{}, objSt...)
+		st = append(st, &ir.ExprStmt{X: &ir.Instr{
+			Op:   ir.OpCall,
+			Func: "runtime.clearFinalizer",
+			Args: []ir.Expr{objEx},
+		}})
+		return st, nil
+	}
+
 	lit := &ast.FuncLit{
 		Type: &ast.FuncType{
 			Func:   e.Pos(),
@@ -3260,10 +3384,11 @@ func (fl *funcLower) lowerSetFinalizer(e *ast.CallExpr) ([]ir.Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	stmts = append(objSt, stmts...)
 	stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{
 		Op:   ir.OpCall,
 		Func: "runtime.registerFinalizer",
-		Args: []ir.Expr{clos},
+		Args: []ir.Expr{objEx, clos},
 	}})
 	return stmts, nil
 }

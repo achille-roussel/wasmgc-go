@@ -104,6 +104,12 @@ func scanReflectNeeds(mod *ir.Module) bool {
 			if strings.HasPrefix(name, "runtime.Reflect") || strings.HasPrefix(name, "runtime.(*Rtype).") {
 				need = true
 			}
+			switch name {
+			case "runtime.NoteElemAddr", "runtime.LookupSynthAddr",
+				"runtime.SynthPtrAddr", "runtime.SynthBaseID",
+				"runtime.FatPtrBaseIndex":
+				need = true
+			}
 		})
 	}
 	return need
