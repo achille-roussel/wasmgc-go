@@ -3305,6 +3305,13 @@ func isZeroSizeType(t types.Type) bool {
 	case *types.Array:
 		return t.Len() == 0 || isZeroSizeType(t.Elem())
 	case *types.Named:
+		// js.Value is externref in IR despite an empty Go struct underlying
+		// (same exception as lower.isZeroSize). Without this, getField for
+		// structs that embed Value (js.Func) maps id onto the Value slot.
+		if t.Obj() != nil && t.Obj().Pkg() != nil &&
+			t.Obj().Pkg().Path() == "syscall/js" && t.Obj().Name() == "Value" {
+			return false
+		}
 		return isZeroSizeType(t.Underlying())
 	default:
 		return false
