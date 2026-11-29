@@ -74,6 +74,11 @@ func ReflectCallCap(extra unsafe.Pointer, data unsafe.Pointer) int
 // ReflectCallSetLen calls $go.extra.slice.setLen(data, n) for addressable slices.
 func ReflectCallSetLen(extra unsafe.Pointer, data unsafe.Pointer, n int)
 
+// ReflectSliceData returns the backing array of a slice header (as anyref).
+// Body-less: desc fills via $go.extra.slice.data when json cycle detection
+// is live; otherwise a null stub (fmt float must not pay per-slice data fns).
+func ReflectSliceData(extra unsafe.Pointer, data unsafe.Pointer) unsafe.Pointer
+
 // ReflectArrayLen returns the fixed length stored on $go.extra.slice.n
 // (arrays only; 0 for slices). Body-less: desc fills the IR.
 func ReflectArrayLen(extra unsafe.Pointer) int

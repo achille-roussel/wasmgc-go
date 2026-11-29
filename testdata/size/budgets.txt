@@ -13,7 +13,10 @@ println	2048
 # RefFunc) + PruneUnusedTypes for orphan $go.func.* sigs; out-of-line
 # $go.panicIfNull for recoverable nil *T stores (issue40629). Retighten
 # hello 255→250 KiB and float 310→300 KiB after #77's temporary raise.
+# stdlib18: ReflectSliceData stub (json slice-cycle keys via UnsafePointer) +
+# recursive named-slice Index/Elem stand-in handling add ~400 B when reflect
+# is live in fmt float; keep hello ≤250 KiB, raise float by 1 KiB only.
 m8_fmt_hello	250000
 m8_fmt_map	300000
-m8_fmt_float	300000
+m8_fmt_float	301000
 m8_fmt_quote	270000

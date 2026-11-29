@@ -161,6 +161,13 @@ func Finish(mod *ir.Module) error {
 		return nil
 	}
 	body := &ir.Seq{}
+	// Cyclic named slices (type T []T) install real $go.type.* inits here —
+	// Wasm forbids self global.get in constant initializers (desc fixup).
+	if mod.LookupFunc(desc.FixupCyclicTypesFunc) != nil {
+		body.Stmts = append(body.Stmts, &ir.ExprStmt{
+			X: &ir.Instr{Op: ir.OpCall, Func: desc.FixupCyclicTypesFunc},
+		})
+	}
 	for _, name := range md.initOrder {
 		body.Stmts = append(body.Stmts, &ir.ExprStmt{
 			X: &ir.Instr{Op: ir.OpCall, Func: name},
@@ -188,57 +195,58 @@ func Finish(mod *ir.Module) error {
 // main.run. EnsureSched / EnsureMaps AppendFiles after Finish can register
 // runtime.init (sets gp / ngo); without this hook the first park deadlocks
 // ("all goroutines are asleep") and DCE drops the unreachable init.
+//
+// Also wires $go.desc.fixupCyclicTypes (emitted by desc.Populate after Finish)
+// at the very start of run so type T []T descriptors are valid before inits.
 func LinkPendingInits(mod *ir.Module) {
 	if mod == nil {
-		return
-	}
-	md := metaOf(mod)
-	if md == nil || len(md.initOrder) == 0 {
 		return
 	}
 	run := mod.LookupExport("run")
 	if run == nil || run.Body == nil {
 		return
 	}
-	called := map[string]bool{}
-	walkInitCalls(run.Body, func(name string) { called[name] = true })
-	var missing []string
-	for _, name := range md.initOrder {
-		if called[name] {
-			continue
-		}
-		if mod.LookupFunc(name) == nil {
-			continue
-		}
-		missing = append(missing, name)
-	}
-	if len(missing) == 0 {
-		return
-	}
 	seq, ok := run.Body.(*ir.Seq)
 	if !ok {
 		return
 	}
-	// Insert before main.main (or at start if the body was EH-wrapped later).
-	insert := make([]ir.Stmt, 0, len(missing))
-	for _, name := range missing {
-		insert = append(insert, &ir.ExprStmt{
-			X: &ir.Instr{Op: ir.OpCall, Func: name},
+	called := map[string]bool{}
+	walkInitCalls(run.Body, func(name string) { called[name] = true })
+
+	var head []ir.Stmt // before everything (cyclic type fixup)
+	if mod.LookupFunc(desc.FixupCyclicTypesFunc) != nil && !called[desc.FixupCyclicTypesFunc] {
+		head = append(head, &ir.ExprStmt{
+			X: &ir.Instr{Op: ir.OpCall, Func: desc.FixupCyclicTypesFunc},
 		})
 	}
-	idx := 0
+	var beforeMain []ir.Stmt // before main.main (pending package inits)
+	if md := metaOf(mod); md != nil {
+		for _, name := range md.initOrder {
+			if called[name] || mod.LookupFunc(name) == nil {
+				continue
+			}
+			beforeMain = append(beforeMain, &ir.ExprStmt{
+				X: &ir.Instr{Op: ir.OpCall, Func: name},
+			})
+		}
+	}
+	if len(head) == 0 && len(beforeMain) == 0 {
+		return
+	}
+	mainIdx := len(seq.Stmts)
 	for i, s := range seq.Stmts {
 		if es, ok := s.(*ir.ExprStmt); ok {
 			if in, ok := es.X.(*ir.Instr); ok && in.Op == ir.OpCall && in.Func == "main.main" {
-				idx = i
+				mainIdx = i
 				break
 			}
 		}
 	}
-	out := make([]ir.Stmt, 0, len(seq.Stmts)+len(insert))
-	out = append(out, seq.Stmts[:idx]...)
-	out = append(out, insert...)
-	out = append(out, seq.Stmts[idx:]...)
+	out := make([]ir.Stmt, 0, len(seq.Stmts)+len(head)+len(beforeMain))
+	out = append(out, head...)
+	out = append(out, seq.Stmts[:mainIdx]...)
+	out = append(out, beforeMain...)
+	out = append(out, seq.Stmts[mainIdx:]...)
 	seq.Stmts = out
 }
 

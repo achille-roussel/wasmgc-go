@@ -63,31 +63,52 @@ func (e *ParseError) Error() string {
 	if e == nil {
 		return "time: parse error"
 	}
-	if e.Message != "" {
-		return "parsing time " + strconv.Quote(e.Value) + " as " + strconv.Quote(e.Layout) + ": " + e.Message
+	if e.Message == "" {
+		return "parsing time " +
+			quoteGoString(e.Value) + " as " +
+			quoteGoString(e.Layout) + ": cannot parse " +
+			quoteGoString(e.ValueElem) + " as " +
+			quoteGoString(e.LayoutElem)
 	}
-	return "parsing time " + strconv.Quote(e.Value) + " as " + strconv.Quote(e.Layout)
+	return "parsing time " + quoteGoString(e.Value) + e.Message
 }
 
 // hasExt marks a Time that holds an absolute Unix-nano ext value.
 // Distinguishes Unix(0,0) (1970) from the zero Time (year 1).
 // hasCivil marks a Time whose ext is absolute seconds since year 1 UTC
 // (for dates outside the Unix-nano int64 range); nsec lives in wall>>8.
+// hasMonotonic (bit 63) packs wall seconds + nsec in wall and mono in ext
+// (upstream layout); mutually exclusive with hasExt/hasCivil.
 const (
-	hasExt   = 1
-	hasCivil = 2
+	hasExt       = 1
+	hasCivil     = 2
+	hasMonotonic = 1 << 63
+	nsecMask     = 1<<30 - 1
+	nsecShift    = 30
 )
 
 // absoluteToInternal is seconds between year 1 and Unix epoch (1970-01-01).
 const absoluteToInternal int64 = 62135596800
 
+// wallToInternal is seconds from year 1 to 1885-01-01 (mono packed wall range).
+const wallToInternal int64 = (1884*365 + 1884/4 - 1884/100 + 1884/400) * 86400
+
+const (
+	minWall = wallToInternal
+	maxWall = wallToInternal + (1<<33 - 1) // year 2157
+)
+
 // maxUnixNanoSec is the largest |unix seconds| that fit in int64 nanoseconds.
 const maxUnixNanoSec int64 = 9223372036
 
-// Now returns the current local time from the host wall clock.
+// Now returns the current local time from the host wall clock, with a
+// monotonic reading (runtime.Nanotime) when the wall time fits the packed range.
 func Now() Time {
 	sec, nsec := runtime.Walltime()
-	return Time{wall: hasExt, ext: sec*1e9 + int64(nsec), loc: Local}
+	mono := runtime.Nanotime()
+	t := Time{wall: hasExt, ext: sec*1e9 + int64(nsec), loc: Local}
+	t.setMono(mono)
+	return t
 }
 
 // Unix returns the local Time corresponding to the given Unix time.
@@ -120,36 +141,172 @@ func UnixMicro(usec int64) Time {
 	return Unix(usec/1e6, (usec%1e6)*1e3)
 }
 
+func bothMono(t, u Time) bool {
+	return t.wall&hasMonotonic != 0 && u.wall&hasMonotonic != 0
+}
+
 // After reports whether the time instant t is after u.
-func (t Time) After(u Time) bool { return t.ext > u.ext }
+func (t Time) After(u Time) bool {
+	if bothMono(t, u) {
+		return t.ext > u.ext
+	}
+	ts, tn := t.absSecNsec()
+	us, un := u.absSecNsec()
+	return ts > us || (ts == us && tn > un)
+}
 
 // Before reports whether the time instant t is before u.
-func (t Time) Before(u Time) bool { return t.ext < u.ext }
+func (t Time) Before(u Time) bool {
+	if bothMono(t, u) {
+		return t.ext < u.ext
+	}
+	ts, tn := t.absSecNsec()
+	us, un := u.absSecNsec()
+	return ts < us || (ts == us && tn < un)
+}
 
 // Equal reports whether t and u represent the same time instant.
-func (t Time) Equal(u Time) bool { return t.ext == u.ext }
+func (t Time) Equal(u Time) bool {
+	if bothMono(t, u) {
+		return t.ext == u.ext
+	}
+	ts, tn := t.absSecNsec()
+	us, un := u.absSecNsec()
+	return ts == us && tn == un
+}
 
-// Sub returns the duration t-u.
-func (t Time) Sub(u Time) Duration { return Duration(t.ext - u.ext) }
+// Sub returns the duration t-u. Overflow yields minDuration/maxDuration.
+func (t Time) Sub(u Time) Duration {
+	if bothMono(t, u) {
+		return subMono(t.ext, u.ext)
+	}
+	ts, tn := t.absSecNsec()
+	us, un := u.absSecNsec()
+	d := Duration(ts-us)*Second + Duration(tn-un)
+	// Check for overflow or underflow via Add round-trip.
+	switch {
+	case u.Add(d).Equal(t):
+		return d
+	case t.Before(u):
+		return minDuration
+	default:
+		return maxDuration
+	}
+}
+
+func subMono(t, u int64) Duration {
+	d := Duration(t - u)
+	if d < 0 && t > u {
+		return maxDuration
+	}
+	if d > 0 && t < u {
+		return minDuration
+	}
+	return d
+}
 
 // Add returns the time t+d.
 func (t Time) Add(d Duration) Time {
-	wall := t.wall
-	if wall == 0 {
-		wall = hasExt
+	t = cloneTime(t)
+	if t.IsZero() && d == 0 {
+		return t
 	}
-	return Time{wall: wall, ext: t.ext + int64(d)}
+	dsec := int64(d / 1e9)
+	nsec := int32(t.Nanosecond()) + int32(d%1e9)
+	if nsec >= 1e9 {
+		dsec++
+		nsec -= 1e9
+	} else if nsec < 0 {
+		dsec--
+		nsec += 1e9
+	}
+	if t.wall&hasMonotonic != 0 {
+		t.wall = t.wall&^nsecMask | uint64(nsec)
+		t.addSec(dsec)
+		// addSec may have stripped mono (wall out of packed range).
+		if t.wall&hasMonotonic != 0 {
+			te := t.ext + int64(d)
+			if (d < 0 && te > t.ext) || (d > 0 && te < t.ext) {
+				t.stripMono()
+			} else {
+				t.ext = te
+			}
+		}
+		return t
+	}
+	if t.wall&hasCivil != 0 {
+		t.addSec(dsec)
+		t.wall = hasCivil | (uint64(uint32(nsec)) << 8)
+		return t
+	}
+	// hasExt or zero: store as unix nanos when possible.
+	unix := t.unixSec() + dsec
+	if unix >= -maxUnixNanoSec && unix <= maxUnixNanoSec {
+		wall := t.wall
+		if wall == 0 {
+			wall = hasExt
+		}
+		return Time{wall: wall &^ hasCivil, ext: unix*1e9 + int64(nsec), loc: t.loc}
+	}
+	return Time{wall: hasCivil | (uint64(uint32(nsec)) << 8), ext: unix + absoluteToInternal, loc: t.loc}
 }
 
 // Since returns the time elapsed since t.
-func Since(t Time) Duration { return Now().Sub(t) }
+func Since(t Time) Duration {
+	if t.wall&hasMonotonic != 0 {
+		return subMono(runtime.Nanotime(), t.ext)
+	}
+	return Now().Sub(t)
+}
 
 // Until returns the duration until t.
-func Until(t Time) Duration { return t.Sub(Now()) }
+func Until(t Time) Duration {
+	if t.wall&hasMonotonic != 0 {
+		return subMono(t.ext, runtime.Nanotime())
+	}
+	return t.Sub(Now())
+}
 
-// String returns a decimal nanosecond count (enough for logging/debug).
+// String returns a textual representation including monotonic reading when set.
 func (t Time) String() string {
-	return strconv.FormatInt(t.ext, 10)
+	var s string
+	switch {
+	case t.IsZero():
+		s = "0001-01-01 00:00:00 +0000 UTC"
+	case t.wall&hasMonotonic == 0 && t.wall&hasCivil == 0 && t.wall&hasExt != 0:
+		// Compact debug form for plain unix-nano times (pre-mono).
+		s = strconv.FormatInt(t.ext, 10)
+	default:
+		s = t.Format("2006-01-02 15:04:05.999999999 -0700 MST")
+	}
+	if t.wall&hasMonotonic != 0 {
+		s += " m=" + fmtMono(t.ext)
+	}
+	return s
+}
+
+func fmtMono(m int64) string {
+	sign := "+"
+	if m < 0 {
+		sign = "-"
+		if m == -1<<63 {
+			return "-9223372036.854775808"
+		}
+		m = -m
+	}
+	sec := m / 1e9
+	nsec := m % 1e9
+	buf := make([]byte, 0, 24)
+	buf = append(buf, sign...)
+	buf = strconv.AppendInt(buf, sec, 10)
+	buf = append(buf, '.')
+	var frac [9]byte
+	for i := 8; i >= 0; i-- {
+		frac[i] = byte('0' + nsec%10)
+		nsec /= 10
+	}
+	buf = append(buf, frac[:]...)
+	return string(buf)
 }
 
 // Unix returns t as a Unix time (seconds since January 1, 1970 UTC).
@@ -167,22 +324,33 @@ func (t Time) UnixMicro() int64 {
 
 // UnixNano returns t as a Unix time in nanoseconds.
 func (t Time) UnixNano() int64 {
-	if t.wall&hasCivil != 0 {
+	if t.wall&hasMonotonic != 0 || t.wall&hasCivil != 0 {
 		return t.unixSec()*1e9 + int64(t.Nanosecond())
 	}
 	return t.ext
 }
 
-// Nanosecond returns the nanosecond offset within the second.
+// Nanosecond returns the nanosecond offset within the second [0, 999999999].
 func (t Time) Nanosecond() int {
+	if t.wall&hasMonotonic != 0 {
+		return int(t.wall & nsecMask)
+	}
 	if t.wall&hasCivil != 0 {
 		return int(t.wall >> 8)
 	}
-	return int(t.ext % 1e9)
+	if t.wall&hasExt == 0 && t.ext == 0 {
+		return 0
+	}
+	n := t.ext % 1e9
+	if n < 0 {
+		n += 1e9
+	}
+	return int(n)
 }
 
 // UTC returns t with Location UTC (nil loc, matching upstream == Time{}).
 func (t Time) UTC() Time {
+	t = cloneTime(t)
 	t.setLoc(UTC)
 	return t
 }
@@ -191,15 +359,94 @@ func (t *Time) setLoc(loc *Location) {
 	if loc == &utcLoc {
 		loc = nil
 	}
+	t.stripMono()
 	t.loc = loc
 }
 
 func (t *Time) addSec(d int64) {
+	if t.wall&hasMonotonic != 0 {
+		sec := int64(t.wall << 1 >> (nsecShift + 1))
+		dsec := sec + d
+		if 0 <= dsec && dsec <= 1<<33-1 {
+			t.wall = t.wall&nsecMask | uint64(dsec)<<nsecShift | hasMonotonic
+			return
+		}
+		t.stripMono()
+	}
 	if t.wall&hasCivil != 0 {
-		t.ext += d
+		sum := t.ext + d
+		if (sum > t.ext) == (d > 0) {
+			t.ext = sum
+		} else if d > 0 {
+			t.ext = 1<<63 - 1
+		} else {
+			t.ext = -(1<<63 - 1)
+		}
 		return
 	}
+	// hasExt: ext is unix nanos
 	t.ext += d * 1e9
+}
+
+func (t *Time) stripMono() {
+	if t.wall&hasMonotonic == 0 {
+		return
+	}
+	// Match upstream: ext becomes absolute seconds since year 1; nsec in wall.
+	// Use hasCivil so addSec can continue adding seconds without int64 nano overflow
+	// (TestMonotonicAdd ±9e18).
+	sec := wallToInternal + int64(t.wall<<1>>(nsecShift+1))
+	nsec := int32(t.wall & nsecMask)
+	t.wall = hasCivil | (uint64(uint32(nsec)) << 8)
+	t.ext = sec
+}
+
+func (t *Time) setMono(m int64) {
+	if t.wall&hasMonotonic == 0 {
+		sec, _ := t.absSecNsec()
+		if sec < minWall || maxWall < sec {
+			return
+		}
+		nsec := t.Nanosecond()
+		t.wall = hasMonotonic | uint64(sec-minWall)<<nsecShift | uint64(nsec)
+	}
+	t.ext = m
+}
+
+// cloneTime returns a distinct Time value. Wasm GC may share struct refs for
+// Go value copies; field-wise construction forces a new object so value
+// methods (AddDate/In/UTC) do not stripMono on the caller's Time
+// (TestMonotonicSub).
+func cloneTime(t Time) Time {
+	return Time{wall: t.wall, ext: t.ext, loc: t.loc}
+}
+
+func (t Time) mono() int64 {
+	if t.wall&hasMonotonic == 0 {
+		return 0
+	}
+	return t.ext
+}
+
+// absSecNsec returns seconds since year 1 and nsec within the second.
+func (t Time) absSecNsec() (sec int64, nsec int32) {
+	if t.IsZero() {
+		return 0, 0
+	}
+	if t.wall&hasMonotonic != 0 {
+		return wallToInternal + int64(t.wall<<1>>(nsecShift+1)), int32(t.wall & nsecMask)
+	}
+	if t.wall&hasCivil != 0 {
+		return t.ext, int32(t.wall >> 8)
+	}
+	// hasExt: unix nanos
+	u := t.ext / 1e9
+	n := t.ext % 1e9
+	if n < 0 {
+		n += 1e9
+		u--
+	}
+	return u + absoluteToInternal, int32(n)
 }
 
 // Format returns a textual representation of t.
@@ -442,10 +689,11 @@ func LoadLocation(name string) (*Location, error) {
 		}
 	}
 	switch name {
-	case "America/Los_Angeles":
-		return FixedZone("PST", -8*60*60), nil
+	case "America/Los_Angeles", "US/Pacific":
+		// Same DST rules as Local (usPacificLookup); name kept for Zone()/String.
+		return &Location{name: name, offset: -8 * 60 * 60, usPacific: true}, nil
 	case "America/New_York", "US/Eastern":
-		return FixedZone("EST", -5*60*60), nil
+		return &Location{name: name, offset: -5 * 60 * 60, usEastern: true}, nil
 	case "Asia/Baghdad":
 		return FixedZone("AST", 3*60*60), nil
 	case "Asia/Shanghai":
@@ -1070,12 +1318,10 @@ func (t Time) Weekday() Weekday {
 	}
 	return Weekday(w)
 }
-// unixSec returns seconds since Unix epoch (handles hasCivil and hasExt).
+// unixSec returns seconds since Unix epoch (handles mono/civil/ext).
 func (t Time) unixSec() int64 {
-	if t.wall&hasCivil != 0 {
-		return t.ext - absoluteToInternal
-	}
-	return t.ext / 1e9
+	sec, _ := t.absSecNsec()
+	return sec - absoluteToInternal
 }
 
 func (t Time) Hour() int {
@@ -1122,6 +1368,9 @@ type Location struct {
 	// dstApprox enables a thin southern-hemisphere DST bit (Oct–Mar) used by
 	// Australia/Sydney stubs so Time.IsDST matches GOROOT TestTimeIsDST.
 	dstApprox bool
+	// usPacific / usEastern enable transition-aware lookup (ZoneBounds / Date).
+	usPacific bool
+	usEastern bool
 }
 
 var (
@@ -1140,14 +1389,16 @@ func (t Time) Location() *Location {
 	return t.loc
 }
 func (t Time) Local() Time {
-	t.loc = Local
+	t = cloneTime(t)
+	t.setLoc(Local)
 	return t
 }
 func (t Time) In(loc *Location) Time {
 	if loc == nil {
 		loc = UTC
 	}
-	t.loc = loc
+	t = cloneTime(t)
+	t.setLoc(loc)
 	return t
 }
 func (l *Location) String() string {
@@ -1157,15 +1408,11 @@ func (l *Location) String() string {
 	return l.name
 }
 func (t Time) Zone() (name string, offset int) {
-	loc := t.Location()
-	if loc == Local || loc == &localLoc {
-		return "PST", loc.offset
-	}
-	return loc.name, loc.offset
+	name, offset, _, _, _ = t.Location().lookup(t.unixSec())
+	return
 }
 
 // IsDST reports whether the time in the configured location is in daylight savings.
-// Thin rewrite: FixedZone / UTC are never DST; Australia/Sydney uses dstApprox.
 func (t Time) IsDST() bool {
 	loc := t.Location()
 	if loc.dstApprox {
@@ -1196,7 +1443,8 @@ func (t Time) ZoneBounds() (start, end Time) {
 // wallUnixSec returns Unix seconds adjusted by the location offset so
 // civil date/clock methods observe wall time in t's Location.
 func (t Time) wallUnixSec() int64 {
-	return t.unixSec() + int64(t.Location().offset)
+	_, offset, _, _, _ := t.Location().lookup(t.unixSec())
+	return t.unixSec() + int64(offset)
 }
 
 // FixedZone returns a Location that always uses the given zone name and
@@ -1205,15 +1453,76 @@ func FixedZone(name string, offset int) *Location {
 	return &Location{name: name, offset: offset}
 }
 
-// lookup returns the zone name and offset for the given Unix second (thin FixedZone).
+// lookup returns the zone name and offset for the given Unix second.
+// Local / usPacific use US Pacific DST; usEastern uses US Eastern DST.
 func (l *Location) lookup(sec int64) (name string, offset int, start, end int64, isDST bool) {
+	const alpha = int64(-1 << 63)
+	const omega = int64(1<<63 - 1)
 	if l == nil {
-		return "UTC", 0, -1 << 63, 1<<63 - 1, false
+		return "UTC", 0, alpha, omega, false
 	}
-	if l == Local || l == &localLoc {
-		return "PST", l.offset, -1 << 63, 1<<63 - 1, false
+	if l == Local || l == &localLoc || l.usPacific {
+		n, off, start, end, dst := usPacificLookup(sec)
+		if l.usPacific && l.name != "" && l.name != "Local" {
+			// Keep IANA name for Location.String; Zone() still reports PST/PDT.
+			_ = l.name
+		}
+		return n, off, start, end, dst
 	}
-	return l.name, l.offset, -1 << 63, 1<<63 - 1, false
+	if l.usEastern {
+		return usEasternLookup(sec)
+	}
+	return l.name, l.offset, alpha, omega, false
+}
+
+// usPacificLookup implements post-2007 US Pacific DST transitions.
+func usPacificLookup(sec int64) (name string, offset int, start, end int64, isDST bool) {
+	return usDSTLookup(sec, "PST", "PDT", -8*60*60, -7*60*60)
+}
+
+// usEasternLookup implements post-2007 US Eastern DST transitions.
+func usEasternLookup(sec int64) (name string, offset int, start, end int64, isDST bool) {
+	return usDSTLookup(sec, "EST", "EDT", -5*60*60, -4*60*60)
+}
+
+func usDSTLookup(sec int64, stdName, dstName string, stdOff, dstOff int) (name string, offset int, start, end int64, isDST bool) {
+	const alpha = int64(-1 << 63)
+	const omega = int64(1<<63 - 1)
+	year := civilYearFromUnix(sec)
+	if year < 2007 {
+		return stdName, stdOff, alpha, omega, false
+	}
+	march := dstTransitionUnix(year, March, 2, true, stdOff)   // 2nd Sunday 2am std
+	nov := dstTransitionUnix(year, November, 1, false, dstOff) // 1st Sunday 2am dst
+	if sec < march {
+		return stdName, stdOff, alpha, march, false
+	}
+	if sec < nov {
+		return dstName, dstOff, march, nov, true
+	}
+	nextMarch := dstTransitionUnix(year+1, March, 2, true, stdOff)
+	return stdName, stdOff, nov, nextMarch, false
+}
+
+// civilYearFromUnix returns the UTC calendar year for unix seconds.
+func civilYearFromUnix(sec int64) int {
+	days := sec / 86400
+	if sec%86400 < 0 {
+		days--
+	}
+	y, _, _ := civilFromDays(days + daysFromCivil(1970, 1, 1))
+	return y
+}
+
+// dstTransitionUnix returns the Unix second of the nth Sunday of month at
+// 2:00 local, using stdOff before spring-forward and dstOff before fall-back.
+func dstTransitionUnix(year int, month Month, nth int, spring bool, localOff int) int64 {
+	first := daysFromCivil(year, int(month), 1)
+	unixDay1 := (first - daysFromCivil(1970, 1, 1)) * 86400
+	wd := int(Unix(unixDay1, 0).UTC().Weekday()) // Sunday=0
+	day := 1 + (7-wd)%7
+	day += (nth - 1) * 7
+	return (daysFromCivil(year, int(month), day)-daysFromCivil(1970, 1, 1))*86400 + 2*3600 - int64(localOff)
 }
 
 // lookupName reports whether name is a zone abbreviation for this location at sec.
@@ -1222,8 +1531,18 @@ func (l *Location) lookupName(name string, sec int64) (offset int, ok bool) {
 		return 0, name == "UTC"
 	}
 	if l == Local || l == &localLoc {
-		if name == "PST" || name == "Local" {
-			return l.offset, true
+		n, off, _, _, _ := usPacificLookup(sec)
+		if name == n || name == "Local" || name == "PST" || name == "PDT" {
+			// Prefer exact match; PST/PDT both accepted for parse helpers.
+			if name == n || name == "Local" {
+				return off, true
+			}
+			if name == "PST" {
+				return -8 * 60 * 60, true
+			}
+			if name == "PDT" {
+				return -7 * 60 * 60, true
+			}
 		}
 		return 0, false
 	}
@@ -1235,11 +1554,22 @@ func (l *Location) lookupName(name string, sec int64) (offset int, ok bool) {
 
 // Compare compares t with u. Returns -1, 0, or +1.
 func (t Time) Compare(u Time) int {
-	if t.ext < u.ext {
-		return -1
+	var tc, uc int64
+	if bothMono(t, u) {
+		tc, uc = t.ext, u.ext
+	} else {
+		ts, tn := t.absSecNsec()
+		us, un := u.absSecNsec()
+		tc, uc = ts, us
+		if tc == uc {
+			tc, uc = int64(tn), int64(un)
+		}
 	}
-	if t.ext > u.ext {
-		return 1
+	switch {
+	case tc < uc:
+		return -1
+	case tc > uc:
+		return +1
 	}
 	return 0
 }
@@ -1248,6 +1578,8 @@ func (t Time) Compare(u Time) int {
 // months, and days to t. Months are normalized; days are applied as 24h steps
 // (UTC-only rewrite, no DST).
 func (t Time) AddDate(years int, months int, days int) Time {
+	t = cloneTime(t)
+	t.stripMono()
 	y, m, d := t.Date()
 	h, mi, s := t.Clock()
 	y += years
@@ -1264,31 +1596,102 @@ func (t Time) AddDate(years int, months int, days int) Time {
 	return base.Add(Duration(days) * 24 * Hour)
 }
 
-// Truncate returns t rounded down to a multiple of d (toward zero wall time).
+// Truncate returns t rounded down to a multiple of d since the zero time.
 func (t Time) Truncate(d Duration) Time {
+	t = cloneTime(t)
+	t.stripMono()
 	if d <= 0 {
 		return t
 	}
-	r := t.ext % int64(d)
-	if r < 0 {
-		r += int64(d)
-	}
-	return Time{wall: hasExt, ext: t.ext - r}
+	_, r := div(t, d)
+	return t.Add(-r)
 }
 
-// Round returns t rounded to the nearest multiple of d.
+// Round returns t rounded to the nearest multiple of d since the zero time.
 func (t Time) Round(d Duration) Time {
+	t = cloneTime(t)
+	t.stripMono()
 	if d <= 0 {
 		return t
 	}
-	r := t.ext % int64(d)
-	if r < 0 {
-		r += int64(d)
+	_, r := div(t, d)
+	if lessThanHalf(r, d) {
+		return t.Add(-r)
 	}
-	if r+r < int64(d) {
-		return Time{wall: hasExt, ext: t.ext - r}
+	return t.Add(d - r)
+}
+
+// div divides t by d and returns the quotient parity and remainder.
+// Port of upstream time.div — needed for Truncate/Round on far absolute times
+// where Duration (int64 ns) cannot hold the absolute nanosecond count.
+func div(t Time, d Duration) (qmod2 int, r Duration) {
+	neg := false
+	sec, nsec := t.absSecNsec()
+	if sec < 0 {
+		neg = true
+		sec = -sec
+		nsec = -nsec
+		if nsec < 0 {
+			nsec += 1e9
+			sec--
+		}
 	}
-	return Time{wall: hasExt, ext: t.ext + (int64(d) - r)}
+
+	switch {
+	case d < Second && Second%(d+d) == 0:
+		qmod2 = int(nsec/int32(d)) & 1
+		r = Duration(nsec % int32(d))
+
+	case d%Second == 0:
+		d1 := int64(d / Second)
+		qmod2 = int(sec/d1) & 1
+		r = Duration(sec%d1)*Second + Duration(nsec)
+
+	default:
+		secU := uint64(sec)
+		tmp := (secU >> 32) * 1e9
+		u1 := tmp >> 32
+		u0 := tmp << 32
+		tmp = (secU & 0xFFFFFFFF) * 1e9
+		u0x, u0 := u0, u0+tmp
+		if u0 < u0x {
+			u1++
+		}
+		u0x, u0 = u0, u0+uint64(nsec)
+		if u0 < u0x {
+			u1++
+		}
+
+		d1 := uint64(d)
+		for d1>>63 != 1 {
+			d1 <<= 1
+		}
+		d0 := uint64(0)
+		for {
+			qmod2 = 0
+			if u1 > d1 || u1 == d1 && u0 >= d0 {
+				qmod2 = 1
+				u0x, u0 = u0, u0-d0
+				if u0 > u0x {
+					u1--
+				}
+				u1 -= d1
+			}
+			if d1 == 0 && d0 == uint64(d) {
+				break
+			}
+			d0 >>= 1
+			d0 |= (d1 & 1) << 63
+			d1 >>= 1
+		}
+		r = Duration(u0)
+	}
+
+	if neg && r != 0 {
+		qmod2 ^= 1
+		r = d - r
+	}
+	return
 }
 
 // GoString returns a Go-syntax representation of t.
@@ -1356,20 +1759,53 @@ func (t Time) ISOWeek() (year, week int) {
 	return year, week
 }
 
+// norm returns nhi, nlo such that hi*base+lo == nhi*base+nlo and 0 <= nlo < base.
+func norm(hi, lo, base int) (nhi, nlo int) {
+	if lo < 0 {
+		n := (-lo-1)/base + 1
+		hi -= n
+		lo += n * base
+	}
+	if lo >= base {
+		n := lo / base
+		hi += n
+		lo -= n * base
+	}
+	return hi, lo
+}
+
 // Date returns the Time corresponding to the given calendar arguments in loc.
-// Stub: ignores loc timezone rules; uses Unix nanos when they fit in int64,
-// otherwise hasCivil absolute seconds (year 0 / far dates for Format tests).
+// Normalizes out-of-range month/day/hour/min/sec/nsec. Local uses US Pacific DST.
 func Date(year int, month Month, day, hour, min, sec, nsec int, loc *Location) Time {
 	if loc == nil {
-		loc = UTC
+		panic("time: missing Location in call to Date")
 	}
+	// Normalize month, overflowing into year.
+	m := int(month) - 1
+	year, m = norm(year, m, 12)
+	month = Month(m) + 1
+	// Normalize nsec, sec, min, hour, overflowing into day.
+	sec, nsec = norm(sec, nsec, 1e9)
+	min, sec = norm(min, sec, 60)
+	hour, min = norm(hour, min, 60)
+	day, hour = norm(day, hour, 24)
+
 	days := daysFromCivil(year, int(month), day) - daysFromCivil(1970, 1, 1)
-	// hour/min/sec are wall time in loc; convert to UTC Unix seconds.
-	unixSec := days*86400 + int64(hour)*3600 + int64(min)*60 + int64(sec) - int64(loc.offset)
-	if unixSec >= -maxUnixNanoSec && unixSec <= maxUnixNanoSec {
-		return Time{wall: hasExt, ext: unixSec*1e9 + int64(nsec), loc: loc}
+	// Tentative unix treating wall fields as UTC, then adjust by zone offset
+	// (same approach as upstream Date).
+	unix := days*86400 + int64(hour)*3600 + int64(min)*60 + int64(sec)
+	_, offset, start, end, _ := loc.lookup(unix)
+	if offset != 0 {
+		utc := unix - int64(offset)
+		if utc < start || utc >= end {
+			_, offset, _, _, _ = loc.lookup(utc)
+		}
+		unix -= int64(offset)
 	}
-	absSec := unixSec + absoluteToInternal
+	if unix >= -maxUnixNanoSec && unix <= maxUnixNanoSec {
+		return Time{wall: hasExt, ext: unix*1e9 + int64(nsec), loc: loc}
+	}
+	absSec := unix + absoluteToInternal
 	return Time{wall: hasCivil | (uint64(uint32(nsec)) << 8), ext: absSec, loc: loc}
 }
 

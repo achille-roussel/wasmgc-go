@@ -613,6 +613,28 @@ func sliceParts(t ir.Type) (sliceName, arrName string) {
 	return sliceName, arrName
 }
 
+// slicePartsResolved prefers the slice type's declared data-field array name.
+// Named recursive slices (type T []T) register $go.array.go.slice.named.* via
+// ensureArrayType; conventional sliceParts would invent $go.array.named.* with
+// anyref elems and break Wasm validation on array.new / struct.new.
+func (rt *runtimeLower) slicePartsResolved(t ir.Type) (sliceName, arrName string) {
+	sliceName, arrName = sliceParts(t)
+	if sliceName == "" || rt.mod == nil {
+		return sliceName, arrName
+	}
+	if td := rt.mod.LookupType(sliceName); td != nil {
+		for _, f := range td.Fields {
+			if f.Name == "data" {
+				if r, ok := f.Type.(*ir.Ref); ok && r.Named != "" {
+					arrName = r.Named
+				}
+				break
+			}
+		}
+	}
+	return sliceName, arrName
+}
+
 // sliceTypeFrom recovers ($go.slice.*, $go.array.*) from the slice operand
 // and, failing that, from the element type on OpSliceGet.
 func (rt *runtimeLower) sliceTypeFrom(orig, rewritten ir.Expr, elem ir.Type) (sliceName, arrName string) {
@@ -672,7 +694,7 @@ func (rt *runtimeLower) sliceTypeFrom(orig, rewritten ir.Expr, elem ir.Type) (sl
 }
 
 func (rt *runtimeLower) expandMakeSlice(s *ir.Assign, in *ir.Instr, n *int) ([]ir.Stmt, error) {
-	sliceName, arrName := sliceParts(in.Type)
+	sliceName, arrName := rt.slicePartsResolved(in.Type)
 	if sliceName == "" {
 		return nil, fmt.Errorf("make.slice: bad type %s", in.Type)
 	}
@@ -1035,6 +1057,10 @@ func elemOfArrayName(arrName string) ir.Type {
 		if strings.HasSuffix(suf, ".iface") {
 			return &ir.Ref{Null: true, Named: "$go.iface"}
 		}
+		// Named recursive slices: $go.array.named.pkg.T → (ref null $go.slice.named.pkg.T).
+		if strings.HasPrefix(suf, "named.") {
+			return &ir.Ref{Null: true, Named: "$go.slice." + suf}
+		}
 		if strings.HasPrefix(suf, "go.") {
 			return &ir.Ref{Null: true, Named: "$" + suf}
 		}
@@ -1070,7 +1096,7 @@ func (rt *runtimeLower) expandLiteral(s *ir.Assign, in *ir.Instr, n *int) ([]ir.
 }
 
 func (rt *runtimeLower) expandSliceLit(s *ir.Assign, in *ir.Instr, n *int) ([]ir.Stmt, error) {
-	sliceName, arrName := sliceParts(in.Type)
+	sliceName, arrName := rt.slicePartsResolved(in.Type)
 	rt.ensureSliceTypes(sliceName, arrName)
 	var pre []ir.Stmt
 	var elems []ir.Expr
@@ -1419,19 +1445,19 @@ func zeroForKind(kind string) ir.Expr {
 }
 
 func (rt *runtimeLower) expandAppend(s *ir.Assign, in *ir.Instr, n *int) ([]ir.Stmt, error) {
-	sliceName, arrName := sliceParts(in.Type)
+	sliceName, arrName := rt.slicePartsResolved(in.Type)
 	if sliceName == "" && len(in.Args) > 0 {
 		if nm, ok := in.Args[0].(*ir.Name); ok {
 			if nm.Temp != nil {
-				sliceName, arrName = sliceParts(nm.Temp.Typ)
+				sliceName, arrName = rt.slicePartsResolved(nm.Temp.Typ)
 			}
 			if nm.Var != nil {
-				sliceName, arrName = sliceParts(nm.Var.Typ)
+				sliceName, arrName = rt.slicePartsResolved(nm.Var.Typ)
 			}
 		}
 	}
 	if in.Type != nil {
-		sliceName, arrName = sliceParts(in.Type)
+		sliceName, arrName = rt.slicePartsResolved(in.Type)
 	}
 	rt.ensureSliceTypes(sliceName, arrName)
 
@@ -1575,7 +1601,7 @@ func (rt *runtimeLower) expandAppend(s *ir.Assign, in *ir.Instr, n *int) ([]ir.S
 }
 
 func (rt *runtimeLower) expandSliceSlice(s *ir.Assign, in *ir.Instr, n *int) ([]ir.Stmt, error) {
-	sliceName, arrName := sliceParts(in.Type)
+	sliceName, arrName := rt.slicePartsResolved(in.Type)
 	rt.ensureSliceTypes(sliceName, arrName)
 	var pre []ir.Stmt
 	args := make([]ir.Expr, len(in.Args))
@@ -1732,6 +1758,9 @@ func (rt *runtimeLower) expandSliceGet(s *ir.Assign, in *ir.Instr, n *int) ([]ir
 	}
 	pre = append(pre, p...)
 	sliceName, arrName := rt.sliceTypeFrom(in.Args[0], sl, in.Type)
+	if sliceName != "" {
+		sliceName, arrName = rt.slicePartsResolved(&ir.Ref{Named: sliceName})
+	}
 	if sliceName == "" {
 		sliceName = "$go.slice.i32"
 		arrName = "$go.array.i32"
@@ -1783,10 +1812,13 @@ func (rt *runtimeLower) expandSliceSet(in *ir.Instr, n *int) ([]ir.Stmt, error) 
 	pre = append(pre, p...)
 	sliceName, arrName := "", ""
 	if in.Type != nil {
-		sliceName, arrName = sliceParts(in.Type)
+		sliceName, arrName = rt.slicePartsResolved(in.Type)
 	}
 	if sliceName == "" {
 		sliceName, arrName = rt.sliceTypeFrom(in.Args[0], sl, nil)
+	}
+	if sliceName != "" {
+		sliceName, arrName = rt.slicePartsResolved(&ir.Ref{Named: sliceName})
 	}
 	if sliceName == "" {
 		sliceName, arrName = "$go.slice.i32", "$go.array.i32"

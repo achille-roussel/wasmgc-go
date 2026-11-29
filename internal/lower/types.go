@@ -34,9 +34,17 @@ func (l *pkgLower) mapType(t types.Type) (ir.Type, error) {
 			return ir.TypeExtern, nil
 		}
 		u := t.Underlying()
-		switch u.(type) {
+		switch u := u.(type) {
 		case *types.Struct:
 			return l.mapNamedStruct(t)
+		case *types.Slice:
+			// type RecursiveSlice []RecursiveSlice — reserve before elem walk
+			// (json recursiveSliceCycle / UnsupportedValues). Non-recursive
+			// named slices keep the shared []T IR via mapType(u).
+			if namedSliceElemRefers(t, u.Elem()) {
+				return l.mapNamedSlice(t, u)
+			}
+			return l.mapType(u)
 		default:
 			return l.mapType(u)
 		}
@@ -415,6 +423,13 @@ func (l *pkgLower) mapPointerToScalarOrRef(elem types.Type) (ir.Type, error) {
 }
 
 func (l *pkgLower) mapSlice(t *types.Slice) (ir.Type, error) {
+	// []RecursiveSlice and RecursiveSlice (type RecursiveSlice []RecursiveSlice)
+	// must share one IR shape so element stores type-check (json init).
+	if named, ok := types.Unalias(t.Elem()).(*types.Named); ok {
+		if u, ok := named.Underlying().(*types.Slice); ok && namedSliceElemRefers(named, u.Elem()) {
+			return l.mapNamedSlice(named, u)
+		}
+	}
 	arrName, _, err := l.ensureArrayType(t.Elem())
 	if err != nil {
 		return nil, err
@@ -432,6 +447,83 @@ func (l *pkgLower) mapSlice(t *types.Slice) (ir.Type, error) {
 		},
 	})
 	return &ir.Ref{Null: true, Named: sliceName}, nil
+}
+
+// mapNamedSlice lowers type T []T (and other named slices) with a recursion
+// guard so ensureArrayType(T) → mapType(T) does not stack-overflow.
+// Array name matches sliceParts: $go.slice.named.P.T → $go.array.named.P.T
+// (not $go.array.go.slice.named.* from ensureArrayType on the named elem).
+func (l *pkgLower) mapNamedSlice(named *types.Named, sl *types.Slice) (ir.Type, error) {
+	name := namedSliceTypeName(named)
+	if existing := l.mod.LookupType(name); existing != nil {
+		return &ir.Ref{Null: true, Named: name}, nil
+	}
+	arrName := "$go.array." + strings.TrimPrefix(name, "$go.slice.")
+	// Reserve slice + array before walking the element (may be the same named type).
+	l.mod.InternType(&ir.TypeDef{
+		Name:   name,
+		Kind:   ir.TypeStruct,
+		Super:  "$go.object",
+		Fields: nil,
+	})
+	l.mod.InternType(&ir.TypeDef{
+		Name:    arrName,
+		Kind:    ir.TypeArray,
+		Elem:    &ir.Ref{Null: true, Named: name},
+		ElemMut: true,
+	})
+	elemIR, err := l.mapType(sl.Elem())
+	if err != nil {
+		return nil, err
+	}
+	if atd := l.mod.LookupType(arrName); atd != nil {
+		atd.Elem = storageElem(elemIR)
+	}
+	td := l.mod.LookupType(name)
+	td.Fields = []ir.Field{
+		{Name: "data", Type: &ir.Ref{Named: arrName}},
+		{Name: "off", Type: ir.TypeI32},
+		{Name: "len", Type: ir.TypeI32},
+		{Name: "cap", Type: ir.TypeI32},
+	}
+	return &ir.Ref{Null: true, Named: name}, nil
+}
+
+func namedSliceTypeName(t *types.Named) string {
+	pkg := pkgIRPrefix(t.Obj().Pkg())
+	return "$go.slice.named." + pkg + "." + t.Obj().Name() + mono.NamedIRSuffix(t) + mono.LocalTypeSuffix(t.Obj())
+}
+
+// namedSliceElemRefers reports whether mapping elem will re-enter named
+// (directly or via pointer/slice/array/map wrappers).
+func namedSliceElemRefers(named *types.Named, elem types.Type) bool {
+	seen := map[types.Type]bool{}
+	var walk func(types.Type) bool
+	walk = func(t types.Type) bool {
+		t = types.Unalias(t)
+		if t == nil || seen[t] {
+			return false
+		}
+		seen[t] = true
+		if n, ok := t.(*types.Named); ok {
+			if n == named {
+				return true
+			}
+			return walk(n.Underlying())
+		}
+		switch e := t.(type) {
+		case *types.Pointer:
+			return walk(e.Elem())
+		case *types.Slice:
+			return walk(e.Elem())
+		case *types.Array:
+			return walk(e.Elem())
+		case *types.Map:
+			return walk(e.Key()) || walk(e.Elem())
+		}
+		return false
+	}
+	return walk(elem)
 }
 
 func (l *pkgLower) mapArray(t *types.Array) (ir.Type, error) {

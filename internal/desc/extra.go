@@ -59,6 +59,15 @@ func (g *gen) ensureExtraShapes() {
 			Params: []ir.Type{anyT, ir.TypeI32},
 		})
 	}
+	// sliceData only when json cycle detection is live (see needsSliceData).
+	if g.needsSliceData() {
+		g.mod.InternType(&ir.TypeDef{
+			Name:    "$go.fn.sliceData",
+			Kind:    ir.TypeFunc,
+			Params:  []ir.Type{anyT},
+			Results: []ir.Type{anyT},
+		})
+	}
 	g.mod.InternType(&ir.TypeDef{
 		Name:    "$go.fn.fieldType",
 		Kind:    ir.TypeFunc,
@@ -137,6 +146,11 @@ func (g *gen) ensureExtraShapes() {
 	if g.needsAddrField() {
 		sliceExtraFields = append(sliceExtraFields, ir.Field{
 			Name: "addrIndex", Type: &ir.Ref{Named: "$go.fn.addrField"},
+		})
+	}
+	if g.needsSliceData() {
+		sliceExtraFields = append(sliceExtraFields, ir.Field{
+			Name: "data", Type: &ir.Ref{Named: "$go.fn.sliceData"},
 		})
 	}
 	sliceExtraFields = append(sliceExtraFields,
@@ -503,6 +517,22 @@ func (g *gen) needsAnonBits() bool {
 // SetLen — omitting the fields recovers the println 1394 golden.
 func (g *gen) needsSliceCapSetLen() bool {
 	return g.callsFunc("runtime.ReflectCallCap") || g.callsFunc("runtime.ReflectCallSetLen")
+}
+
+// needsSliceData: per-slice backing-array extract for json visitPointer.
+// Gate on encoding/json reachability so fmt hello/float stay under budget
+// (UnsafePointer→ReflectSliceData is otherwise reachable via reflect alone).
+func (g *gen) needsSliceData() bool {
+	if !g.callsFunc("runtime.ReflectSliceData") {
+		return false
+	}
+	live := g.reachableFuncs()
+	for fn := range live {
+		if strings.HasPrefix(fn, "encoding/json.") || strings.HasPrefix(fn, "encoding/json/") {
+			return true
+		}
+	}
+	return false
 }
 
 func structHasTags(st *types.Struct, fields []*types.Var) bool {
@@ -1211,8 +1241,16 @@ func (g *gen) emitSliceExtra(tr *typeRec) ir.Expr {
 			fixedN = a.Len()
 		}
 	}
+	// type T []T: elem is this same type. Wasm constant inits forbid
+	// global.get of self (and mutable globals cannot be referenced from
+	// other globals' inits). Point elem at a stand-in; Kind/size paths used
+	// by json cycle detection still see KindSlice on the outer descriptor.
+	elemGlobal := "$go.type." + elemKey
+	if elemKey == tr.key {
+		elemGlobal = g.cyclicSliceElemStandIn()
+	}
 	args := []ir.Expr{
-		&ir.Instr{Op: ir.OpGlobalGet, Global: "$go.type." + elemKey},
+		&ir.Instr{Op: ir.OpGlobalGet, Global: elemGlobal},
 		&ir.Instr{Op: ir.OpRefFunc, Func: indexFn},
 		&ir.Instr{Op: ir.OpRefFunc, Func: setIdxFn},
 		&ir.Instr{Op: ir.OpRefFunc, Func: lenFn},
@@ -1242,12 +1280,44 @@ func (g *gen) emitSliceExtra(tr *typeRec) ir.Expr {
 		}
 		args = append(args, &ir.Instr{Op: ir.OpRefFunc, Func: addrFn})
 	}
+	if extraHasField(slTd, "data") {
+		dataFn := g.emitSliceDataNop()
+		if tr.kind != KindArray && g.callsFunc("runtime.ReflectSliceData") {
+			dataFn = g.emitSliceDataFunc(tr)
+		}
+		args = append(args, &ir.Instr{Op: ir.OpRefFunc, Func: dataFn})
+	}
 	args = append(args, &ir.Const{Op: ir.OpI32Const, I64: fixedN})
 	return &ir.Instr{
 		Op:   ir.OpStructNew,
 		Type: &ir.Ref{Named: "$go.extra.slice"},
 		Args: args,
 	}
+}
+
+// cyclicSliceElemStandIn is a non-self $go.type.* for type T []T extras.
+// Emitted before the recursive slice's own global so constant init is valid.
+const cyclicSliceElemStandInName = "$go.type.__cyclic_elem"
+
+func (g *gen) cyclicSliceElemStandIn() string {
+	if g.mod.LookupGlobal(cyclicSliceElemStandInName) == nil {
+		g.mod.Globals = append(g.mod.Globals, &ir.Global{
+			Name: cyclicSliceElemStandInName,
+			Typ:  &ir.Ref{Named: "$go.type"},
+			Mut:  false,
+			Init: &ir.Instr{
+				Op:   ir.OpStructNew,
+				Type: &ir.Ref{Named: "$go.type"},
+				Args: []ir.Expr{
+					&ir.Const{Op: ir.OpI32Const, I64: -1},
+					&ir.Const{Op: ir.OpI32Const, I64: int64(KindInvalid)},
+					&ir.Instr{Op: ir.OpRefNull, Type: &ir.Ref{Null: true, Named: "$go.string"}},
+					&ir.Instr{Op: ir.OpRefNull, Type: &ir.Ref{Null: true, Named: "$go.object"}},
+				},
+			},
+		})
+	}
+	return cyclicSliceElemStandInName
 }
 
 func (g *gen) elemOf(tr *typeRec) (string, types.Type) {
@@ -1757,6 +1827,68 @@ func (g *gen) emitLenFunc(tr *typeRec) string {
 	return name
 }
 
+func (g *gen) emitSliceDataFunc(tr *typeRec) string {
+	name := "$go.sliceData." + sanitize(tr.key)
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	nullRet := &ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpRefNull, Type: anyT}}}
+	_, sliceName := g.sliceElemIR(tr)
+	if sliceName == "" {
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name: name, Params: []*ir.Var{data}, Results: []ir.Type{anyT},
+			Body: &ir.Seq{Stmts: []ir.Stmt{nullRet}},
+		})
+		return name
+	}
+	sty := &ir.Ref{Named: sliceName}
+	sv := &ir.Var{Name: "s", Typ: sty}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:    name,
+		Params:  []*ir.Var{data},
+		Results: []ir.Type{anyT},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.VarDef{Var: sv},
+			&ir.If{
+				Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{nullRet}},
+				Else: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.Assign{Lhs: []ir.Dest{{Name: "s", Var: sv}}, Rhs: &ir.Instr{
+						Op: ir.OpRefCast, Type: sty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+					}},
+					&ir.Return{Results: []ir.Expr{&ir.Instr{
+						Op: ir.OpRefCast, Type: anyT,
+						Args: []ir.Expr{&ir.Instr{
+							Op: ir.OpStructGet, Type: sty, Field: "data",
+							Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}},
+						}},
+					}}},
+				}},
+			},
+			&ir.Unreachable{},
+		}},
+	})
+	return name
+}
+
+func (g *gen) emitSliceDataNop() string {
+	const name = "$go.sliceData.nop"
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name: name, Params: []*ir.Var{data}, Results: []ir.Type{anyT},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpRefNull, Type: anyT}}},
+		}},
+	})
+	return name
+}
+
 func (g *gen) emitCapFunc(tr *typeRec) string {
 	name := "$go.cap." + sanitize(tr.key)
 	if g.mod.LookupFunc(name) != nil {
@@ -1957,6 +2089,58 @@ func (g *gen) sliceElemIR(tr *typeRec) (ir.Type, string) {
 		return nil, ""
 	default:
 		return nil, ""
+	}
+	// type T []T and []T (unnamed) share $go.slice.named.P.T in lower.mapSlice
+	// so element stores type-check. Deriving via arrayNameForElem(mapTypeApprox(T))
+	// yields $go.slice.go.slice.named.* — Len/Index then illegal-cast the real header.
+	var namedRec *types.Named
+	if n, ok := types.Unalias(tr.goType).(*types.Named); ok {
+		if u, ok := n.Underlying().(*types.Slice); ok && namedSliceElemRefersApprox(n, u.Elem()) {
+			namedRec = n
+		}
+	}
+	if namedRec == nil {
+		if n, ok := types.Unalias(elem).(*types.Named); ok {
+			if u, ok := n.Underlying().(*types.Slice); ok && namedSliceElemRefersApprox(n, u.Elem()) {
+				namedRec = n // []RecursiveSlice → same IR as RecursiveSlice
+			}
+		}
+	}
+	if namedRec != nil {
+		sliceName := namedSliceTypeNameApprox(namedRec)
+		arrName := "$go.array." + strings.TrimPrefix(sliceName, "$go.slice.")
+		elemIR, err := mapTypeApprox(namedRec) // elem of []T / T is T
+		if err != nil {
+			elemIR = &ir.Ref{Null: true, Named: sliceName}
+		}
+		if g.mod.LookupType(arrName) == nil {
+			g.mod.InternType(&ir.TypeDef{
+				Name: arrName, Kind: ir.TypeArray,
+				Elem: &ir.Ref{Null: true, Named: sliceName}, ElemMut: true,
+			})
+		}
+		if td := g.mod.LookupType(sliceName); td == nil {
+			g.mod.InternType(&ir.TypeDef{
+				Name:  sliceName,
+				Kind:  ir.TypeStruct,
+				Super: "$go.object",
+				Fields: []ir.Field{
+					{Name: "data", Type: &ir.Ref{Named: arrName}, Mut: true},
+					{Name: "off", Type: ir.TypeI32, Mut: true},
+					{Name: "len", Type: ir.TypeI32, Mut: true},
+					{Name: "cap", Type: ir.TypeI32, Mut: true},
+				},
+			})
+		} else if len(td.Fields) == 0 {
+			td.Fields = []ir.Field{
+				{Name: "data", Type: &ir.Ref{Named: arrName}, Mut: true},
+				{Name: "off", Type: ir.TypeI32, Mut: true},
+				{Name: "len", Type: ir.TypeI32, Mut: true},
+				{Name: "cap", Type: ir.TypeI32, Mut: true},
+			}
+		}
+		g.ensureSliceHeaderMutable(sliceName)
+		return elemIR, sliceName
 	}
 	// Match lower.ensureArrayType / sliceIRApprox: []byte → $go.bytes / $go.slice.i8.
 	// mapTypeApprox(uint8) is i32 (Go value width), which wrongly picked

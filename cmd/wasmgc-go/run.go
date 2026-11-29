@@ -65,7 +65,8 @@ func cmdRun(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	nodeArgs := []string{glue, wasmPath}
+	// Match test.go: deep json cycle nests need growable Wasm + large JS stack.
+	nodeArgs := []string{"--experimental-wasm-growable-stacks", "--stack-size=65536", glue, wasmPath}
 	if len(progArgs) > 0 {
 		nodeArgs = append(nodeArgs, "--")
 		nodeArgs = append(nodeArgs, progArgs...)

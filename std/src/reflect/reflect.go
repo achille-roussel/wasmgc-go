@@ -557,9 +557,15 @@ func (v Value) Index(i int) Value {
 		extra := runtime.ReflectExtra(v.typ.rt)
 		et := runtime.ReflectSliceElem(extra)
 		ed := runtime.ReflectCallIndex(extra, v.dataWord(), i)
+		typ := wrap(et)
+		// type T []T: $go.extra.slice.elem is a KindInvalid stand-in (Wasm
+		// forbids self global.get in const inits). Elements are T itself.
+		if typ.Kind() == Invalid && v.Kind() == Slice {
+			typ = v.typ
+		}
 		// Indexed elements are always addressable.
 		return Value{
-			typ:     wrap(et),
+			typ:     typ,
 			data:    ed,
 			flag:    flagAddr | flagIndex,
 			base:    v.dataWord(),
@@ -739,7 +745,12 @@ func (v Value) Addr() Value {
 
 func (v Value) UnsafePointer() unsafe.Pointer {
 	switch v.Kind() {
-	case Pointer, Map, Chan, Func, Slice, UnsafePointer:
+	case Slice:
+		// Match gc: backing array, not the header copy. Implemented via a
+		// desc-filled helper so we do not pull Index/Addr (and per-type
+		// addrIndex) into fmt float's reachability.
+		return runtime.ReflectSliceData(runtime.ReflectExtra(v.typ.rt), v.dataWord())
+	case Pointer, Map, Chan, Func, UnsafePointer:
 		return v.dataWord()
 	}
 	panic("reflect: call of UnsafePointer on " + v.Kind().String() + " (no integer address on wasmgc)")
@@ -2086,7 +2097,12 @@ func (t *rtype) Elem() Type {
 		return wrap(runtime.ReflectPtrElem(runtime.ReflectExtra(t.rt)))
 	}
 	if k == Slice || k == Array {
-		return wrap(runtime.ReflectSliceElem(runtime.ReflectExtra(t.rt)))
+		et := wrap(runtime.ReflectSliceElem(runtime.ReflectExtra(t.rt)))
+		// type T []T stand-in elem (see Value.Index).
+		if et.Kind() == Invalid && k == Slice {
+			return t
+		}
+		return et
 	}
 	if k == Map {
 		return wrap(runtime.ReflectMapElem(runtime.ReflectExtra(t.rt)))

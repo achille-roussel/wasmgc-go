@@ -144,7 +144,14 @@ func runPackageTest(opts packageTestOpts) int {
 		return 1
 	}
 
-	nodeArgs := []string{opts.Glue, wasmPath, "--"}
+	// Deep json nests (startDetectingCyclesAfter=1000) overflow the default
+	// V8 Wasm/JS stacks. Growable Wasm stacks + a larger JS stack let cycle
+	// detection finish (UnsupportedValues / SliceNoCycle).
+	nodeArgs := []string{
+		"--experimental-wasm-growable-stacks",
+		"--stack-size=65536",
+		opts.Glue, wasmPath, "--",
+	}
 	if opts.Verbose {
 		nodeArgs = append(nodeArgs, "-test.v")
 	}
