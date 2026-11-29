@@ -400,7 +400,14 @@ func (v Value) Elem() Value {
 			// newAddressableValue). Further Elem through a boxed *scalar/*struct
 			// unboxes then dereferences.
 			switch elem.Kind() {
-			case Map, Slice, Interface, Chan, Func:
+			case Slice:
+				if u := runtime.ReflectUnboxRef(v.data); u != nil {
+					if p := runtime.ReflectPtrRefOrKeep(nil, u); p != nil {
+						return Value{typ: elem, data: p, flag: fl | flagFatPtr}
+					}
+				}
+				fallthrough
+			case Map, Interface, Chan, Func:
 				return Value{typ: elem, data: v.data, flag: fl | flagRefBox}
 			case Pointer:
 				// Nil boxed pointer: keep the box (New(*T).Elem() must stay
@@ -863,6 +870,15 @@ func (v Value) setSlot(boxed unsafe.Pointer) {
 		return
 	}
 	if v.flag&flagIndex != 0 && v.baseTyp != nil && v.baseTyp.rt != nil {
+		// Struct/array elems are object refs; SetIndex replaces the slot and
+		// orphans v.data (json SetZero then Field.Set on the same Index Value).
+		// Reuse New().Elem in-place copy with flagIndex cleared.
+		if v.Kind() == Struct || v.Kind() == Array {
+			v2 := v
+			v2.flag &^= flagIndex
+			v2.setSlot(boxed)
+			return
+		}
 		runtime.ReflectCallSetIndex(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot, boxed)
 		return
 	}
@@ -1305,6 +1321,10 @@ func (v Value) Call(in []Value) []Value {
 		return []Value{ValueOf(f(uint(in[0].Uint()), int16(in[1].Int())))}
 	case func(uint, int8) uint:
 		return []Value{ValueOf(f(uint(in[0].Uint()), int8(in[1].Int())))}
+	case func(int32) bool:
+		return []Value{ValueOf(f(int32(in[0].Int())))}
+	case func(int64) bool:
+		return []Value{ValueOf(f(in[0].Int()))}
 	case func(func() bool):
 		// issue52788a: Call a concrete func(func() bool) with a MakeFunc
 		// arg. Wrap via Value.Call so we don't need a func() bool Interface
@@ -1609,7 +1629,17 @@ func TypeAssert[T any](v Value) (T, bool) {
 	if !v.IsValid() {
 		return zero, false
 	}
-	i := v.Interface()
+	var i any
+	if v.Kind() == Pointer && v.flag&(flagFatPtr|flagField|flagIndex) == 0 && v.typ != nil {
+		switch v.Type().Elem().Kind() {
+		case Slice, Map, Interface, Chan, Func:
+			i = runtime.ReflectIface(v.typ.rt, runtime.ReflectNormalizeScalarPtr(v.data))
+		default:
+			i = v.Interface()
+		}
+	} else {
+		i = v.Interface()
+	}
 	if i == nil {
 		return zero, false
 	}

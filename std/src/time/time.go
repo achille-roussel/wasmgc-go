@@ -92,6 +92,19 @@ func Now() Time {
 
 // Unix returns the local Time corresponding to the given Unix time.
 func Unix(sec int64, nsec int64) Time {
+	if nsec < 0 || nsec >= 1e9 {
+		n := nsec / 1e9
+		sec += n
+		nsec -= n * 1e9
+		if nsec < 0 {
+			nsec += 1e9
+			sec--
+		}
+	}
+	// sec*1e9 must fit in int64; otherwise store civil absolute seconds.
+	if sec < -maxUnixNanoSec || sec > maxUnixNanoSec {
+		return Time{wall: hasCivil | (uint64(uint32(nsec)) << 8), ext: sec + absoluteToInternal, loc: Local}
+	}
 	return Time{wall: hasExt, ext: sec*1e9 + nsec, loc: Local}
 }
 
