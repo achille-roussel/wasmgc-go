@@ -72,6 +72,10 @@ func jsTruthy(v Value) int32
 func jsTypeof(v Value) int32
 func jsEqual(a, b Value) int32
 
+// jsMakeFunc registers id with the host and returns a JS function that
+// calls export _jsCallback(id) (docs/design/07).
+func jsMakeFunc(id int32) Value
+
 // Codegen fills: Go string ↔ JS string via linear memory + js.value / js.stringCopy.
 func valueOfString(s string) Value
 func valueToString(v Value) string
@@ -302,16 +306,44 @@ func (e Error) Error() string {
 	return "JavaScript error: " + e.Value.String()
 }
 
-// Func is a stub; makeFunc / callbacks are not in M9.
+// Func is a Go function exposed to JavaScript via js.makeFunc + _jsCallback.
+// Only embeds Value (externref): an extra i32 field breaks reflect field
+// accessors for mixed externref/i32 structs.
 type Func struct {
 	Value
 }
 
+var (
+	funcTable  = map[int32]func(Value, []Value) any{}
+	funcNextID int32 = 1
+)
+
+// FuncOf returns a function that can be passed to JS (docs/design/07).
+// The host invokes export _jsCallback(id); this package dispatches to fn.
+// this/args are empty for the minimal ABI (id only); enough for sync
+// callbacks that ignore arguments (fixedbugs/issue38093).
 func FuncOf(fn func(this Value, args []Value) any) Func {
-	return Func{}
+	id := funcNextID
+	funcNextID++
+	funcTable[id] = fn
+	return Func{Value: jsMakeFunc(id)}
 }
 
+// Release drops the Go callback. Minimal: no-op (id lives only in the JS
+// closure). Host may still call _jsCallback; the table entry stays until GC
+// of the whole module. Avoids ranging map[int32]Value (externref) which the
+// compiler does not yet lower.
 func (f Func) Release() {}
+
+// _jsCallback is exported as "_jsCallback" for the host (DCE seeds the export
+// when FuncOf/jsMakeFunc is live).
+func _jsCallback(id int32) {
+	fn := funcTable[id]
+	if fn == nil {
+		return
+	}
+	_ = fn(Undefined(), nil)
+}
 
 // CopyBytesToGo / CopyBytesToJS are deferred; HTTP Get uses Response.text().
 func CopyBytesToGo(dst []byte, src Value) int { return 0 }

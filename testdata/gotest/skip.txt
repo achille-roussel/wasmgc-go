@@ -33,7 +33,6 @@ fixedbugs/issue32477.go — compile error: codegen
 fixedbugs/issue34395.go — timeout
 fixedbugs/issue35027.go — unsupported: unsafe
 fixedbugs/issue35073a.go — unsupported: unsafe
-fixedbugs/issue38093.go — FuncOf stub: New/Invoke …any typecheck, but JS callbacks not implemented (cb is not a function)
 fixedbugs/issue40917.go — unsupported: unsafe
 fixedbugs/issue45045.go — unsupported: unsafe
 fixedbugs/issue4585.go — runtime error

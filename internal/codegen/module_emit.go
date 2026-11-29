@@ -66,6 +66,7 @@ var hostImportIR = []struct {
 	{"syscall.js.jsTruthy", "js.truthy", false},
 	{"syscall.js.jsTypeof", "js.typeof", false},
 	{"syscall.js.jsEqual", "js.equal", false},
+	{"syscall.js.jsMakeFunc", "js.makeFunc", false},
 }
 
 // alwaysSchedImportSigs are Wasm types for the always-on scheduler imports
