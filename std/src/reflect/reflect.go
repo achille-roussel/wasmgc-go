@@ -680,21 +680,19 @@ func (v Value) Addr() Value {
 	case v.flag&flagRefBox != 0:
 		data = v.data
 	case v.flag&flagField != 0 && v.baseTyp != nil && v.baseTyp.rt != nil:
-		// Scalar/string fields: getField returns the value; Addr must yield a
-		// fat pointer so Interface().(*T) / Unmarshaler methods can write back
-		// (json Number in struct fields). Do not set flagFatPtr: that flag means
-		// "data is a fat ptr to a slot of this Value's type" (Elem of &p), so
-		// dataWord/Interface would FatPtrGet and pack the scalar as *T.
-		// Here data IS the *T (same shape as ValueOf(&local)), matching New's
-		// *scalar Interface path once type-assert wraps box|fat-ptr.
+		// getField returns the value; Addr must yield a fat pointer (or object
+		// ref for struct/array) so Interface().(*T) / Unmarshaler methods can
+		// write back. Scalars/strings AND slice/map/iface/pointer fields need
+		// the slot address — dataWord() is the value itself and broke
+		// *json.RawMessage / *jsontext.Value UnmarshalJSON (json UnmarshalNulls).
+		// Do not set flagFatPtr: that flag means "data is a fat ptr to a slot of
+		// this Value's type" (Elem of &p), so dataWord/Interface would FatPtrGet.
 		switch v.Kind() {
-		case Bool, Int, Int8, Int16, Int32, Int64,
-			Uint, Uint8, Uint16, Uint32, Uint64, Uintptr,
-			Float32, Float64, Complex64, Complex128, String:
+		case Struct, Array:
+			data = v.dataWord()
+		default:
 			data = runtime.ReflectCallAddrField(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot)
 			return Value{typ: asRtype(pt), data: data}
-		default:
-			data = v.dataWord()
 		}
 	case v.flag&flagIndex != 0 && v.baseTyp != nil && v.baseTyp.rt != nil:
 		// Scalar/string elems: Index stores the value; Addr must yield a fat
