@@ -546,6 +546,98 @@ func (g *gen) fillReflectNew() {
 	g.replaceBody(name, []*ir.Var{t}, []ir.Type{anyT}, body)
 }
 
+// fillReflectBytesFromArray builds runtime.ReflectBytesFromArray(data, n):
+// a $go.slice.i8 header whose data field is the $go.bytes array at data.
+func (g *gen) fillReflectBytesFromArray() {
+	name := "runtime.ReflectBytesFromArray"
+	f := g.mod.LookupFunc(name)
+	if f == nil || !emptyBody(f) {
+		return
+	}
+	g.mod.InternType(&ir.TypeDef{Name: "$go.bytes", Kind: ir.TypeArray, Elem: ir.TypeI8, ElemMut: true})
+	g.mod.InternType(&ir.TypeDef{
+		Name:  "$go.slice.i8",
+		Kind:  ir.TypeStruct,
+		Super: "$go.object",
+		Fields: []ir.Field{
+			{Name: "data", Type: &ir.Ref{Named: "$go.bytes"}, Mut: true},
+			{Name: "off", Type: ir.TypeI32, Mut: true},
+			{Name: "len", Type: ir.TypeI32, Mut: true},
+			{Name: "cap", Type: ir.TypeI32, Mut: true},
+		},
+	})
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	arrTy := &ir.Ref{Named: "$go.bytes"}
+	sliceTy := &ir.Ref{Null: true, Named: "$go.slice.i8"}
+	sliceNN := &ir.Ref{Named: "$go.slice.i8"}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
+	av := &ir.Var{Name: "a", Typ: arrTy}
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: av},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+				&ir.Instr{Op: ir.OpRefNull, Type: sliceTy},
+			}}}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Assign{Lhs: []ir.Dest{{Name: "a", Var: av}}, Rhs: &ir.Instr{
+					Op: ir.OpRefCast, Type: arrTy, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+				}},
+				&ir.Return{Results: []ir.Expr{&ir.Instr{
+					Op: ir.OpStructNew, Type: sliceNN,
+					Args: []ir.Expr{
+						&ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{&ir.Name{Raw: "a", Var: av}}},
+						&ir.Const{Op: ir.OpI32Const, I64: 0},
+						&ir.Name{Raw: "n", Var: n},
+						&ir.Name{Raw: "n", Var: n},
+					},
+				}}},
+			}},
+		},
+		&ir.Unreachable{},
+	}}
+	g.replaceBody(name, []*ir.Var{data, n}, []ir.Type{sliceTy}, body)
+}
+
+// fillReflectBytesFromSlice builds runtime.ReflectBytesFromSlice(data):
+// cast the []byte data word to $go.slice.i8.
+func (g *gen) fillReflectBytesFromSlice() {
+	name := "runtime.ReflectBytesFromSlice"
+	f := g.mod.LookupFunc(name)
+	if f == nil || !emptyBody(f) {
+		return
+	}
+	g.mod.InternType(&ir.TypeDef{Name: "$go.bytes", Kind: ir.TypeArray, Elem: ir.TypeI8, ElemMut: true})
+	g.mod.InternType(&ir.TypeDef{
+		Name:  "$go.slice.i8",
+		Kind:  ir.TypeStruct,
+		Super: "$go.object",
+		Fields: []ir.Field{
+			{Name: "data", Type: &ir.Ref{Named: "$go.bytes"}, Mut: true},
+			{Name: "off", Type: ir.TypeI32, Mut: true},
+			{Name: "len", Type: ir.TypeI32, Mut: true},
+			{Name: "cap", Type: ir.TypeI32, Mut: true},
+		},
+	})
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	sliceTy := &ir.Ref{Null: true, Named: "$go.slice.i8"}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+				&ir.Instr{Op: ir.OpRefNull, Type: sliceTy},
+			}}}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{&ir.Instr{
+				Op: ir.OpRefCast, Type: sliceTy, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+			}}}}},
+		},
+		&ir.Unreachable{},
+	}}
+	g.replaceBody(name, []*ir.Var{data}, []ir.Type{sliceTy}, body)
+}
+
 // fillReflectMakeSlice builds runtime.ReflectMakeSlice(t, len, cap) for slice
 // types present in the closed universe.
 func (g *gen) fillReflectMakeSlice() {

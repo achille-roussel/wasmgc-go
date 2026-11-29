@@ -52,6 +52,9 @@ func ReflectCallGetField(extra unsafe.Pointer, data unsafe.Pointer, i int) unsaf
 // ReflectCallSetField calls $go.extra.struct.setField(data, i, v).
 func ReflectCallSetField(extra unsafe.Pointer, data unsafe.Pointer, i int, v unsafe.Pointer)
 
+// ReflectCallAddrField calls $go.extra.struct.addrField(data, i) → fat/*T ptr.
+func ReflectCallAddrField(extra unsafe.Pointer, data unsafe.Pointer, i int) unsafe.Pointer
+
 // ReflectCallIndex calls $go.extra.slice.index(data, i) → anyref.
 func ReflectCallIndex(extra unsafe.Pointer, data unsafe.Pointer, i int) unsafe.Pointer
 
@@ -60,6 +63,12 @@ func ReflectCallSetIndex(extra unsafe.Pointer, data unsafe.Pointer, i int, v uns
 
 // ReflectCallLen calls $go.extra.slice.len(data) → i32.
 func ReflectCallLen(extra unsafe.Pointer, data unsafe.Pointer) int
+
+// ReflectCallCap calls $go.extra.slice.cap(data) → i32 (slices; arrays use Len).
+func ReflectCallCap(extra unsafe.Pointer, data unsafe.Pointer) int
+
+// ReflectCallSetLen calls $go.extra.slice.setLen(data, n) for addressable slices.
+func ReflectCallSetLen(extra unsafe.Pointer, data unsafe.Pointer, n int)
 
 // ReflectArrayLen returns the fixed length stored on $go.extra.slice.n
 // (arrays only; 0 for slices). Body-less: desc fills the IR.
@@ -175,6 +184,9 @@ func ReflectStructFieldName(extra unsafe.Pointer, i int) string
 // ReflectStructFieldTag calls extra.fieldTag(i) → (*types.Struct).Tag(i).
 func ReflectStructFieldTag(extra unsafe.Pointer, i int) string
 
+// ReflectStructFieldAnonymous returns 1 when field i is embedded (anonBits).
+func ReflectStructFieldAnonymous(extra unsafe.Pointer, i int) int
+
 // ReflectSliceElem reads $go.extra.slice.elem.
 func ReflectSliceElem(extra unsafe.Pointer) *Rtype
 
@@ -215,6 +227,16 @@ func ReflectNew(t *Rtype) unsafe.Pointer
 // ReflectMakeSlice allocates a slice header for typ with the given len/cap.
 // Body-less: desc fills an id→make.slice table.
 func ReflectMakeSlice(t *Rtype, len, cap int) unsafe.Pointer
+
+// ReflectBytesFromArray returns a []byte whose backing store is the $go.bytes
+// array at data (len=cap=n). Mutations write through to the array — required
+// for reflect.Value.Bytes on addressable [N]byte (json v2 binary unmarshal).
+// Body-less: desc fills the IR.
+func ReflectBytesFromArray(data unsafe.Pointer, n int) []byte
+
+// ReflectBytesFromSlice reinterprets a []byte data word as a Go []byte (alias).
+// Body-less: desc fills (ref.cast to $go.slice.i8).
+func ReflectBytesFromSlice(data unsafe.Pointer) []byte
 
 // ReflectSetBoxI32 writes v into a $go.box.i32 data word (New().Elem() scalars).
 func ReflectSetBoxI32(data unsafe.Pointer, v int32)

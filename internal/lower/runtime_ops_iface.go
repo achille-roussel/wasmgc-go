@@ -625,8 +625,13 @@ func (rt *runtimeLower) assertIfaceTest(ifaceV *ir.Var, typeKey string) testResu
 func (rt *runtimeLower) unboxTo(dst ir.Type, data ir.Expr) ([]ir.Stmt, ir.Expr) {
 	// Ref types: cast any → dst
 	if r, ok := dst.(*ir.Ref); ok {
+		if strings.HasPrefix(r.Named, "$go.ptr.") {
+			// *scalar iface data may be $go.box.* (reflect.New) or $go.ptr.*
+			// (ValueOf(&x)). Normalize boxes to fat pointers.
+			return rt.unboxPtrFromBoxOrFat(r, data)
+		}
 		if r.Named == "$go.string" || strings.HasPrefix(r.Named, "$go.struct.") ||
-			strings.HasPrefix(r.Named, "$go.ptr.") || strings.HasPrefix(r.Named, "$go.slice.") ||
+			strings.HasPrefix(r.Named, "$go.slice.") ||
 			r.Named == "$go.iface" || r.Heap == ir.HeapAny {
 			return nil, &ir.Instr{Op: ir.OpRefCast, Type: dst, Args: []ir.Expr{data}}
 		}
@@ -647,6 +652,72 @@ func (rt *runtimeLower) unboxTo(dst ir.Type, data ir.Expr) ([]ir.Stmt, ir.Expr) 
 		cast := &ir.Instr{Op: ir.OpRefCast, Type: &ir.Ref{Named: "$go.box.i32"}, Args: []ir.Expr{data}}
 		return nil, &ir.Instr{Op: ir.OpStructGet, Type: &ir.Ref{Named: "$go.box.i32"}, Field: "v", Args: []ir.Expr{cast}}
 	}
+}
+
+// unboxPtrFromBoxOrFat turns iface data into dst ($go.ptr.*). New(T) packs
+// $go.box.*; ValueOf(&x) packs fat pointers — accept both.
+func (rt *runtimeLower) unboxPtrFromBoxOrFat(dst *ir.Ref, data ir.Expr) ([]ir.Stmt, ir.Expr) {
+	kind := strings.TrimPrefix(dst.Named, "$go.ptr.")
+	boxForKind := func(k string) string {
+		switch k {
+		case "i32":
+			return "$go.box.i32"
+		case "i64":
+			return "$go.box.i64"
+		case "f32":
+			return "$go.box.f32"
+		case "f64":
+			return "$go.box.f64"
+		case "ref":
+			return "$go.box.string"
+		}
+		return ""
+	}
+	var tryBoxes []string
+	if b := boxForKind(kind); b != "" && rt.mod.LookupType(b) != nil {
+		tryBoxes = append(tryBoxes, b)
+	}
+	if kind == "ref" && rt.mod.LookupType("$go.box.ref") != nil {
+		tryBoxes = append(tryBoxes, "$go.box.ref")
+	}
+	if len(tryBoxes) == 0 {
+		return nil, &ir.Instr{Op: ir.OpRefCast, Type: dst, Args: []ir.Expr{data}}
+	}
+
+	rt.ensureFatPtr(kind)
+	outTy := &ir.Ref{Null: true, Named: dst.Named}
+	out := rt.newVar("up", outTy)
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	stmts := []ir.Stmt{&ir.VarDef{Var: out}}
+
+	mkFat := func(boxName string) ir.Expr {
+		boxTy := &ir.Ref{Named: boxName}
+		classG := rt.classGlobal(boxName, "v", kind)
+		boxed := &ir.Instr{Op: ir.OpRefCast, Type: boxTy, Args: []ir.Expr{data}}
+		return &ir.Instr{
+			Op:   ir.OpStructNew,
+			Type: outTy,
+			Args: []ir.Expr{
+				&ir.Instr{Op: ir.OpGlobalGet, Global: classG},
+				&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{boxed}},
+				&ir.Const{Op: ir.OpI32Const, I64: 0},
+			},
+		}
+	}
+
+	castPtr := &ir.Instr{Op: ir.OpRefCast, Type: outTy, Args: []ir.Expr{data}}
+	var chain ir.Region = &ir.Seq{Stmts: []ir.Stmt{assignV(out, castPtr)}}
+	for _, boxName := range tryBoxes {
+		boxTy := &ir.Ref{Named: boxName}
+		then := &ir.Seq{Stmts: []ir.Stmt{assignV(out, mkFat(boxName))}}
+		chain = &ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefTest, Type: boxTy, Args: []ir.Expr{data}},
+			Then: then,
+			Else: chain,
+		}
+	}
+	stmts = append(stmts, chain)
+	return stmts, useV(out)
 }
 
 func zeroIR(t ir.Type) (ir.Expr, error) {

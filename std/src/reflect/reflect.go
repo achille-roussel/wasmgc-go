@@ -396,6 +396,21 @@ func (v Value) Elem() Value {
 		// $go.ptr.ref (cell holds $go.complex*). Structs/arrays use the object
 		// ref itself as *T. Pointer too: ValueOf(&errP).Elem() for var errP *T
 		// must load through the fat pointer (errors.As).
+		if v.flag&flagFatPtr != 0 {
+			switch elem.Kind() {
+			case Map, Slice, Interface, Chan, Func, Pointer, Complex64, Complex128:
+				// Keep the addressable *T / *map slot so Set updates the var.
+				fl |= flagFatPtr
+				return Value{typ: elem, data: v.data, flag: fl}
+			}
+			// **T → *T (flagFatPtr) → T: load the *T from the slot, then
+			// present its pointee (UnmarshalPtrPtr / string-option PointerC).
+			ptr := runtime.ReflectFatPtrGet(v.data)
+			if ptr == nil {
+				return Value{}
+			}
+			return Value{typ: elem, data: ptr, flag: fl}
+		}
 		switch elem.Kind() {
 		case Map, Slice, Interface, Chan, Func, Pointer, Complex64, Complex128:
 			fl |= flagFatPtr
@@ -461,7 +476,20 @@ func (v Value) Len() int {
 	panic("reflect: call of Len on " + v.Kind().String())
 }
 
-func (v Value) Cap() int { return v.Len() }
+func (v Value) Cap() int {
+	switch v.Kind() {
+	case Array:
+		return v.Len()
+	case Slice:
+		if v.IsNil() {
+			return 0
+		}
+		return runtime.ReflectCallCap(runtime.ReflectExtra(v.typ.rt), v.dataWord())
+	case Chan:
+		return 0
+	}
+	panic("reflect: call of Cap on " + v.Kind().String())
+}
 
 func (v Value) Index(i int) Value {
 	switch v.Kind() {
@@ -566,11 +594,25 @@ func (v Value) String() string {
 
 func (v Value) Bytes() []byte {
 	switch v.Kind() {
-	case Slice, Array:
+	case Slice:
+		if v.Type().Elem().Kind() != Uint8 {
+			panic("reflect: Bytes of non-byte slice/array")
+		}
+		if v.IsNil() {
+			return nil
+		}
+		// Alias the underlying $go.slice.i8 so mutations write through.
+		return runtime.ReflectBytesFromSlice(v.dataWord())
+	case Array:
 		if v.Type().Elem().Kind() != Uint8 {
 			panic("reflect: Bytes of non-byte slice/array")
 		}
 		n := v.Len()
+		if v.CanAddr() {
+			// Addressable [N]byte must share storage (json v2 base64 unmarshal
+			// does copy(dst, b) into Bytes() then expects the array updated).
+			return runtime.ReflectBytesFromArray(v.dataWord(), n)
+		}
 		b := make([]byte, n)
 		for i := 0; i < n; i++ {
 			b[i] = byte(v.Index(i).Uint())
@@ -592,14 +634,31 @@ func (v Value) Addr() Value {
 	// Keep the storage pointer, not the loaded value. dataWord() deref's
 	// fat pointers / unboxes boxes — that made Interface() on Addr() pass a
 	// scalar box as *T data and broke TypeAssert[Marshaler](va.Addr())
-	// (json EncodeBytekind). Field/index slots still re-fetch via dataWord.
+	// (json EncodeBytekind).
 	data := v.data
 	switch {
 	case v.flag&flagFatPtr != 0:
 		data = v.data
 	case v.flag&flagRefBox != 0:
 		data = v.data
-	case v.flag&(flagField|flagIndex) != 0:
+	case v.flag&flagField != 0 && v.baseTyp != nil && v.baseTyp.rt != nil:
+		// Scalar/string fields: getField returns the value; Addr must yield a
+		// fat pointer so Interface().(*T) / Unmarshaler methods can write back
+		// (json Number in struct fields). Do not set flagFatPtr: that flag means
+		// "data is a fat ptr to a slot of this Value's type" (Elem of &p), so
+		// dataWord/Interface would FatPtrGet and pack the scalar as *T.
+		// Here data IS the *T (same shape as ValueOf(&local)), matching New's
+		// *scalar Interface path once type-assert wraps box|fat-ptr.
+		switch v.Kind() {
+		case Bool, Int, Int8, Int16, Int32, Int64,
+			Uint, Uint8, Uint16, Uint32, Uint64, Uintptr,
+			Float32, Float64, Complex64, Complex128, String:
+			data = runtime.ReflectCallAddrField(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot)
+			return Value{typ: asRtype(pt), data: data}
+		default:
+			data = v.dataWord()
+		}
+	case v.flag&flagIndex != 0:
 		data = v.dataWord()
 	}
 	return Value{typ: asRtype(pt), data: data}
@@ -669,6 +728,11 @@ func (v Value) MapIndex(key Value) Value {
 	}
 	extra := runtime.ReflectExtra(v.typ.rt)
 	et := wrap(runtime.ReflectMapElem(extra))
+	// Interface elems store the $go.iface itself (not ReflectData unwrap) so
+	// Elem/DeepEqual see Kind Interface — MapRange must match.
+	if et.Kind() == Interface {
+		return Value{typ: et, data: runtime.ReflectPackAny(val)}
+	}
 	return Value{typ: et, data: runtime.ReflectData(val)}
 }
 
@@ -786,7 +850,15 @@ func (v Value) setSlot(boxed unsafe.Pointer) {
 	case Map, Slice, Pointer, Interface, Chan, Func:
 		// Composites without a box: Set through flagField/flagIndex parents.
 	case Array:
-		// Whole array Set from New().Elem() is not yet wired.
+		// Whole addressable array from New().Elem(): copy elements into the
+		// existing Wasm array (identity is the *T / array ref itself).
+		// json v2 newAddressableValue relies on this for non-addressable
+		// [N]T / [N]byte values passed to Marshal.
+		src := Value{typ: v.typ, data: boxed}
+		n := v.Len()
+		for i := 0; i < n; i++ {
+			v.Index(i).Set(src.Index(i))
+		}
 	}
 }
 
@@ -882,9 +954,45 @@ func (v Value) SetString(x string) {
 	var i any = x
 	v.setSlot(runtime.ReflectData(i))
 }
-func (v Value) SetBytes(x []byte)           {}
-func (v Value) SetCap(n int)                {}
-func (v Value) SetLen(n int)                {}
+func (v Value) SetBytes(x []byte) {
+	v.mustBeSettable()
+	switch v.Kind() {
+	case Slice:
+		if v.Type().Elem().Kind() != Uint8 {
+			panic("reflect: SetBytes of non-byte slice")
+		}
+		var i any = x
+		v.setSlot(runtime.ReflectData(i))
+	case Array:
+		if v.Type().Elem().Kind() != Uint8 {
+			panic("reflect: SetBytes of non-byte array")
+		}
+		n := v.Len()
+		m := len(x)
+		if m > n {
+			m = n
+		}
+		for i := 0; i < m; i++ {
+			v.Index(i).SetUint(uint64(x[i]))
+		}
+		for i := m; i < n; i++ {
+			v.Index(i).SetUint(0)
+		}
+	default:
+		panic("reflect: SetBytes of non-byte slice/array")
+	}
+}
+func (v Value) SetCap(n int) {}
+func (v Value) SetLen(n int) {
+	v.mustBeSettable()
+	if v.Kind() != Slice {
+		panic("reflect: call of SetLen on " + v.Kind().String())
+	}
+	if n < 0 || n > v.Cap() {
+		panic("reflect: reflect.Value.SetLen of " + v.Type().String() + " with out-of-bound length")
+	}
+	runtime.ReflectCallSetLen(runtime.ReflectExtra(v.typ.rt), v.dataWord(), n)
+}
 func (v Value) SetPointer(x unsafe.Pointer) {}
 func (v Value) CanComplex() bool {
 	k := v.Kind()
@@ -1146,7 +1254,32 @@ func (v Value) SetMapIndex(key, elem Value) {
 	runtime.ReflectMapAssign(v.dataWord(), key.Interface(), elem.Interface())
 }
 
-func (v Value) Grow(n int)   {}
+func (v Value) Grow(n int) {
+	v.mustBeSettable()
+	if v.Kind() != Slice {
+		panic("reflect: call of Grow on " + v.Kind().String())
+	}
+	if n < 0 {
+		panic("reflect: reflect.Value.Grow with negative length")
+	}
+	oldLen := v.Len()
+	oldCap := v.Cap()
+	if n <= oldCap-oldLen {
+		return
+	}
+	// Match upstream growth: at least double, enough for oldLen+n.
+	need := oldLen + n
+	newCap := oldCap * 2
+	if newCap < need {
+		newCap = need
+	}
+	if newCap < 4 {
+		newCap = 4
+	}
+	ns := MakeSlice(v.Type(), oldLen, newCap)
+	Copy(ns, Value{typ: v.typ, data: v.dataWord()})
+	v.setSlot(ns.dataWord())
+}
 func (v Value) Clear() {
 	if v.Kind() == Map {
 		runtime.ReflectMapClear(v.dataWord())
@@ -1225,8 +1358,34 @@ func (it *MapIter) Next() bool {
 	return it.i < len(it.keys)
 }
 
-func (it *MapIter) Key() Value   { return ValueOf(it.keys[it.i]) }
-func (it *MapIter) Value() Value { return ValueOf(it.vals[it.i]) }
+func (it *MapIter) Key() Value {
+	return mapIterBox(it.kt, it.keys[it.i])
+}
+func (it *MapIter) Value() Value {
+	return mapIterBox(it.vt, it.vals[it.i])
+}
+
+// mapIterBox rebuilds a reflect.Value for a map key/elem typed as typ from an
+// any snapshot (ReflectMapPairs). PackAny on a []any element can yield a
+// shape that ReflectIfaceFromData treats as nil; re-box via ReflectIface from
+// the concrete ValueOf, matching MapIndex's Interface/Elem behavior.
+func mapIterBox(typ *rtype, x any) Value {
+	if typ == nil {
+		return ValueOf(x)
+	}
+	if Kind(typ.kind) == Interface {
+		if x == nil {
+			return Value{typ: typ, data: nil}
+		}
+		cv := ValueOf(x)
+		if !cv.IsValid() || cv.typ == nil || cv.typ.rt == nil {
+			return Value{typ: typ, data: runtime.ReflectPackAny(x)}
+		}
+		iface := runtime.ReflectIface(cv.typ.rt, cv.dataWord())
+		return Value{typ: typ, data: runtime.ReflectPackAny(iface)}
+	}
+	return Value{typ: typ, data: runtime.ReflectData(x)}
+}
 
 // SetIterKey assigns to v the key of iter's current map entry.
 // Equivalent to v.Set(iter.Key()) for the wasmgc MapIter snapshot.
@@ -1385,7 +1544,27 @@ func Append(s Value, x ...Value) Value {
 	}
 	return out
 }
-func Copy(dst, src Value) int { return 0 }
+func Copy(dst, src Value) int {
+	dk, sk := dst.Kind(), src.Kind()
+	if dk != Slice && dk != Array {
+		panic("reflect: Copy into non-slice/array")
+	}
+	if sk != Slice && sk != Array && sk != String {
+		panic("reflect: Copy from non-slice/array/string")
+	}
+	n := dst.Len()
+	if sn := src.Len(); sn < n {
+		n = sn
+	}
+	for i := 0; i < n; i++ {
+		if sk == String {
+			dst.Index(i).SetUint(uint64(src.Index(i).Uint()))
+		} else {
+			dst.Index(i).Set(src.Index(i))
+		}
+	}
+	return n
+}
 
 // DeepEqual reports whether a and b are deeply equal.
 // Enough for stdlib tests: basics, arrays, slices, maps, structs, pointers,
@@ -1480,9 +1659,13 @@ func deepValueEqual(v1, v2 Value, depth int) bool {
 		}
 		it := v1.MapRange()
 		for it.Next() {
-			k, val1 := it.Key(), it.Value()
+			k := it.Key()
+			// Prefer MapIndex over it.Value(): MapIter snapshots via []any can
+			// PackAny to a shape Elem/Interface treats as nil, while MapIndex
+			// (ReflectMapAccess) boxes interface elems correctly.
+			val1 := v1.MapIndex(k)
 			val2 := v2.MapIndex(k)
-			if !val2.IsValid() || !deepValueEqual(val1, val2, depth+1) {
+			if !val1.IsValid() || !val2.IsValid() || !deepValueEqual(val1, val2, depth+1) {
 				return false
 			}
 		}
@@ -1563,6 +1746,13 @@ func (t *rtype) Name() string {
 	}
 	if t.rt != nil {
 		n := runtime.ReflectTypeName(t.rt)
+		// Type literals (*T, []T, map[K]V, chan T, func(...), interface{...})
+		// are unnamed — Name() must be "". gc uses this (json v2 indirectType
+		// only unwraps pointers with Name()==""). Defined types keep
+		// "pkg.MyPtr" / "pkg.MySlice" display without a * / [ prefix.
+		if isTypeLiteralDisplay(n) {
+			return ""
+		}
 		// Display names are "pkg.Type" (or "encoding/json.Decoder"); Name is the
 		// final identifier. Unnamed types have an empty display name.
 		if i := lastDot(n); i >= 0 {
@@ -1581,6 +1771,19 @@ func (t *rtype) Name() string {
 		return t.Kind().String()
 	}
 	return ""
+}
+
+// isTypeLiteralDisplay reports String()-style names for unnamed type literals.
+func isTypeLiteralDisplay(n string) bool {
+	if n == "" {
+		return false
+	}
+	switch n[0] {
+	case '*', '[':
+		return true
+	}
+	return len(n) >= 4 && (n[:4] == "map[" || n[:4] == "chan" || n[:4] == "func") ||
+		(len(n) >= 9 && n[:9] == "interface")
 }
 
 func (t *rtype) PkgPath() string {
@@ -1710,10 +1913,11 @@ func (t *rtype) Field(i int) StructField {
 	}
 	extra := runtime.ReflectExtra(t.rt)
 	f := StructField{
-		Name:  runtime.ReflectStructFieldName(extra, i),
-		Type:  wrap(runtime.ReflectStructFieldType(extra, i)),
-		Tag:   StructTag(runtime.ReflectStructFieldTag(extra, i)),
-		Index: []int{i},
+		Name:      runtime.ReflectStructFieldName(extra, i),
+		Type:      wrap(runtime.ReflectStructFieldType(extra, i)),
+		Tag:       StructTag(runtime.ReflectStructFieldTag(extra, i)),
+		Index:     []int{i},
+		Anonymous: runtime.ReflectStructFieldAnonymous(extra, i) != 0,
 	}
 	typeKey := ""
 	if t.rt != nil {
@@ -1724,21 +1928,6 @@ func (t *rtype) Field(i int) StructField {
 		if i := lastDot(typeKey); i >= 0 {
 			f.PkgPath = typeKey[:i]
 		}
-	}
-	// Anonymous fields are named after their type (or the pointed-to type
-	// for *T embeddings). Match without a separate rtype flag (bug177).
-	// Type.Name may be package-qualified ("main.S1"); field Name is bare.
-	if f.Type != nil && f.Name != "" {
-		tn := f.Type.Name()
-		if tn == "" && f.Type.Kind() == Ptr {
-			if e := f.Type.Elem(); e != nil {
-				tn = e.Name()
-			}
-		}
-		if i := lastDot(tn); i >= 0 {
-			tn = tn[i+1:]
-		}
-		f.Anonymous = tn != "" && f.Name == tn
 	}
 	return f
 }

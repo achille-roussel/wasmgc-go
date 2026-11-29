@@ -24,6 +24,14 @@ func (g *gen) ensureExtraShapes() {
 		Kind:   ir.TypeFunc,
 		Params: []ir.Type{anyT, ir.TypeI32, anyT},
 	})
+	if g.needsAddrField() {
+		g.mod.InternType(&ir.TypeDef{
+			Name:    "$go.fn.addrField",
+			Kind:    ir.TypeFunc,
+			Params:  []ir.Type{anyT, ir.TypeI32},
+			Results: []ir.Type{anyT},
+		})
+	}
 	g.mod.InternType(&ir.TypeDef{
 		Name:    "$go.fn.index",
 		Kind:    ir.TypeFunc,
@@ -41,6 +49,16 @@ func (g *gen) ensureExtraShapes() {
 		Params:  []ir.Type{anyT},
 		Results: []ir.Type{ir.TypeI32},
 	})
+	// Cap shares $go.fn.len's signature (any)→i32 so arrays can reuse lenFn.
+	// setLen / slice.cap+setLen only when Cap/SetLen are live — keeps
+	// println's type section at the 1394 golden (no ReflectCallCap).
+	if g.needsSliceCapSetLen() {
+		g.mod.InternType(&ir.TypeDef{
+			Name:   "$go.fn.setLen",
+			Kind:   ir.TypeFunc,
+			Params: []ir.Type{anyT, ir.TypeI32},
+		})
+	}
 	g.mod.InternType(&ir.TypeDef{
 		Name:    "$go.fn.fieldType",
 		Kind:    ir.TypeFunc,
@@ -59,16 +77,39 @@ func (g *gen) ensureExtraShapes() {
 		Params:  []ir.Type{ir.TypeI32},
 		Results: []ir.Type{&ir.Ref{Named: "$go.string"}},
 	})
+	// anonBits: bit i set ⇒ field i is embedded (go/types Var.Embedded).
+	// Only when ReflectStructFieldAnonymous is live (json AnonymousFields);
+	// omitting the i32 keeps println / empty_main type sections small.
 	structExtraFields := []ir.Field{
 		{Name: "numField", Type: ir.TypeI32},
-		{Name: "getField", Type: &ir.Ref{Named: "$go.fn.getField"}},
-		{Name: "setField", Type: &ir.Ref{Named: "$go.fn.setField"}},
-		{Name: "fieldType", Type: &ir.Ref{Named: "$go.fn.fieldType"}},
-		{Name: "fieldName", Type: &ir.Ref{Named: "$go.fn.fieldName"}},
-		{Name: "fieldTag", Type: &ir.Ref{Named: "$go.fn.fieldTag"}},
 	}
+	if g.needsAnonBits() {
+		structExtraFields = append(structExtraFields, ir.Field{Name: "anonBits", Type: ir.TypeI32})
+	}
+	structExtraFields = append(structExtraFields,
+		ir.Field{Name: "getField", Type: &ir.Ref{Named: "$go.fn.getField"}},
+		ir.Field{Name: "setField", Type: &ir.Ref{Named: "$go.fn.setField"}},
+	)
+	// addrField only when Value.Addr / ReflectCallAddrField is live — keeps
+	// fmt float under budget (one ref.func per struct type otherwise).
+	if g.needsAddrField() {
+		structExtraFields = append(structExtraFields, ir.Field{
+			Name: "addrField", Type: &ir.Ref{Named: "$go.fn.addrField"},
+		})
+	}
+	structExtraFields = append(structExtraFields,
+		ir.Field{Name: "fieldType", Type: &ir.Ref{Named: "$go.fn.fieldType"}},
+		ir.Field{Name: "fieldName", Type: &ir.Ref{Named: "$go.fn.fieldName"}},
+		ir.Field{Name: "fieldTag", Type: &ir.Ref{Named: "$go.fn.fieldTag"}},
+	)
+	// Freeze shape once interned: Populate runs twice, and callsFunc can flip
+	// after wrappers/helpers grow reachability. Rewriting Fields then left
+	// already-emitted struct.new args short → wasm validate
+	// "struct.new[0] expected type i32, found ref.null".
 	if td := g.mod.LookupType("$go.extra.struct"); td != nil {
-		td.Fields = structExtraFields
+		if len(td.Fields) == 0 {
+			td.Fields = structExtraFields
+		}
 	} else {
 		g.mod.InternType(&ir.TypeDef{
 			Name: "$go.extra.struct", Kind: ir.TypeStruct, Super: "$go.object",
@@ -80,12 +121,22 @@ func (g *gen) ensureExtraShapes() {
 		{Name: "index", Type: &ir.Ref{Named: "$go.fn.index"}},
 		{Name: "setIndex", Type: &ir.Ref{Named: "$go.fn.setIndex"}},
 		{Name: "len", Type: &ir.Ref{Named: "$go.fn.len"}},
+	}
+	if g.needsSliceCapSetLen() {
+		sliceExtraFields = append(sliceExtraFields,
+			ir.Field{Name: "cap", Type: &ir.Ref{Named: "$go.fn.len"}}, // same sig as len
+			ir.Field{Name: "setLen", Type: &ir.Ref{Named: "$go.fn.setLen"}},
+		)
+	}
+	sliceExtraFields = append(sliceExtraFields,
 		// Fixed length for KindArray (0 for slices). Used by reflect.Type.Len
 		// / Type.String so fmt %#v can print [N]T instead of bare "array".
-		{Name: "n", Type: ir.TypeI32},
-	}
+		ir.Field{Name: "n", Type: ir.TypeI32},
+	)
 	if td := g.mod.LookupType("$go.extra.slice"); td != nil {
-		td.Fields = sliceExtraFields
+		if len(td.Fields) == 0 {
+			td.Fields = sliceExtraFields
+		}
 	} else {
 		g.mod.InternType(&ir.TypeDef{
 			Name: "$go.extra.slice", Kind: ir.TypeStruct, Super: "$go.object",
@@ -364,29 +415,127 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 	ftFn := g.emitFieldTypeFunc(tr, fields)
 	fnFn := g.emitFieldNameFunc(tr, fields)
 	tagFn := g.emitFieldTagFunc(tr, st, fields)
+	// Structs with no tags share one empty stub — fmt float/hello never set
+	// struct tags, and per-type empty chains were pure size.
+	if !structHasTags(st, fields) {
+		tagFn = g.sharedEmptyFieldTagStub()
+	}
+	// Match frozen $go.extra.struct fields (not live needs*) so args stay
+	// aligned with the type section across Populate passes.
+	exTd := g.mod.LookupType("$go.extra.struct")
+	args := []ir.Expr{
+		&ir.Const{Op: ir.OpI32Const, I64: int64(len(fields))},
+	}
+	if extraHasField(exTd, "anonBits") {
+		var anonBits int64
+		for i, f := range fields {
+			if i < 32 && f.Embedded() {
+				anonBits |= 1 << uint(i)
+			}
+		}
+		args = append(args, &ir.Const{Op: ir.OpI32Const, I64: anonBits})
+	}
+	args = append(args,
+		&ir.Instr{Op: ir.OpRefFunc, Func: getFn},
+		&ir.Instr{Op: ir.OpRefFunc, Func: setFn},
+	)
+	if extraHasField(exTd, "addrField") {
+		addrFn := g.sharedAddrFieldStub()
+		if g.callsFunc("runtime.ReflectCallAddrField") {
+			addrFn = g.emitAddrFieldFunc(tr, st, wasmName)
+		}
+		args = append(args, &ir.Instr{Op: ir.OpRefFunc, Func: addrFn})
+	}
+	args = append(args,
+		&ir.Instr{Op: ir.OpRefFunc, Func: ftFn},
+		&ir.Instr{Op: ir.OpRefFunc, Func: fnFn},
+		&ir.Instr{Op: ir.OpRefFunc, Func: tagFn},
+	)
 	return &ir.Instr{
 		Op:   ir.OpStructNew,
 		Type: &ir.Ref{Named: "$go.extra.struct"},
-		Args: []ir.Expr{
-			&ir.Const{Op: ir.OpI32Const, I64: int64(len(fields))},
-			&ir.Instr{Op: ir.OpRefFunc, Func: getFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: setFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: ftFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: fnFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: tagFn},
-		},
+		Args: args,
 	}
+}
+
+func extraHasField(td *ir.TypeDef, name string) bool {
+	if td == nil {
+		return false
+	}
+	for _, f := range td.Fields {
+		if f.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *gen) needsPerTypeSetField() bool {
 	return g.callsFunc("runtime.ReflectCallSetField")
 }
 
+func (g *gen) needsAddrField() bool {
+	return g.callsFunc("runtime.ReflectCallAddrField") || g.callsFunc("reflect.Value.Addr")
+}
+
+// needsAnonBits reports whether $go.extra.struct.anonBits is required.
+// Use LookupFunc (EnsureReflect linkage), not callsFunc: Field always calls
+// ReflectStructFieldAnonymous once reflect is linked, but Field may not be
+// reachable until a later Populate pass — callsFunc flipping rewrote the
+// type shape after struct.new args were already emitted.
+func (g *gen) needsAnonBits() bool {
+	return g.mod.LookupFunc("runtime.ReflectStructFieldAnonymous") != nil
+}
+
+// needsSliceCapSetLen reports whether $go.extra.slice.cap/setLen (and
+// $go.fn.setLen) are required. fmt hello/float / println never call Cap or
+// SetLen — omitting the fields recovers the println 1394 golden.
+func (g *gen) needsSliceCapSetLen() bool {
+	return g.callsFunc("runtime.ReflectCallCap") || g.callsFunc("runtime.ReflectCallSetLen")
+}
+
+func structHasTags(st *types.Struct, fields []*types.Var) bool {
+	if st == nil {
+		return false
+	}
+	for i := 0; i < len(fields) && i < st.NumFields(); i++ {
+		if st.Tag(i) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *gen) sharedEmptyFieldTagStub() string {
+	const name = "$go.fieldTag.empty"
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	strTy := &ir.Ref{Named: "$go.string"}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:    name,
+		Params:  []*ir.Var{idx},
+		Results: []ir.Type{strTy},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}},
+		}},
+	})
+	return name
+}
+
 // callsFunc reports whether a function reachable from main.run / init calls name.
 // EnsureReflect links all Reflect* decls; an uncalled Value.Set body still
 // mentions ReflectCallSetField, so presence/any-body is not enough for size.
 func (g *gen) callsFunc(name string) bool {
+	if g.callsFuncCache == nil {
+		g.callsFuncCache = map[string]bool{}
+	}
+	if v, ok := g.callsFuncCache[name]; ok {
+		return v
+	}
 	live := g.reachableFuncs()
+	found := false
 	for fn := range live {
 		if fn == name {
 			continue
@@ -395,7 +544,6 @@ func (g *gen) callsFunc(name string) bool {
 		if f == nil || f.Body == nil {
 			continue
 		}
-		found := false
 		walkRegion(f.Body, func(e ir.Expr) {
 			in, ok := e.(*ir.Instr)
 			if ok && in.Op == ir.OpCall && in.Func == name {
@@ -403,13 +551,17 @@ func (g *gen) callsFunc(name string) bool {
 			}
 		})
 		if found {
-			return true
+			break
 		}
 	}
-	return false
+	g.callsFuncCache[name] = found
+	return found
 }
 
 func (g *gen) reachableFuncs() map[string]bool {
+	if g.reachableCache != nil {
+		return g.reachableCache
+	}
 	live := map[string]bool{}
 	var q []string
 	for _, seed := range []string{"main.run", "main.main", "runtime.init", "main.init"} {
@@ -460,6 +612,7 @@ func (g *gen) reachableFuncs() map[string]bool {
 			}
 		})
 	}
+	g.reachableCache = live
 	return live
 }
 
@@ -479,6 +632,145 @@ func (g *gen) sharedSetFieldStub() string {
 		Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
 	})
 	return name
+}
+
+func (g *gen) sharedAddrFieldStub() string {
+	const name = "$go.addrField.stub"
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name: name,
+		Params: []*ir.Var{
+			{Name: "data", Typ: anyT},
+			{Name: "i", Typ: ir.TypeI32},
+		},
+		Results: []ir.Type{anyT},
+		Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+			&ir.Instr{Op: ir.OpRefNull, Type: anyT},
+		}}}},
+	})
+	return name
+}
+
+// emitAddrFieldFunc returns a fat pointer (or object ptr) to field i so
+// reflect.Value.Addr().Interface().(*T) works for scalar/string fields
+// (json Number Unmarshal into struct fields).
+func (g *gen) emitAddrFieldFunc(tr *typeRec, st *types.Struct, wasmName string) string {
+	name := "$go.addrField." + sanitize(tr.key)
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	g.ensureStructWasmType(wasmName, st)
+	g.ensureFatPtrRefTypes()
+	g.ensureFatPtrScalarTypes()
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	sty := &ir.Ref{Named: wasmName}
+	sv := &ir.Var{Name: "s", Typ: sty}
+
+	var wasmSlot []int
+	wasmI := 0
+	for i := 0; i < st.NumFields(); i++ {
+		if isZeroSizeType(st.Field(i).Type()) {
+			wasmSlot = append(wasmSlot, -1)
+			continue
+		}
+		wasmSlot = append(wasmSlot, wasmI)
+		wasmI++
+	}
+	var wasmFields []ir.Field
+	if td := g.mod.LookupType(wasmName); td != nil {
+		wasmFields = td.Fields
+	}
+	nullRet := &ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpRefNull, Type: anyT}}}
+	var chain ir.Stmt = nullRet
+	for fi := st.NumFields() - 1; fi >= 0; fi-- {
+		f := st.Field(fi)
+		var then *ir.Seq
+		if wi := wasmSlot[fi]; wi < 0 {
+			then = &ir.Seq{Stmts: []ir.Stmt{nullRet}}
+		} else {
+			fname := f.Name()
+			if wi < len(wasmFields) {
+				fname = wasmFields[wi].Name
+			} else if fname == "_" {
+				fname = fmt.Sprintf("_%d", fi)
+			}
+			ft := f.Type()
+			// *Struct / *[N]T / map / slice / iface / chan / func: object or
+			// composite ref is already the pointer data (getField shape).
+			if isStruct(ft) || isArray(ft) {
+				get := &ir.Instr{Op: ir.OpStructGet, Type: sty, Field: fname, Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}}}
+				then = &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+					&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{get}},
+				}}}}
+			} else {
+				kind := descFatPtrKind(ft)
+				ptrTy := &ir.Ref{Named: "$go.ptr." + kind}
+				// OpAddr → RuntimeOps builds class + fat ptr to field.
+				addr := &ir.Instr{
+					Op:    ir.OpAddr,
+					Type:  ptrTy,
+					Field: fname,
+					Str:   wasmName,
+					Args:  []ir.Expr{&ir.Name{Raw: "s", Var: sv}},
+				}
+				then = &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+					&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{addr}},
+				}}}}
+			}
+		}
+		chain = &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+				&ir.Name{Raw: "i", Var: idx},
+				&ir.Const{Op: ir.OpI32Const, I64: int64(fi)},
+			}},
+			Then: then,
+			Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
+		}
+	}
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: sv},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "s", Var: sv}}, Rhs: &ir.Instr{
+			Op: ir.OpRefCast, Type: sty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+		}},
+		chain,
+		&ir.Unreachable{},
+	}}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name: name, Params: []*ir.Var{data, idx}, Results: []ir.Type{anyT},
+		Body: body,
+	})
+	return name
+}
+
+// descFatPtrKind mirrors lower.fatPtrKind for field Addr fat pointers.
+func descFatPtrKind(t types.Type) string {
+	t = types.Unalias(t)
+	if n, ok := t.(*types.Named); ok {
+		t = n.Underlying()
+	}
+	switch u := t.(type) {
+	case *types.Basic:
+		switch u.Kind() {
+		case types.Bool, types.Int, types.Int8, types.Int16, types.Int32,
+			types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uintptr:
+			return "i32"
+		case types.Int64, types.Uint64:
+			return "i64"
+		case types.Float32:
+			return "f32"
+		case types.Float64:
+			return "f64"
+		default:
+			return "ref" // string, unsafe.Pointer, …
+		}
+	default:
+		return "ref"
+	}
 }
 
 func (g *gen) structShape(tr *typeRec) (*types.Struct, string) {
@@ -826,16 +1118,35 @@ func (g *gen) emitSliceExtra(tr *typeRec) ir.Expr {
 			fixedN = a.Len()
 		}
 	}
+	args := []ir.Expr{
+		&ir.Instr{Op: ir.OpGlobalGet, Global: "$go.type." + elemKey},
+		&ir.Instr{Op: ir.OpRefFunc, Func: indexFn},
+		&ir.Instr{Op: ir.OpRefFunc, Func: setIdxFn},
+		&ir.Instr{Op: ir.OpRefFunc, Func: lenFn},
+	}
+	// Arrays: Cap == Len. Slices: real .cap only when ReflectCallCap is live
+	// (fmt hello/float never call Cap — avoid per-type $go.cap.* bloat).
+	// Match frozen $go.extra.slice fields across Populate passes.
+	slTd := g.mod.LookupType("$go.extra.slice")
+	if extraHasField(slTd, "cap") {
+		capFn := lenFn
+		if tr.kind != KindArray && g.callsFunc("runtime.ReflectCallCap") {
+			capFn = g.emitCapFunc(tr)
+		}
+		setLenFn := g.emitSetLenNop()
+		if tr.kind != KindArray && g.callsFunc("runtime.ReflectCallSetLen") {
+			setLenFn = g.emitSetLenFunc(tr)
+		}
+		args = append(args,
+			&ir.Instr{Op: ir.OpRefFunc, Func: capFn},
+			&ir.Instr{Op: ir.OpRefFunc, Func: setLenFn},
+		)
+	}
+	args = append(args, &ir.Const{Op: ir.OpI32Const, I64: fixedN})
 	return &ir.Instr{
 		Op:   ir.OpStructNew,
 		Type: &ir.Ref{Named: "$go.extra.slice"},
-		Args: []ir.Expr{
-			&ir.Instr{Op: ir.OpGlobalGet, Global: "$go.type." + elemKey},
-			&ir.Instr{Op: ir.OpRefFunc, Func: indexFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: setIdxFn},
-			&ir.Instr{Op: ir.OpRefFunc, Func: lenFn},
-			&ir.Const{Op: ir.OpI32Const, I64: fixedN},
-		},
+		Args: args,
 	}
 }
 
@@ -991,6 +1302,13 @@ func (g *gen) emitSetIndexFunc(tr *typeRec) string {
 	data := &ir.Var{Name: "data", Typ: anyT}
 	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
 	val := &ir.Var{Name: "v", Typ: anyT}
+
+	// Arrays are bare Wasm array refs — sliceElemIR intentionally returns
+	// empty for them; wire array.set here (json newAddressableValue / Unmarshal).
+	if tr.kind == KindArray {
+		return g.emitArraySetIndexFunc(tr, name, data, idx, val, anyT)
+	}
+
 	elemIR, sliceName := g.sliceElemIR(tr)
 	if sliceName == "" {
 		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
@@ -1004,10 +1322,7 @@ func (g *gen) emitSetIndexFunc(tr *typeRec) string {
 	sv := &ir.Var{Name: "s", Typ: sty}
 	var elemGo types.Type
 	if tr.goType != nil {
-		switch u := tr.goType.Underlying().(type) {
-		case *types.Slice:
-			elemGo = u.Elem()
-		case *types.Array:
+		if u, ok := tr.goType.Underlying().(*types.Slice); ok {
 			elemGo = u.Elem()
 		}
 	}
@@ -1036,6 +1351,71 @@ func (g *gen) emitSetIndexFunc(tr *typeRec) string {
 				},
 			}},
 			&ir.Return{},
+		}},
+	})
+	return name
+}
+
+func (g *gen) emitArraySetIndexFunc(tr *typeRec, name string, data, idx, val *ir.Var, anyT ir.Type) string {
+	arrName := g.arrayIRName(tr)
+	if arrName == "" {
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name: name, Params: []*ir.Var{data, idx, val},
+			Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
+		})
+		return name
+	}
+	aty := &ir.Ref{Named: arrName}
+	av := &ir.Var{Name: "a", Typ: aty}
+	var elemGo types.Type
+	var elemIR ir.Type
+	if tr.goType != nil {
+		if a, ok := tr.goType.Underlying().(*types.Array); ok {
+			elemGo = a.Elem()
+		}
+	}
+	// Storage width for unbox: i8/i16 arrays still take i32 values at array.set.
+	switch arrName {
+	case "$go.bytes", "$go.i16s":
+		elemIR = ir.TypeI32
+	default:
+		if elemGo != nil {
+			if t, err := mapTypeApprox(elemGo); err == nil {
+				elemIR = storageElemApprox(t)
+			}
+		}
+	}
+	var store ir.Expr = &ir.Name{Raw: "v", Var: val}
+	if elemGo != nil {
+		store = g.unboxAnyToField(elemGo, store, elemIR)
+	} else if elemIR != nil {
+		store = g.unboxAnyToField(nil, store, elemIR)
+	}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:   name,
+		Params: []*ir.Var{data, idx, val},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.VarDef{Var: av},
+			&ir.If{
+				Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
+				Else: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.Assign{Lhs: []ir.Dest{{Name: "a", Var: av}}, Rhs: &ir.Instr{
+						Op: ir.OpRefCast, Type: aty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+					}},
+					&ir.ExprStmt{X: &ir.Instr{
+						Op:   ir.OpArraySet,
+						Type: aty,
+						Args: []ir.Expr{
+							&ir.Name{Raw: "a", Var: av},
+							&ir.Name{Raw: "i", Var: idx},
+							store,
+						},
+					}},
+					&ir.Return{},
+				}},
+			},
+			&ir.Unreachable{},
 		}},
 	})
 	return name
@@ -1115,6 +1495,149 @@ func (g *gen) emitLenFunc(tr *typeRec) string {
 						Op: ir.OpStructGet, Type: sty, Field: "len",
 						Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}},
 					}}},
+				}},
+			},
+			&ir.Unreachable{},
+		}},
+	})
+	return name
+}
+
+func (g *gen) emitCapFunc(tr *typeRec) string {
+	name := "$go.cap." + sanitize(tr.key)
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	zero := &ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}}
+	// Arrays: Cap == Len == array.len (dedicated $go.cap.* so RefFunc type is $go.fn.cap).
+	if tr.kind == KindArray {
+		arrName := g.arrayIRName(tr)
+		if arrName == "" {
+			g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+				Name: name, Params: []*ir.Var{data}, Results: []ir.Type{ir.TypeI32},
+				Body: &ir.Seq{Stmts: []ir.Stmt{zero}},
+			})
+			return name
+		}
+		aty := &ir.Ref{Named: arrName}
+		av := &ir.Var{Name: "a", Typ: aty}
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name:    name,
+			Params:  []*ir.Var{data},
+			Results: []ir.Type{ir.TypeI32},
+			Body: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.VarDef{Var: av},
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{zero}},
+					Else: &ir.Seq{Stmts: []ir.Stmt{
+						&ir.Assign{Lhs: []ir.Dest{{Name: "a", Var: av}}, Rhs: &ir.Instr{
+							Op: ir.OpRefCast, Type: aty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+						}},
+						&ir.Return{Results: []ir.Expr{&ir.Instr{
+							Op: ir.OpArrayLen, Type: aty, Args: []ir.Expr{&ir.Name{Raw: "a", Var: av}},
+						}}},
+					}},
+				},
+				&ir.Unreachable{},
+			}},
+		})
+		return name
+	}
+	_, sliceName := g.sliceElemIR(tr)
+	if sliceName == "" {
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name: name, Params: []*ir.Var{data}, Results: []ir.Type{ir.TypeI32},
+			Body: &ir.Seq{Stmts: []ir.Stmt{zero}},
+		})
+		return name
+	}
+	sty := &ir.Ref{Named: sliceName}
+	sv := &ir.Var{Name: "s", Typ: sty}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:    name,
+		Params:  []*ir.Var{data},
+		Results: []ir.Type{ir.TypeI32},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.VarDef{Var: sv},
+			&ir.If{
+				Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{zero}},
+				Else: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.Assign{Lhs: []ir.Dest{{Name: "s", Var: sv}}, Rhs: &ir.Instr{
+						Op: ir.OpRefCast, Type: sty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+					}},
+					&ir.Return{Results: []ir.Expr{&ir.Instr{
+						Op: ir.OpStructGet, Type: sty, Field: "cap",
+						Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}},
+					}}},
+				}},
+			},
+			&ir.Unreachable{},
+		}},
+	})
+	return name
+}
+
+func (g *gen) emitSetLenNop() string {
+	const stub = "$go.setLen.nop"
+	if g.mod.LookupFunc(stub) != nil {
+		return stub
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name: stub, Params: []*ir.Var{data, n},
+		Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
+	})
+	return stub
+}
+
+func (g *gen) emitSetLenFunc(tr *typeRec) string {
+	if tr.kind == KindArray {
+		return g.emitSetLenNop()
+	}
+	name := "$go.setLen." + sanitize(tr.key)
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
+	_, sliceName := g.sliceElemIR(tr)
+	if sliceName == "" {
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name: name, Params: []*ir.Var{data, n},
+			Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
+		})
+		return name
+	}
+	g.ensureSliceHeaderMutable(sliceName)
+	sty := &ir.Ref{Named: sliceName}
+	sv := &ir.Var{Name: "s", Typ: sty}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:   name,
+		Params: []*ir.Var{data, n},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.VarDef{Var: sv},
+			&ir.If{
+				Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}},
+				Else: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.Assign{Lhs: []ir.Dest{{Name: "s", Var: sv}}, Rhs: &ir.Instr{
+						Op: ir.OpRefCast, Type: sty, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+					}},
+					&ir.ExprStmt{X: &ir.Instr{
+						Op: ir.OpStructSet, Type: sty, Field: "len",
+						Args: []ir.Expr{
+							&ir.Name{Raw: "s", Var: sv},
+							&ir.Name{Raw: "n", Var: n},
+						},
+					}},
+					&ir.Return{},
 				}},
 			},
 			&ir.Unreachable{},
