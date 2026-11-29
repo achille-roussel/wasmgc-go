@@ -3072,6 +3072,8 @@ func (g *gen) loadRecvScalarViaReflect(data *ir.Var, boxName string, wantIR ir.T
 
 // loadRecvPtrFromBoxOrFatPtr normalizes *scalar iface data to a fat pointer:
 // boxes from New become addr-of-.v; existing $go.ptr.* are cast through.
+// Typed-nil iface data stays null so pointer methods with nil receivers
+// (json nilJSONMarshaler.MarshalJSON) run instead of trapping on as_non_null.
 func (g *gen) loadRecvPtrFromBoxOrFatPtr(data *ir.Var, ptrIR ir.Type, boxName string) (ir.Expr, []ir.Stmt, error) {
 	g.ensureFatPtrRefTypes()
 	if boxName == "$go.box.string" {
@@ -3090,31 +3092,41 @@ func (g *gen) loadRecvPtrFromBoxOrFatPtr(data *ir.Var, ptrIR ir.Type, boxName st
 	stmts := []ir.Stmt{
 		&ir.VarDef{Var: recv},
 		&ir.If{
-			Cond: &ir.Instr{Op: ir.OpRefTest, Type: boxTy, Args: []ir.Expr{dataName}},
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{dataName}},
 			Then: &ir.Seq{Stmts: []ir.Stmt{
-				// Keep Args typed as the box so expandAddr resolves
-				// $go.class.<box>.v (not $go.object).
 				&ir.Assign{Lhs: []ir.Dest{{Name: lname, Var: recv}}, Rhs: &ir.Instr{
-					Op:    ir.OpAddr,
-					Type:  recvTy,
-					Field: "v",
-					Str:   boxName,
-					Args: []ir.Expr{&ir.Instr{
-						Op: ir.OpRefCast, Type: boxTy, Args: []ir.Expr{dataName},
-					}},
+					Op: ir.OpRefNull, Type: recvTy,
 				}},
 			}},
 			Else: &ir.Seq{Stmts: []ir.Stmt{
-				&ir.Assign{Lhs: []ir.Dest{{Name: lname, Var: recv}}, Rhs: &ir.Instr{
-					Op: ir.OpRefCast, Type: recvTy, Args: []ir.Expr{dataName},
-				}},
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpRefTest, Type: boxTy, Args: []ir.Expr{dataName}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{
+						// Keep Args typed as the box so expandAddr resolves
+						// $go.class.<box>.v (not $go.object).
+						&ir.Assign{Lhs: []ir.Dest{{Name: lname, Var: recv}}, Rhs: &ir.Instr{
+							Op:    ir.OpAddr,
+							Type:  recvTy,
+							Field: "v",
+							Str:   boxName,
+							Args: []ir.Expr{&ir.Instr{
+								Op: ir.OpRefCast, Type: boxTy, Args: []ir.Expr{dataName},
+							}},
+						}},
+					}},
+					Else: &ir.Seq{Stmts: []ir.Stmt{
+						&ir.Assign{Lhs: []ir.Dest{{Name: lname, Var: recv}}, Rhs: &ir.Instr{
+							Op: ir.OpRefCast, Type: recvTy, Args: []ir.Expr{dataName},
+						}},
+					}},
+				},
 			}},
 		},
 	}
-	out := &ir.Instr{
-		Op:   ir.OpRefAsNonNull,
-		Type: ptrIR,
-		Args: []ir.Expr{&ir.Name{Raw: lname, Var: recv}},
+	// Nullable: pointer methods may legally run with a nil receiver.
+	out := ir.Expr(&ir.Name{Raw: lname, Var: recv})
+	if ptrIR != nil {
+		out = &ir.Instr{Op: ir.OpRefCast, Type: recvTy, Args: []ir.Expr{out}}
 	}
 	return out, stmts, nil
 }
