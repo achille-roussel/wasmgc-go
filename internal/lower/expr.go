@@ -1730,6 +1730,10 @@ func (fl *funcLower) funcValueSig(fun ast.Expr) *types.Signature {
 		if fl.indexExprGenericFunc(fun) != nil {
 			return nil
 		}
+		// x.m[T](...) — method with type args: resolveGenericCallee, not call_ref.
+		if _, origin := fl.indexExprGenericMethod(fun); origin != nil {
+			return nil
+		}
 		tv := fl.info.Types[fun]
 		if tv.Type == nil {
 			return nil
@@ -1759,7 +1763,55 @@ func (fl *funcLower) funcValueSig(fun ast.Expr) *types.Signature {
 // genericInstFuncValue lowers a specialized generic function used as a value:
 // F[T] / F[T,U] (EqualFunc(m, m, equal[int])), or a bare name with reverse
 // type inference (f1 = g1 where g1 is generic — issue59338).
+// Also method instantiations used as values: S[A,B]{}.n[C,D] (genmeth1).
 func (fl *funcLower) genericInstFuncValue(e ast.Expr) (ir.Expr, []ir.Stmt, bool, error) {
+	if fl.pkg.mono == nil {
+		return nil, nil, false, nil
+	}
+	// Method with type args as a value: x.m[T] or T.m[T] (MethodExpr).
+	if sel, origin := fl.indexExprGenericMethod(e); origin != nil {
+		id := sel.Sel
+		instRec, has := fl.info.Instances[id]
+		if !has {
+			return nil, nil, true, fl.errorf(id, "generic method value %s missing Instance", id.Name)
+		}
+		methodArgs := fl.concreteArgs(instRec.TypeArgs)
+		if methodArgs == nil {
+			return nil, nil, true, fl.errorf(id, "generic method value %s has unsubstituted type args", id.Name)
+		}
+		selection := fl.info.Selections[sel]
+		var inst *mono.Instance
+		var err error
+		if selection != nil && selection.Kind() == types.MethodVal {
+			// Prefer expression type (subst-applied) over Selection.Recv(),
+			// which stays parameterized inside generic bodies (nVal[T]… → S[A,B]).
+			recv := fl.typeOf(sel.X)
+			if recv == nil {
+				recv = selection.Recv()
+				if len(fl.pkg.subst) > 0 {
+					recv = fl.pkg.subst.Apply(recv)
+				}
+			}
+			if n := namedTypeOf(recv); n != nil && n.TypeArgs().Len() > 0 {
+				inst, err = fl.pkg.mono.EnsureMethodFunc(origin, recv, methodArgs)
+			} else {
+				inst, err = fl.pkg.mono.EnsureFunc(origin, methodArgs)
+			}
+		} else {
+			// MethodExpr: S[A,B].n[C,D] — receiver type is sel.X's type.
+			recvTy := fl.typeOf(sel.X)
+			if n := namedTypeOf(recvTy); n != nil && n.TypeArgs().Len() > 0 {
+				inst, err = fl.pkg.mono.EnsureMethodFunc(origin, recvTy, methodArgs)
+			} else {
+				inst, err = fl.pkg.mono.EnsureFunc(origin, methodArgs)
+			}
+		}
+		if err != nil {
+			return nil, nil, true, fl.errorf(id, "%v", err)
+		}
+		ex, stmts, err := fl.monoInstMethodValue(e, sel, inst, selection)
+		return ex, stmts, true, err
+	}
 	origin := fl.indexExprGenericFunc(e)
 	id := identOf(e)
 	if origin == nil && id != nil {
@@ -1779,9 +1831,6 @@ func (fl *funcLower) genericInstFuncValue(e ast.Expr) (ir.Expr, []ir.Stmt, bool,
 	if origin == nil {
 		return nil, nil, false, nil
 	}
-	if fl.pkg.mono == nil {
-		return nil, nil, true, fl.errorf(e, "generic func value without mono table")
-	}
 	if id == nil {
 		return nil, nil, true, fl.errorf(e, "generic func value: no function ident")
 	}
@@ -1793,12 +1842,60 @@ func (fl *funcLower) genericInstFuncValue(e ast.Expr) (ir.Expr, []ir.Stmt, bool,
 	if args == nil {
 		return nil, nil, true, fl.errorf(id, "generic func value %s has unsubstituted type args", id.Name)
 	}
+	// Guard: methods with RecvTypeParams must not hit types.Instantiate.
+	if sig, _ := origin.Type().(*types.Signature); sig != nil {
+		if rtps := sig.RecvTypeParams(); rtps != nil && rtps.Len() > 0 {
+			return nil, nil, true, fl.errorf(id, "generic method %s needs receiver specialization", id.Name)
+		}
+	}
 	inst, err := fl.pkg.mono.EnsureFunc(origin, args)
 	if err != nil {
 		return nil, nil, true, fl.errorf(id, "%v", err)
 	}
 	ex, stmts, err := fl.monoInstFuncValue(inst)
 	return ex, stmts, true, err
+}
+
+// indexExprGenericMethod returns the SelectorExpr and method origin when e is
+// x.m[T] / x.m[T,U] naming a method with its own type parameters.
+func (fl *funcLower) indexExprGenericMethod(fun ast.Expr) (*ast.SelectorExpr, *types.Func) {
+	var x ast.Expr
+	switch fun := fun.(type) {
+	case *ast.IndexExpr:
+		x = fun.X
+	case *ast.IndexListExpr:
+		x = fun.X
+	default:
+		return nil, nil
+	}
+	sel, ok := x.(*ast.SelectorExpr)
+	if !ok {
+		return nil, nil
+	}
+	// Skip package-qualified functions (pkg.F[T]).
+	if id, ok := sel.X.(*ast.Ident); ok {
+		if _, isPkg := fl.info.Uses[id].(*types.PkgName); isPkg {
+			return nil, nil
+		}
+	}
+	fn, ok := fl.info.Uses[sel.Sel].(*types.Func)
+	if !ok {
+		if s := fl.info.Selections[sel]; s != nil {
+			fn, _ = s.Obj().(*types.Func)
+		}
+	}
+	if fn == nil {
+		return nil, nil
+	}
+	origin := fn.Origin()
+	if origin == nil {
+		origin = fn
+	}
+	sig, _ := origin.Type().(*types.Signature)
+	if sig == nil || sig.TypeParams() == nil || sig.TypeParams().Len() == 0 {
+		return nil, nil
+	}
+	return sel, origin
 }
 
 // indexExprGenericFunc returns the generic Func origin when fun is F[T] / F[T,U]
@@ -3280,7 +3377,15 @@ func (fl *funcLower) lowerArgs(e *ast.CallExpr) ([]ir.Expr, []ir.Stmt, error) {
 	var recvExpr ir.Expr
 	var stmts []ir.Stmt
 
-	if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
+	// Unwrap x.m[T](...) type-arg indexes so MethodVal receiver is found (genmeth2).
+	fun := e.Fun
+	switch x := fun.(type) {
+	case *ast.IndexExpr:
+		fun = x.X
+	case *ast.IndexListExpr:
+		fun = x.X
+	}
+	if sel, ok := fun.(*ast.SelectorExpr); ok {
 		if s := fl.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
 			fn := s.Obj().(*types.Func)
 			sig = fn.Type().(*types.Signature)

@@ -98,6 +98,12 @@ func (tab *Table) collectPackage(pkg *load.Package) error {
 		if sig == nil || sig.TypeParams().Len() == 0 {
 			continue
 		}
+		// Methods with receiver type params (List[E].apply[P]): Instances
+		// only carries method args (P). types.Instantiate asserts
+		// RecvTypeParams==nil — handle via MethodVal + EnsureMethodFunc.
+		if rtps := sig.RecvTypeParams(); rtps != nil && rtps.Len() > 0 {
+			continue
+		}
 		args := typeListSlice(inst.TypeArgs)
 		if len(args) == 0 || argsContainTypeParam(args) {
 			continue
@@ -129,6 +135,36 @@ func (tab *Table) collectPackage(pkg *load.Package) error {
 				return true
 			}
 			recv := fn.Type().(*types.Signature).Recv().Type()
+			origSig := origin.Type().(*types.Signature)
+			// Generic method on (possibly generic) receiver: need Instances
+			// method args plus concrete receiver (genmeth / genmeth2).
+			if mtps := origSig.TypeParams(); mtps != nil && mtps.Len() > 0 {
+				instRec, has := info.Instances[sel.Sel]
+				if !has {
+					return true
+				}
+				methodArgs := typeListSlice(instRec.TypeArgs)
+				if len(methodArgs) == 0 || argsContainTypeParam(methodArgs) {
+					return true
+				}
+				named := namedOf(recv)
+				if named != nil && named.TypeArgs().Len() > 0 {
+					if argsContainTypeParam(typeListSlice(named.TypeArgs())) {
+						return true
+					}
+					if _, err := tab.EnsureMethodFunc(origin, recv, methodArgs); err != nil {
+						walkErr = err
+						return false
+					}
+					return true
+				}
+				// Non-generic receiver ((*T).m[P]): EnsureFunc is enough.
+				if _, err := tab.EnsureFunc(origin, methodArgs); err != nil {
+					walkErr = err
+					return false
+				}
+				return true
+			}
 			named := namedOf(recv)
 			if named == nil {
 				return true
@@ -221,6 +257,41 @@ func (tab *Table) EnsureMethod(origin *types.Func, concreteRecv types.Type) (*In
 	inst := &Instance{
 		Origin: origin,
 		Args:   args,
+		Recv:   concreteRecv,
+		IRName: name,
+		Sig:    concSig,
+		Subst:  subst,
+	}
+	tab.ByName[name] = inst
+	return inst, nil
+}
+
+// EnsureMethodFunc specializes a method that has both a generic receiver and
+// its own type parameters (List[E].apply[P] → List$int.apply$string).
+// Avoids types.Instantiate, which asserts RecvTypeParams==nil (genmeth).
+func (tab *Table) EnsureMethodFunc(origin *types.Func, concreteRecv types.Type, methodArgs []types.Type) (*Instance, error) {
+	if tab.ByName == nil {
+		tab.ByName = map[string]*Instance{}
+	}
+	named := namedOf(concreteRecv)
+	if named == nil {
+		return nil, fmt.Errorf("mono: method receiver not named: %s", concreteRecv)
+	}
+	recvArgs := typeListSlice(named.TypeArgs())
+	name := MethodFuncIRName(origin, recvArgs, methodArgs)
+	if inst, ok := tab.ByName[name]; ok {
+		return inst, nil
+	}
+	subst, err := SubstForMethodFunc(origin, concreteRecv, methodArgs)
+	if err != nil {
+		return nil, err
+	}
+	concSig := subst.Apply(origin.Type()).(*types.Signature)
+	// Nested locals key off Args: receiver args then method args.
+	allArgs := append(append([]types.Type{}, recvArgs...), methodArgs...)
+	inst := &Instance{
+		Origin: origin,
+		Args:   allArgs,
 		Recv:   concreteRecv,
 		IRName: name,
 		Sig:    concSig,

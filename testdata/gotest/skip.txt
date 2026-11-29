@@ -14,6 +14,7 @@ fixedbugs/bug246.go — unsupported: unsafe
 fixedbugs/bug260.go — %p is stable 0x1 placeholder (no integer GC addresses); packing delta test cannot pass
 fixedbugs/bug328.go — unsupported: unsafe
 fixedbugs/issue11256.go — Goexit/Sleep timing deadlock without stack barriers; exposed when time.unitMap DCE shrinks binary
+fixedbugs/issue15281.go — output mismatch: MemStats.Alloc delta always 0 under host GC (prints BUG)
 fixedbugs/issue15329.go — unsupported: unsafe
 fixedbugs/issue15528.go — unsupported: unsafe
 fixedbugs/issue17381.go — unsupported: unsafe
@@ -47,9 +48,6 @@ fixedbugs/issue57823.go — runtime error: panic: never GC'd (SliceData compiles
 fixedbugs/issue75365.go — output mismatch
 fixedbugs/issue80004.go — unsupported: unsafe
 fixedbugs/issue8004.go — runtime error
-genmeth.go — failed: build: panic: /home/ubuntu/.local/go/src/go/types/instantiate.go:162: assertion failed  goroutine 1 …
-genmeth1.go — failed: build: panic: /home/ubuntu/.local/go/src/go/types/instantiate.go:162: assertion failed  goroutine 1 …
-genmeth2.go — failed: build: panic: /home/ubuntu/.local/go/src/go/types/instantiate.go:162: assertion failed  goroutine 1 …
 heapsampling.go — output mismatch
 init1.go — output mismatch
 mallocfin.go — compile error: codegen

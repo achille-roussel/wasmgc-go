@@ -42,9 +42,10 @@ func analyzeFunc(f *ir.Func) error {
 }
 
 func collectAddrs(r ir.Region, addrs map[string]*addrInfo) {
-	// Track conditional nesting so p=&y inside `if` is not treated as a
+	// Track if/switch nesting so p=&y inside `if` is not treated as a
 	// straight-line addr that *p outside the if can load through (issue8048:
 	// var x; if b { x=&y[0] }; println(*x) must keep the fat ptr + nil check).
+	// Loops are excluded: &local inside for must still rewrite when non-escaping.
 	var condDepth int
 	walkStmtsDepth(r, &condDepth, func(s ir.Stmt, inCond bool) {
 		as, ok := s.(*ir.Assign)
@@ -471,9 +472,10 @@ func walkStmtsDepth(r ir.Region, condDepth *int, fn func(s ir.Stmt, inCond bool)
 		case *ir.Block:
 			walkR(r.Body)
 		case *ir.Loop:
-			*condDepth++
+			// Loops are not conditional value-flow: &h inside a for-loop must
+			// still rewrite to a local assign when it does not escape (sieve2 /
+			// container/heap Push through *PeekChHeap). Only if/switch nest.
 			walkR(r.Body)
-			*condDepth--
 		case *ir.If:
 			*condDepth++
 			walkR(r.Then)

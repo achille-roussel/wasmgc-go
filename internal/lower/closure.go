@@ -869,6 +869,124 @@ func (fl *funcLower) monoInstFuncValue(inst *mono.Instance) (ir.Expr, []ir.Stmt,
 	}, nil, nil
 }
 
+// monoInstMethodValue lowers x.m[T] / T.m[T] as a specialized method value or
+// method expression (genmeth1). MethodExpr has no captured receiver.
+func (fl *funcLower) monoInstMethodValue(e ast.Expr, selExpr *ast.SelectorExpr, inst *mono.Instance, selection *types.Selection) (ir.Expr, []ir.Stmt, error) {
+	if selection == nil || selection.Kind() == types.MethodExpr {
+		// Method expression: function value whose first arg is the receiver.
+		return fl.monoInstFuncValue(inst)
+	}
+	// Method value: capture receiver, call specialized IR body.
+	fn := selection.Obj().(*types.Func)
+	_ = fn
+	recvExpr := selExpr.X
+	wantRecv := inst.Sig.Recv().Type()
+	if wantRecv == nil {
+		wantRecv = fn.Type().(*types.Signature).Recv().Type()
+		if len(inst.Subst) > 0 {
+			wantRecv = inst.Subst.Apply(wantRecv)
+		}
+	}
+	captureIR, err := fl.mapType(wantRecv)
+	if err != nil {
+		return nil, nil, fl.errorf(selExpr, "%v", err)
+	}
+	recvVal, stmts, err := fl.methodRecvSel(recvExpr, selection, wantRecv, captureIR)
+	if err != nil {
+		return nil, nil, err
+	}
+	if needsValueClone(wantRecv) && !isFreshValueAlloc(recvVal) {
+		cloned, cstmts, cerr := fl.cloneValue(recvVal, wantRecv)
+		if cerr != nil {
+			return nil, nil, cerr
+		}
+		stmts = append(stmts, cstmts...)
+		recvVal = cloned
+	}
+	recvT := fl.newTemp(captureIR)
+	stmts = append(stmts, fl.assignTemp(recvT, recvVal))
+
+	capField := "recv"
+	closName := "$go.clos.method." + sanitizeTypeName(inst.IRName)
+	fl.pkg.ensureClosBase()
+	if fl.mod.LookupType(closName) == nil {
+		fl.mod.InternType(&ir.TypeDef{
+			Name:  closName,
+			Kind:  ir.TypeStruct,
+			Super: closBaseName,
+			Fields: []ir.Field{
+				{Name: "fn", Type: &ir.Ref{Null: true, Heap: ir.HeapFunc}},
+				{Name: capField, Type: captureIR},
+			},
+		})
+	}
+	msig := inst.Sig
+	valSig := types.NewSignatureType(nil, nil, nil, msig.Params(), msig.Results(), msig.Variadic())
+	wrapper := inst.IRName + "$mval"
+	if fl.mod.LookupFunc(wrapper) == nil {
+		if err := fl.pkg.emitMonoMethodValueWrapper(wrapper, inst, closName, capField, captureIR); err != nil {
+			return nil, nil, err
+		}
+	}
+	funcTy, err := fl.pkg.ensureFuncType(valSig, closBaseName)
+	if err != nil {
+		return nil, nil, err
+	}
+	ex := ir.Expr(&ir.Instr{
+		Op:   ir.OpStructNew,
+		Type: &ir.Ref{Named: closName},
+		Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpRefFunc, Func: wrapper, Type: &ir.Ref{Named: funcTy}},
+			fl.useTemp(recvT),
+		},
+	})
+	ex = &ir.Instr{Op: ir.OpRefCast, Type: &ir.Ref{Null: true, Named: closBaseName}, Args: []ir.Expr{ex}}
+	return ex, stmts, nil
+}
+
+func (l *pkgLower) emitMonoMethodValueWrapper(wrapper string, inst *mono.Instance, closName, field string, recvIR ir.Type) error {
+	msig := inst.Sig
+	closParam := &ir.Var{Name: "clos", Typ: &ir.Ref{Named: closBaseName}}
+	params := []*ir.Var{closParam}
+	typed := ir.Expr(&ir.Name{Raw: closParam.Name, Var: closParam})
+	if closName != closBaseName {
+		typed = &ir.Instr{Op: ir.OpRefCast, Type: &ir.Ref{Named: closName}, Args: []ir.Expr{typed}}
+	}
+	callArgs := []ir.Expr{&ir.Instr{
+		Op: ir.OpStructGet, Type: &ir.Ref{Named: closName}, Field: field, Args: []ir.Expr{typed},
+	}}
+	for i := 0; i < msig.Params().Len(); i++ {
+		p := msig.Params().At(i)
+		ty, err := l.mapType(p.Type())
+		if err != nil {
+			return err
+		}
+		name := p.Name()
+		if name == "" {
+			name = "a" + strconv.Itoa(i)
+		}
+		v := &ir.Var{Name: name, Typ: ty}
+		params = append(params, v)
+		callArgs = append(callArgs, &ir.Name{Raw: v.Name, Var: v})
+	}
+	var results []ir.Type
+	for i := 0; i < msig.Results().Len(); i++ {
+		ty, err := l.mapType(msig.Results().At(i).Type())
+		if err != nil {
+			return err
+		}
+		results = append(results, ty)
+	}
+	call := ir.Expr(&ir.Instr{Op: ir.OpCall, Func: inst.IRName, Args: callArgs})
+	body := wrapperCallBody(call, results)
+	l.mod.Funcs = append(l.mod.Funcs, &ir.Func{
+		Name: wrapper, Params: params, Results: results, Body: body,
+	})
+	valSig := types.NewSignatureType(nil, nil, nil, msig.Params(), msig.Results(), msig.Variadic())
+	_, err := l.ensureFuncType(valSig, closName)
+	return err
+}
+
 // methodValue lowers x.M as a closure capturing x.
 func (fl *funcLower) methodValue(e *ast.SelectorExpr, sel *types.Selection, want ir.Type) (ir.Expr, []ir.Stmt, error) {
 	fn := sel.Obj().(*types.Func)

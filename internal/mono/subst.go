@@ -71,6 +71,31 @@ func SubstForMethod(origin *types.Func, concreteRecv types.Type) (Subst, error) 
 	return s, nil
 }
 
+// SubstForMethodFunc builds a substitution for a method that has both a
+// generic receiver and its own type parameters (List[E].apply[P]).
+// concreteRecv supplies E; methodArgs supplies P.
+func SubstForMethodFunc(origin *types.Func, concreteRecv types.Type, methodArgs []types.Type) (Subst, error) {
+	s, err := SubstForMethod(origin, concreteRecv)
+	if err != nil {
+		return nil, err
+	}
+	sig := origin.Type().(*types.Signature)
+	tps := sig.TypeParams()
+	if tps == nil || tps.Len() == 0 {
+		return nil, fmt.Errorf("mono: %s has no method type params", origin.FullName())
+	}
+	if len(methodArgs) != tps.Len() {
+		return nil, fmt.Errorf("mono: %s: got %d method type args, want %d", origin.FullName(), len(methodArgs), tps.Len())
+	}
+	if s == nil {
+		s = make(Subst, tps.Len())
+	}
+	for i := 0; i < tps.Len(); i++ {
+		s[tps.At(i)] = methodArgs[i]
+	}
+	return s, nil
+}
+
 // Apply returns t with type parameters replaced.
 func (s Subst) Apply(t types.Type) types.Type {
 	if t == nil || len(s) == 0 {
