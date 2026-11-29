@@ -102,8 +102,14 @@ func (g *gen) ensureExtraShapes() {
 		ir.Field{Name: "fieldName", Type: &ir.Ref{Named: "$go.fn.fieldName"}},
 		ir.Field{Name: "fieldTag", Type: &ir.Ref{Named: "$go.fn.fieldTag"}},
 	)
+	// Freeze shape once interned: Populate runs twice, and callsFunc can flip
+	// after wrappers/helpers grow reachability. Rewriting Fields then left
+	// already-emitted struct.new args short → wasm validate
+	// "struct.new[0] expected type i32, found ref.null".
 	if td := g.mod.LookupType("$go.extra.struct"); td != nil {
-		td.Fields = structExtraFields
+		if len(td.Fields) == 0 {
+			td.Fields = structExtraFields
+		}
 	} else {
 		g.mod.InternType(&ir.TypeDef{
 			Name: "$go.extra.struct", Kind: ir.TypeStruct, Super: "$go.object",
@@ -128,7 +134,9 @@ func (g *gen) ensureExtraShapes() {
 		ir.Field{Name: "n", Type: ir.TypeI32},
 	)
 	if td := g.mod.LookupType("$go.extra.slice"); td != nil {
-		td.Fields = sliceExtraFields
+		if len(td.Fields) == 0 {
+			td.Fields = sliceExtraFields
+		}
 	} else {
 		g.mod.InternType(&ir.TypeDef{
 			Name: "$go.extra.slice", Kind: ir.TypeStruct, Super: "$go.object",
@@ -412,10 +420,13 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 	if !structHasTags(st, fields) {
 		tagFn = g.sharedEmptyFieldTagStub()
 	}
+	// Match frozen $go.extra.struct fields (not live needs*) so args stay
+	// aligned with the type section across Populate passes.
+	exTd := g.mod.LookupType("$go.extra.struct")
 	args := []ir.Expr{
 		&ir.Const{Op: ir.OpI32Const, I64: int64(len(fields))},
 	}
-	if g.needsAnonBits() {
+	if extraHasField(exTd, "anonBits") {
 		var anonBits int64
 		for i, f := range fields {
 			if i < 32 && f.Embedded() {
@@ -428,7 +439,7 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 		&ir.Instr{Op: ir.OpRefFunc, Func: getFn},
 		&ir.Instr{Op: ir.OpRefFunc, Func: setFn},
 	)
-	if g.needsAddrField() {
+	if extraHasField(exTd, "addrField") {
 		addrFn := g.sharedAddrFieldStub()
 		if g.callsFunc("runtime.ReflectCallAddrField") {
 			addrFn = g.emitAddrFieldFunc(tr, st, wasmName)
@@ -447,6 +458,18 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 	}
 }
 
+func extraHasField(td *ir.TypeDef, name string) bool {
+	if td == nil {
+		return false
+	}
+	for _, f := range td.Fields {
+		if f.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *gen) needsPerTypeSetField() bool {
 	return g.callsFunc("runtime.ReflectCallSetField")
 }
@@ -456,8 +479,12 @@ func (g *gen) needsAddrField() bool {
 }
 
 // needsAnonBits reports whether $go.extra.struct.anonBits is required.
+// Use LookupFunc (EnsureReflect linkage), not callsFunc: Field always calls
+// ReflectStructFieldAnonymous once reflect is linked, but Field may not be
+// reachable until a later Populate pass — callsFunc flipping rewrote the
+// type shape after struct.new args were already emitted.
 func (g *gen) needsAnonBits() bool {
-	return g.callsFunc("runtime.ReflectStructFieldAnonymous")
+	return g.mod.LookupFunc("runtime.ReflectStructFieldAnonymous") != nil
 }
 
 // needsSliceCapSetLen reports whether $go.extra.slice.cap/setLen (and
@@ -1099,8 +1126,9 @@ func (g *gen) emitSliceExtra(tr *typeRec) ir.Expr {
 	}
 	// Arrays: Cap == Len. Slices: real .cap only when ReflectCallCap is live
 	// (fmt hello/float never call Cap — avoid per-type $go.cap.* bloat).
-	// When Cap/SetLen are dead, omit the fields entirely (println size).
-	if g.needsSliceCapSetLen() {
+	// Match frozen $go.extra.slice fields across Populate passes.
+	slTd := g.mod.LookupType("$go.extra.slice")
+	if extraHasField(slTd, "cap") {
 		capFn := lenFn
 		if tr.kind != KindArray && g.callsFunc("runtime.ReflectCallCap") {
 			capFn = g.emitCapFunc(tr)

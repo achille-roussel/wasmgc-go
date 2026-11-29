@@ -3067,14 +3067,19 @@ func (g *gen) loadRecvScalarViaReflect(data *ir.Var, boxName string, wantIR ir.T
 	switch boxName {
 	case "$go.box.string":
 		g.ensureBoxString()
+		g.ensureReflectString()
 		fn = "runtime.ReflectString"
 	case "$go.box.i32":
+		g.ensureReflectUnbox("runtime.ReflectUnboxI32", boxName, ir.TypeI32)
 		fn = "runtime.ReflectUnboxI32"
 	case "$go.box.i64":
+		g.ensureReflectUnbox("runtime.ReflectUnboxI64", boxName, ir.TypeI64)
 		fn = "runtime.ReflectUnboxI64"
 	case "$go.box.f32":
+		g.ensureReflectUnbox("runtime.ReflectUnboxF32", boxName, ir.TypeF32)
 		fn = "runtime.ReflectUnboxF32"
 	case "$go.box.f64":
+		g.ensureReflectUnbox("runtime.ReflectUnboxF64", boxName, ir.TypeF64)
 		fn = "runtime.ReflectUnboxF64"
 	default:
 		return nil, fmt.Errorf("desc: no Reflect unbox for %s", boxName)

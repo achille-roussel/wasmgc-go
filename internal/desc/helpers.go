@@ -677,7 +677,7 @@ func (g *gen) fillReflectCallAddrField() {
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	data := &ir.Var{Name: "data", Typ: anyT}
 	i := &ir.Var{Name: "i", Typ: ir.TypeI32}
-	if !g.needsAddrField() || g.mod.LookupType("$go.extra.struct") == nil || g.mod.LookupType("$go.fn.addrField") == nil {
+	if !extraHasField(g.mod.LookupType("$go.extra.struct"), "addrField") || g.mod.LookupType("$go.fn.addrField") == nil {
 		g.replaceBody(name, []*ir.Var{extra, data, i}, []ir.Type{anyT}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpRefNull, Type: anyT}}},
 		}})
@@ -856,7 +856,7 @@ func (g *gen) fillReflectCallCap() {
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	data := &ir.Var{Name: "data", Typ: anyT}
-	if !g.needsSliceCapSetLen() || g.mod.LookupType("$go.extra.slice") == nil || g.mod.LookupType("$go.fn.len") == nil {
+	if !extraHasField(g.mod.LookupType("$go.extra.slice"), "cap") || g.mod.LookupType("$go.fn.len") == nil {
 		g.replaceBody(name, []*ir.Var{extra, data}, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}},
 		}})
@@ -901,7 +901,7 @@ func (g *gen) fillReflectCallSetLen() {
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	data := &ir.Var{Name: "data", Typ: anyT}
 	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
-	if !g.needsSliceCapSetLen() || g.mod.LookupType("$go.extra.slice") == nil || g.mod.LookupType("$go.fn.setLen") == nil {
+	if !extraHasField(g.mod.LookupType("$go.extra.slice"), "setLen") || g.mod.LookupType("$go.fn.setLen") == nil {
 		g.replaceBody(name, []*ir.Var{extra, data, n}, nil, &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}})
 		return
 	}
@@ -1353,7 +1353,8 @@ func (g *gen) fillReflectStructFieldAnonymous() {
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	i := &ir.Var{Name: "i", Typ: ir.TypeI32}
-	if !g.needsAnonBits() || g.mod.LookupType("$go.extra.struct") == nil {
+	exTd := g.mod.LookupType("$go.extra.struct")
+	if !extraHasField(exTd, "anonBits") {
 		g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}},
 		}})
@@ -1830,6 +1831,40 @@ func (g *gen) fillReflectUnboxF32() {
 }
 func (g *gen) fillReflectUnboxF64() {
 	g.fillReflectUnbox("runtime.ReflectUnboxF64", "$go.box.f64", ir.TypeF64)
+}
+
+// ensureReflectUnbox declares+fills a ReflectUnbox* helper for itab wraps.
+// ensureWrapper may run without EnsureReflect (method5 / interface tests),
+// and fillReflectHelpers runs before emitItab — so wraps must bring the
+// helper in themselves rather than calling an unknown function.
+func (g *gen) ensureReflectUnbox(name, box string, res ir.Type) {
+	if g.mod.LookupFunc(name) == nil {
+		anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name:    name,
+			Params:  []*ir.Var{{Name: "data", Typ: anyT}},
+			Results: []ir.Type{res},
+			Body:    &ir.Seq{},
+		})
+	}
+	g.fillReflectUnbox(name, box, res)
+}
+
+// ensureReflectString declares+fills runtime.ReflectString for *string value
+// methods when reflect was never linked.
+func (g *gen) ensureReflectString() {
+	name := "runtime.ReflectString"
+	if g.mod.LookupFunc(name) == nil {
+		anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+		strTy := &ir.Ref{Named: "$go.string"}
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name:    name,
+			Params:  []*ir.Var{{Name: "data", Typ: anyT}},
+			Results: []ir.Type{strTy},
+			Body:    &ir.Seq{},
+		})
+	}
+	g.fillReflectString()
 }
 
 func (g *gen) ensureComplexTypes() {
