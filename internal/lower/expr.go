@@ -581,7 +581,11 @@ func (fl *funcLower) binary(e *ast.BinaryExpr, want ir.Type) (ir.Expr, []ir.Stmt
 			}
 		}
 		// ref.eq for comparable pointer refs (object pointers, maps, chans, …)
+		// and unsafe.Pointer (anyref with empty Named — HeapAny).
 		if xt != nil {
+			if isUnsafePointer(xt) {
+				return fl.refCompare(e, e.Op)
+			}
 			if irt, err := fl.mapType(xt); err == nil {
 				if r, ok := irt.(*ir.Ref); ok && r.Named != "" && r.Named != "$go.string" {
 					return fl.refCompare(e, e.Op)
@@ -2954,6 +2958,13 @@ func (fl *funcLower) refCompare(e *ast.BinaryExpr, op token.Token) (ir.Expr, []i
 		return nil, nil, err
 	}
 	stmts := append(xstmts, ystmts...)
+	// unsafe.Pointer is anyref; ref.eq needs eqref. Cast both sides (struct /
+	// array object pointers are eq-compatible; null stays null).
+	if isUnsafePointer(fl.typeOf(e.X)) || isUnsafePointer(fl.typeOf(e.Y)) {
+		eqT := &ir.Ref{Null: true, Heap: ir.HeapEq}
+		x = &ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{x}}
+		y = &ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{y}}
+	}
 	eq := &ir.Instr{Op: ir.OpRefEq, Args: []ir.Expr{x, y}}
 	if op == token.NEQ {
 		return &ir.Instr{Op: ir.OpI32Eqz, Args: []ir.Expr{eq}}, stmts, nil

@@ -360,11 +360,38 @@ func FatPtrBaseIndex(data unsafe.Pointer) (base unsafe.Pointer, index int32, ok 
 // &arr[i] for struct/array elems is an object pointer (the element ref), not a
 // fat pointer — lower.NoteElemAddr records baseID+index*elemsize keyed by that
 // element so Pointer/%p can still recover the packing delta.
+//
+// Use slices rather than map[unsafe.Pointer]T so int-only map programs do not
+// pull every runtime.hash* through this package (TestSpecializeMapHashesIntOnly).
+type synthPair struct {
+	p    unsafe.Pointer
+	addr uintptr
+}
+
 var (
-	synthBaseIDs   map[unsafe.Pointer]uintptr
-	synthElemAddrs map[unsafe.Pointer]uintptr
+	synthBaseIDs   []synthPair
+	synthElemAddrs []synthPair
 	nextSynthBase  uintptr = 0x1000
 )
+
+func synthLookup(tab []synthPair, p unsafe.Pointer) (uintptr, bool) {
+	for i := range tab {
+		if tab[i].p == p {
+			return tab[i].addr, true
+		}
+	}
+	return 0, false
+}
+
+func synthStore(tab *[]synthPair, p unsafe.Pointer, addr uintptr) {
+	for i := range *tab {
+		if (*tab)[i].p == p {
+			(*tab)[i].addr = addr
+			return
+		}
+	}
+	*tab = append(*tab, synthPair{p: p, addr: addr})
+}
 
 // SynthBaseID returns a stable non-zero identity for a heap object used as a
 // fat-pointer base (or as a non-fat pointer value).
@@ -372,16 +399,13 @@ func SynthBaseID(base unsafe.Pointer) uintptr {
 	if base == nil {
 		return 0
 	}
-	if synthBaseIDs == nil {
-		synthBaseIDs = make(map[unsafe.Pointer]uintptr)
-	}
-	if id, ok := synthBaseIDs[base]; ok {
+	if id, ok := synthLookup(synthBaseIDs, base); ok {
 		return id
 	}
 	id := nextSynthBase
 	// Large stride so index*elemsize for one base cannot collide with the next.
 	nextSynthBase += 1 << 20
-	synthBaseIDs[base] = id
+	synthStore(&synthBaseIDs, base, id)
 	return id
 }
 
@@ -402,19 +426,15 @@ func NoteElemAddr(elem, base unsafe.Pointer, index int32, elemSize uintptr) {
 	if elem == nil {
 		return
 	}
-	if synthElemAddrs == nil {
-		synthElemAddrs = make(map[unsafe.Pointer]uintptr)
-	}
-	synthElemAddrs[elem] = SynthPtrAddr(base, index, elemSize)
+	synthStore(&synthElemAddrs, elem, SynthPtrAddr(base, index, elemSize))
 }
 
 // LookupSynthAddr returns a previously NoteElemAddr'd synthetic address.
 func LookupSynthAddr(p unsafe.Pointer) (uintptr, bool) {
-	if p == nil || synthElemAddrs == nil {
+	if p == nil {
 		return 0, false
 	}
-	u, ok := synthElemAddrs[p]
-	return u, ok
+	return synthLookup(synthElemAddrs, p)
 }
 
 // ReflectFuncNumIn reads $go.extra.func.numIn.
