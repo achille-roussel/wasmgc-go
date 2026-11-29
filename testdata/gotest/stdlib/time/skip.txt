@@ -40,9 +40,6 @@ TestUnix — lower/runtime gaps in time tests
 TestUnixMicro — lower/runtime gaps in time tests
 TestUnixMilli — lower/runtime gaps in time tests
 TestUnixNano — lower/runtime gaps in time tests
-TestUnixNanoUTCAndBack — lower/runtime gaps in time tests
-TestUnixUTC — lower/runtime gaps in time tests
-TestUnixUTCAndBack — lower/runtime gaps in time tests
 TestUnmarshalInvalidTimes — lower/runtime gaps in time tests
 TestUSPacificZoneAbbr — lower/runtime gaps in time tests
 TestZeroTimer — hangs under joint time package after other timer tests

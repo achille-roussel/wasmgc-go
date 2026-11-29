@@ -130,12 +130,10 @@ type StructField struct {
 }
 
 // IsExported reports whether the field is exported.
+// Matches go/src/reflect: exported fields have an empty PkgPath.
+// (ASCII A–Z checks wrongly treat Unicode names like "À" as unexported.)
 func (f StructField) IsExported() bool {
-	if f.Name == "" {
-		return false
-	}
-	c := f.Name[0]
-	return 'A' <= c && c <= 'Z'
+	return f.PkgPath == ""
 }
 
 type StructTag string
@@ -241,15 +239,22 @@ type Value struct {
 type flag uintptr
 
 const (
-	flagRO flag = 1 << iota
+	// Match go/src/reflect: sticky RO from an unexported non-embedded field
+	// persists into nested Fields; embed RO from an unexported embedded field
+	// is cleared when descending so exported fields of unexported embeds
+	// remain settable (json TestUnmarshalEmbeddedUnexported / issue 24152).
+	flagStickyRO flag = 1 << iota
+	flagEmbedRO
 	flagIndir
 	flagAddr
-	flagField  // Set via setField(base, slot, …)
-	flagIndex  // Set via setIndex(base, slot, …)
-	flagRefBox // data is $go.box.ref holding a map/slice/iface/chan/func/pointer
-	flagFatPtr // data is $go.ptr.ref; load/store through class get/set (*map, *slice, …)
+	flagField    // Set via setField(base, slot, …)
+	flagIndex    // Set via setIndex(base, slot, …)
+	flagRefBox   // data is $go.box.ref holding a map/slice/iface/chan/func/pointer
+	flagFatPtr   // data is $go.ptr.ref; load/store through class get/set (*map, *slice, …)
 	flagMakeFunc // data is *makeFuncImpl (Value.Call invokes fn)
 )
+
+const flagRO = flagStickyRO | flagEmbedRO
 
 func (v Value) Kind() Kind {
 	if v.typ == nil {
@@ -288,7 +293,17 @@ func (v Value) IsNil() bool {
 	case Pointer:
 		// New(*T).Elem() stores the *T in a $go.box.ref; nil means boxed null.
 		if v.flag&flagRefBox != 0 {
+			// New(*T) itself (no flagAddr) is always non-nil: data is the box.
+			// Only Elem()'s view of the boxed *U may be nil.
+			if v.flag&flagAddr == 0 {
+				return v.data == nil
+			}
 			return runtime.ReflectUnboxRef(v.data) == nil
+		}
+		// flagFatPtr / flagField / flagIndex: data addresses a slot; nil means
+		// the loaded pointer word is null (InterfaceSet **int→nil *int).
+		if v.flag&(flagFatPtr|flagField|flagIndex) != 0 {
+			return v.dataWord() == nil
 		}
 		return v.data == nil
 	case Interface, Slice, Map, Chan, Func, UnsafePointer:
@@ -314,6 +329,7 @@ func (v Value) Interface() any {
 	}
 	// Defined named types (PkgPath set) must keep their identity in any —
 	// fmt Scan DeepEqual(renamedBool(true), …) fails if we widen to bool.
+	// Named scalar boxes still alias here; SetMapIndex snapshots keys/elems.
 	if v.typ != nil && v.typ.PkgPath() != "" && v.typ.rt != nil {
 		return runtime.ReflectIface(v.typ.rt, v.dataWord())
 	}
@@ -364,7 +380,14 @@ func (v Value) Elem() Value {
 	}
 	switch v.Kind() {
 	case Pointer:
-		if v.data == nil {
+		// Prefer dataWord for field/index slots: Field.Set writes the parent
+		// via setField but leaves v.data stale (json EncodePointerString does
+		// v.Set(New(T)); v.Elem().Set(...)).
+		ptrData := v.data
+		if v.flag&(flagField|flagIndex) != 0 {
+			ptrData = v.dataWord()
+		}
+		if ptrData == nil {
 			return Value{}
 		}
 		et := runtime.ReflectPtrElem(runtime.ReflectExtra(v.typ.rt))
@@ -377,8 +400,24 @@ func (v Value) Elem() Value {
 			// newAddressableValue). Further Elem through a boxed *scalar/*struct
 			// unboxes then dereferences.
 			switch elem.Kind() {
-			case Map, Slice, Interface, Chan, Func, Pointer:
+			case Slice:
+				if u := runtime.ReflectUnboxRef(v.data); u != nil {
+					if p := runtime.ReflectPtrRefOrKeep(nil, u); p != nil {
+						return Value{typ: elem, data: p, flag: fl | flagFatPtr}
+					}
+				}
+				fallthrough
+			case Map, Interface, Chan, Func:
 				return Value{typ: elem, data: v.data, flag: fl | flagRefBox}
+			case Pointer:
+				// Nil boxed pointer: keep the box (New(*T).Elem() must stay
+				// settable). Non-nil: unbox so **T.Elem() does not share the
+				// **T box with *T (json InterfaceSet shallow-copy path).
+				ptr := runtime.ReflectUnboxRef(v.data)
+				if ptr == nil {
+					return Value{typ: elem, data: v.data, flag: fl | flagRefBox}
+				}
+				return Value{typ: elem, data: ptr, flag: fl | flagFatPtr}
 			}
 			ptr := runtime.ReflectUnboxRef(v.data)
 			if ptr == nil {
@@ -398,13 +437,30 @@ func (v Value) Elem() Value {
 		// must load through the fat pointer (errors.As).
 		if v.flag&flagFatPtr != 0 {
 			switch elem.Kind() {
-			case Map, Slice, Interface, Chan, Func, Pointer, Complex64, Complex128:
-				// Keep the addressable *T / *map slot so Set updates the var.
+			case Map, Slice, Interface, Chan, Func, Complex64, Complex128:
+				// &local ([]T): slot holds the ref — KEEP fat ptr to slot.
+				// *[]T after New: slot holds fat ptr to the header cell —
+				// load once so Cap/Set address the cell (not the *[]T word).
+				loaded := runtime.ReflectFatPtrGet(v.data)
+				if loaded == nil {
+					return Value{}
+				}
 				fl |= flagFatPtr
-				return Value{typ: elem, data: v.data, flag: fl}
+				return Value{typ: elem, data: runtime.ReflectPtrRefOrKeep(v.data, loaded), flag: fl}
+			case Pointer:
+				// **T / ***T: load one pointer from the slot so the next Elem
+				// addresses the inner pointer's cell (InterfaceSet ***int).
+				// Keeping v.data left ***int.Elem().Elem() on the outer cell.
+				ptr := runtime.ReflectFatPtrGet(v.data)
+				if ptr == nil {
+					return Value{}
+				}
+				fl |= flagFatPtr
+				return Value{typ: elem, data: ptr, flag: fl}
 			}
-			// **T → *T (flagFatPtr) → T: load the *T from the slot, then
-			// present its pointee (UnmarshalPtrPtr / string-option PointerC).
+			// *scalar slot → scalar: load *T (fat ptr/box to scalar); SetBox
+			// accepts both. Do not call FatPtrGet on the loaded $go.ptr.i32
+			// (that would box a snapshot and break SetInt writeback).
 			ptr := runtime.ReflectFatPtrGet(v.data)
 			if ptr == nil {
 				return Value{}
@@ -415,7 +471,7 @@ func (v Value) Elem() Value {
 		case Map, Slice, Interface, Chan, Func, Pointer, Complex64, Complex128:
 			fl |= flagFatPtr
 		}
-		return Value{typ: elem, data: v.data, flag: fl}
+		return Value{typ: elem, data: ptrData, flag: fl}
 	case Interface:
 		if v.dataWord() == nil {
 			return Value{}
@@ -442,11 +498,15 @@ func (v Value) Field(i int) Value {
 	extra := runtime.ReflectExtra(v.typ.rt)
 	ft := runtime.ReflectStructFieldType(extra, i)
 	fd := runtime.ReflectCallGetField(extra, v.data, i)
-	fl := v.flag & (flagAddr | flagRO)
-	// Unexported fields are read-only (CanSet/CanInterface false), matching go/src/reflect.
+	// Inherit sticky RO + addr; clear embed RO when descending (upstream Field).
+	fl := v.flag & (flagStickyRO | flagAddr)
 	sf := v.typ.Field(i)
-	if sf.PkgPath != "" || (len(sf.Name) > 0 && sf.Name[0] >= 'a' && sf.Name[0] <= 'z') {
-		fl |= flagRO
+	if !sf.IsExported() {
+		if sf.Anonymous {
+			fl |= flagEmbedRO
+		} else {
+			fl |= flagStickyRO
+		}
 	}
 	out := Value{typ: wrap(ft), data: fd, flag: fl}
 	if fl&flagAddr != 0 {
@@ -528,8 +588,12 @@ func (v Value) dataWord() unsafe.Pointer {
 		return runtime.ReflectFatPtrGet(v.data)
 	}
 	if v.flag&flagRefBox != 0 {
-		// New(T).Elem() for T pointer/map/slice/iface: data is $go.box.ref;
-		// readers need the boxed value (json v2 newAddressableValue).
+		// New(*T) (Pointer, no flagAddr): data is the box; the *T value is
+		// addr of .v — Set/Interface must store that fat ptr, not Unbox(null).
+		// New(T).Elem() (flagAddr): readers need the boxed T itself.
+		if v.Kind() == Pointer && v.flag&flagAddr == 0 {
+			return runtime.ReflectNormalizeScalarPtr(v.data)
+		}
 		return runtime.ReflectUnboxRef(v.data)
 	}
 	return v.data
@@ -642,24 +706,33 @@ func (v Value) Addr() Value {
 	case v.flag&flagRefBox != 0:
 		data = v.data
 	case v.flag&flagField != 0 && v.baseTyp != nil && v.baseTyp.rt != nil:
-		// Scalar/string fields: getField returns the value; Addr must yield a
-		// fat pointer so Interface().(*T) / Unmarshaler methods can write back
-		// (json Number in struct fields). Do not set flagFatPtr: that flag means
-		// "data is a fat ptr to a slot of this Value's type" (Elem of &p), so
-		// dataWord/Interface would FatPtrGet and pack the scalar as *T.
-		// Here data IS the *T (same shape as ValueOf(&local)), matching New's
-		// *scalar Interface path once type-assert wraps box|fat-ptr.
+		// getField returns the value; Addr must yield a fat pointer (or object
+		// ref for struct/array) so Interface().(*T) / Unmarshaler methods can
+		// write back. Scalars/strings AND slice/map/iface/pointer fields need
+		// the slot address — dataWord() is the value itself and broke
+		// *json.RawMessage / *jsontext.Value UnmarshalJSON (json UnmarshalNulls).
+		// Do not set flagFatPtr: that flag means "data is a fat ptr to a slot of
+		// this Value's type" (Elem of &p), so dataWord/Interface would FatPtrGet.
+		switch v.Kind() {
+		case Struct, Array:
+			data = v.dataWord()
+		default:
+			data = runtime.ReflectCallAddrField(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot)
+			return Value{typ: asRtype(pt), data: data}
+		}
+	case v.flag&flagIndex != 0 && v.baseTyp != nil && v.baseTyp.rt != nil:
+		// Scalar/string elems: Index stores the value; Addr must yield a fat
+		// pointer to the array slot (json *CallCheck MarshalJSON via Addr).
+		// Struct/array elems: the object/array ref is already the *T data.
 		switch v.Kind() {
 		case Bool, Int, Int8, Int16, Int32, Int64,
 			Uint, Uint8, Uint16, Uint32, Uint64, Uintptr,
 			Float32, Float64, Complex64, Complex128, String:
-			data = runtime.ReflectCallAddrField(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot)
+			data = runtime.ReflectCallAddrIndex(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot)
 			return Value{typ: asRtype(pt), data: data}
 		default:
 			data = v.dataWord()
 		}
-	case v.flag&flagIndex != 0:
-		data = v.dataWord()
 	}
 	return Value{typ: asRtype(pt), data: data}
 }
@@ -797,11 +870,48 @@ func (v Value) setSlot(boxed unsafe.Pointer) {
 		return
 	}
 	if v.flag&flagIndex != 0 && v.baseTyp != nil && v.baseTyp.rt != nil {
+		// Struct/array elems are object refs; SetIndex replaces the slot and
+		// orphans v.data (json SetZero then Field.Set on the same Index Value).
+		// Reuse New().Elem in-place copy with flagIndex cleared.
+		if v.Kind() == Struct || v.Kind() == Array {
+			v2 := v
+			v2.flag &^= flagIndex
+			v2.setSlot(boxed)
+			return
+		}
 		runtime.ReflectCallSetIndex(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot, boxed)
 		return
 	}
 	// ValueOf(&local).Elem(): data is $go.ptr.*; store through class set.
+	// Scalars: ReflectSetBox* accepts both $go.box.* (New) and $go.ptr.*
+	// (ValueOf(&x)). ReflectFatPtrSet only understands fat pointers and
+	// mis-handles nested-pointer Elem leftovers (InterfaceSet **int).
 	if v.flag&flagFatPtr != 0 {
+		switch v.Kind() {
+		case Bool, Int, Int8, Int16, Int32:
+			runtime.ReflectSetBoxI32(v.data, runtime.ReflectUnboxI32(boxed))
+			return
+		case Int64:
+			runtime.ReflectSetBoxI64(v.data, runtime.ReflectUnboxI64(boxed))
+			return
+		case Uint, Uint8, Uint16, Uint32, Uintptr:
+			runtime.ReflectSetBoxI32(v.data, runtime.ReflectUnboxI32(boxed))
+			return
+		case Uint64:
+			runtime.ReflectSetBoxI64(v.data, runtime.ReflectUnboxI64(boxed))
+			return
+		case Float32:
+			runtime.ReflectSetBoxF32(v.data, runtime.ReflectUnboxF32(boxed))
+			return
+		case Float64:
+			runtime.ReflectSetBoxF64(v.data, runtime.ReflectUnboxF64(boxed))
+			return
+		case String:
+			runtime.ReflectSetBoxString(v.data, runtime.ReflectString(boxed))
+			return
+		case Pointer:
+			boxed = runtime.ReflectNormalizeScalarPtr(boxed)
+		}
 		runtime.ReflectFatPtrSet(v.data, boxed)
 		return
 	}
@@ -879,7 +989,48 @@ func (v Value) Set(x Value) {
 		v.setSlot(packed)
 		return
 	}
+	// *Struct/*Array slots store the object ref (objptr), not $go.ptr.*.
+	// dataWord of New(T) Normalize-converts the box to a fat ptr; FatPtrSet
+	// then illegal-casts that into the *Struct slot (json nil *T alloc).
+	// *Slice/*Map/… keep the Normalize path — New([]T) boxes a slice header
+	// cell; the *[]T value is a pointer to that cell, not the slice itself.
+	if v.Kind() == Pointer && v.typ != nil {
+		if et := v.Type().Elem(); et != nil && (et.Kind() == Struct || et.Kind() == Array) {
+			var obj unsafe.Pointer
+			switch {
+			case x.flag&flagRefBox != 0:
+				obj = runtime.ReflectUnboxRef(x.data)
+			case x.flag&flagFatPtr != 0:
+				obj = runtime.ReflectFatPtrGet(x.data)
+			default:
+				obj = x.dataWord()
+			}
+			v.setSlotObjPtr(obj)
+			return
+		}
+	}
 	v.setSlot(x.dataWord())
+}
+
+// setSlotObjPtr stores an object-pointer word (*Struct/*Array) without
+// ReflectNormalizeScalarPtr (which would wrap a New box as $go.ptr.ref).
+func (v Value) setSlotObjPtr(obj unsafe.Pointer) {
+	if v.flag&flagField != 0 && v.baseTyp != nil && v.baseTyp.rt != nil {
+		runtime.ReflectCallSetField(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot, obj)
+		return
+	}
+	if v.flag&flagIndex != 0 && v.baseTyp != nil && v.baseTyp.rt != nil {
+		runtime.ReflectCallSetIndex(runtime.ReflectExtra(v.baseTyp.rt), v.base, v.slot, obj)
+		return
+	}
+	if v.flag&flagFatPtr != 0 {
+		runtime.ReflectFatPtrSet(v.data, obj)
+		return
+	}
+	if v.flag&flagRefBox != 0 {
+		runtime.ReflectSetBoxRef(v.data, obj)
+		return
+	}
 }
 
 func (v Value) SetBool(x bool) {
@@ -1170,6 +1321,10 @@ func (v Value) Call(in []Value) []Value {
 		return []Value{ValueOf(f(uint(in[0].Uint()), int16(in[1].Int())))}
 	case func(uint, int8) uint:
 		return []Value{ValueOf(f(uint(in[0].Uint()), int8(in[1].Int())))}
+	case func(int32) bool:
+		return []Value{ValueOf(f(int32(in[0].Int())))}
+	case func(int64) bool:
+		return []Value{ValueOf(f(in[0].Int()))}
 	case func(func() bool):
 		// issue52788a: Call a concrete func(func() bool) with a MakeFunc
 		// arg. Wrap via Value.Call so we don't need a func() bool Interface
@@ -1251,7 +1406,69 @@ func (v Value) SetMapIndex(key, elem Value) {
 		// delete — not required for json exit; no-op for now
 		return
 	}
-	runtime.ReflectMapAssign(v.dataWord(), key.Interface(), elem.Interface())
+	runtime.ReflectMapAssign(v.dataWord(), mapIndexSnapshot(key), mapIndexSnapshot(elem))
+}
+
+// mapIndexSnapshot boxes key/elem for map storage without aliasing New().Elem()
+// scratch (struct/array object refs; named scalar boxes reused across keys).
+func mapIndexSnapshot(v Value) any {
+	switch v.Kind() {
+	case Struct, Array:
+		dst := New(v.Type()).Elem()
+		if v.Kind() == Struct {
+			n := v.NumField()
+			for i := 0; i < n; i++ {
+				df := dst.Field(i)
+				df.flag &^= flagRO
+				if df.flag&flagAddr == 0 {
+					continue
+				}
+				df.Set(v.Field(i))
+			}
+		} else {
+			n := v.Len()
+			for i := 0; i < n; i++ {
+				dst.Index(i).Set(v.Index(i))
+			}
+		}
+		return runtime.ReflectIface(v.typ.rt, dst.dataWord())
+	}
+	// Named scalars: Interface() keeps identity but aliases the mutable box.
+	if v.typ != nil && v.typ.PkgPath() != "" && v.typ.rt != nil {
+		switch v.Kind() {
+		case Bool:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(v.Bool())))
+		case Int:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(int(v.Int()))))
+		case Int8:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(int8(v.Int()))))
+		case Int16:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(int16(v.Int()))))
+		case Int32:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(int32(v.Int()))))
+		case Int64:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(v.Int())))
+		case Uint:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(uint(v.Uint()))))
+		case Uint8:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(uint8(v.Uint()))))
+		case Uint16:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(uint16(v.Uint()))))
+		case Uint32:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(uint32(v.Uint()))))
+		case Uint64:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(v.Uint())))
+		case Uintptr:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(uintptr(v.Uint()))))
+		case Float32:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(float32(v.Float()))))
+		case Float64:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(v.Float())))
+		case String:
+			return runtime.ReflectIface(v.typ.rt, runtime.ReflectData(any(runtime.ReflectString(v.dataWord()))))
+		}
+	}
+	return v.Interface()
 }
 
 func (v Value) Grow(n int) {
@@ -1366,23 +1583,23 @@ func (it *MapIter) Value() Value {
 }
 
 // mapIterBox rebuilds a reflect.Value for a map key/elem typed as typ from an
-// any snapshot (ReflectMapPairs). PackAny on a []any element can yield a
-// shape that ReflectIfaceFromData treats as nil; re-box via ReflectIface from
-// the concrete ValueOf, matching MapIndex's Interface/Elem behavior.
+// any snapshot (ReflectMapPairs). Interface elems must match MapIndex:
+// ReflectPackAny of the stored any (already a $go.iface). Re-boxing via
+// ValueOf+ReflectIface double-wraps and leaves IsNil=false with a nil
+// concrete value — json's n==1 map path then panics Set on newAddressableValue(nil).
 func mapIterBox(typ *rtype, x any) Value {
 	if typ == nil {
 		return ValueOf(x)
 	}
-	if Kind(typ.kind) == Interface {
+	// Use typ.Kind() — wrap() only sets .rt; .kind stays 0 (Invalid).
+	// Kind(typ.kind)==Interface was always false, so iface map elems took
+	// ReflectData (unwrap payload) and broke MapRange/SetIterValue for
+	// map[string]any (json n==1 deterministic marshal → Set RO panic).
+	if typ.Kind() == Interface {
 		if x == nil {
 			return Value{typ: typ, data: nil}
 		}
-		cv := ValueOf(x)
-		if !cv.IsValid() || cv.typ == nil || cv.typ.rt == nil {
-			return Value{typ: typ, data: runtime.ReflectPackAny(x)}
-		}
-		iface := runtime.ReflectIface(cv.typ.rt, cv.dataWord())
-		return Value{typ: typ, data: runtime.ReflectPackAny(iface)}
+		return Value{typ: typ, data: runtime.ReflectPackAny(x)}
 	}
 	return Value{typ: typ, data: runtime.ReflectData(x)}
 }
@@ -1412,7 +1629,17 @@ func TypeAssert[T any](v Value) (T, bool) {
 	if !v.IsValid() {
 		return zero, false
 	}
-	i := v.Interface()
+	var i any
+	if v.Kind() == Pointer && v.flag&(flagFatPtr|flagField|flagIndex) == 0 && v.typ != nil {
+		switch v.Type().Elem().Kind() {
+		case Slice, Map, Interface, Chan, Func:
+			i = runtime.ReflectIface(v.typ.rt, runtime.ReflectNormalizeScalarPtr(v.data))
+		default:
+			i = v.Interface()
+		}
+	} else {
+		i = v.Interface()
+	}
 	if i == nil {
 		return zero, false
 	}
@@ -1924,12 +2151,32 @@ func (t *rtype) Field(i int) StructField {
 		typeKey = runtime.ReflectTypeName(t.rt)
 	}
 	// Unexported fields carry the defining package path (issue10332).
-	if f.Name != "" && f.Name[0] >= 'a' && f.Name[0] <= 'z' {
+	// ASCII lowercase plus non-letter starters (_); non-ASCII names like "À"
+	// stay exported (empty PkgPath) so json TestMarshalUncommonFieldNames works
+	// without pulling unicode tables into fmt float.
+	if f.Name != "" && !exportedIdent(f.Name) {
 		if i := lastDot(typeKey); i >= 0 {
 			f.PkgPath = typeKey[:i]
+		} else if typeKey != "" {
+			f.PkgPath = typeKey
+		} else {
+			f.PkgPath = "?"
 		}
 	}
 	return f
+}
+
+// exportedIdent reports whether name looks like an exported Go identifier.
+// ASCII A–Z only — non-ASCII is treated as exported (PkgPath left empty).
+func exportedIdent(name string) bool {
+	if name == "" {
+		return false
+	}
+	c := name[0]
+	if c < 0x80 {
+		return 'A' <= c && c <= 'Z'
+	}
+	return true
 }
 
 func (t *rtype) FieldByIndex(index []int) StructField {

@@ -55,6 +55,10 @@ func ReflectCallSetField(extra unsafe.Pointer, data unsafe.Pointer, i int, v uns
 // ReflectCallAddrField calls $go.extra.struct.addrField(data, i) → fat/*T ptr.
 func ReflectCallAddrField(extra unsafe.Pointer, data unsafe.Pointer, i int) unsafe.Pointer
 
+// ReflectCallAddrIndex calls $go.extra.slice.addrIndex(data, i) → fat/*T ptr
+// to a slice/array element slot (json CallCheck Addr().(Marshaler)).
+func ReflectCallAddrIndex(extra unsafe.Pointer, data unsafe.Pointer, i int) unsafe.Pointer
+
 // ReflectCallIndex calls $go.extra.slice.index(data, i) → anyref.
 func ReflectCallIndex(extra unsafe.Pointer, data unsafe.Pointer, i int) unsafe.Pointer
 
@@ -172,6 +176,12 @@ func ReflectIfaceFromData(data unsafe.Pointer) any
 // Body-less: desc fills (identity cast).
 func ReflectPackAny(i any) unsafe.Pointer
 
+// ReflectPtrRefOrKeep: if loaded is $go.ptr.ref (New(*[]T) cell pointer),
+// return loaded so Cap/Set address the cell; otherwise return keep (fat ptr
+// to an &local slot that already holds the slice/map ref).
+// Body-less: desc fills via ref.test.
+func ReflectPtrRefOrKeep(keep, loaded unsafe.Pointer) unsafe.Pointer
+
 // ReflectStructNumField reads $go.extra.struct.numField.
 func ReflectStructNumField(extra unsafe.Pointer) int
 
@@ -270,6 +280,12 @@ func ReflectFatPtrGet(data unsafe.Pointer) unsafe.Pointer
 // ReflectFatPtrSet stores through a $go.ptr.ref fat pointer.
 // Body-less: desc fills call_ref through ptr.class.set.
 func ReflectFatPtrSet(data unsafe.Pointer, v unsafe.Pointer)
+
+// ReflectNormalizeScalarPtr converts reflect.New's $go.box.* (scalars or
+// $go.box.ref for *T/map/slice) into a $go.ptr.* fat pointer (or leaves fat
+// ptrs / null unchanged) so Set into an addressable pointer slot type-checks
+// (json InterfaceSet nil *int / **int fill).
+func ReflectNormalizeScalarPtr(v unsafe.Pointer) unsafe.Pointer
 
 // ReflectMakeMap allocates an empty hmap (all map types share one layout).
 func ReflectMakeMap() unsafe.Pointer {

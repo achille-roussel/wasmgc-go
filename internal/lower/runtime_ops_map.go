@@ -66,9 +66,17 @@ func (rt *runtimeLower) expandMapGet(s *ir.Assign, in *ir.Instr, n *int) ([]ir.S
 
 	valT := rt.newVar("mval", dstTy)
 	pre = append(pre, &ir.VarDef{Var: valT})
-	zero, err := rt.zeroExpr(dstTy)
-	if err != nil {
-		return nil, err
+	// *Struct/*[N]T share IR with the value type; missing must be null, not
+	// a freshly allocated zero struct (map[K]*T miss would otherwise be non-nil).
+	var zero ir.Expr
+	if in.Field == "objptr" {
+		zero = &ir.Instr{Op: ir.OpRefNull, Type: dstTy}
+	} else {
+		var zerr error
+		zero, zerr = rt.zeroExpr(dstTy)
+		if zerr != nil {
+			return nil, zerr
+		}
 	}
 	pre = append(pre, assignV(valT, zero))
 
@@ -76,7 +84,7 @@ func (rt *runtimeLower) expandMapGet(s *ir.Assign, in *ir.Instr, n *int) ([]ir.S
 	if in.Field == "" || in.Field == "iface" || in.Field == "ref" && in.Global == "" {
 		// Already iface or opaque ref stored as iface.
 		unbox = []ir.Stmt{assignV(valT, useV(ifaceV))}
-	} else if in.Field == "ref" {
+	} else if in.Field == "ref" || in.Field == "objptr" {
 		data := &ir.Instr{
 			Op:    ir.OpStructGet,
 			Type:  typeIface,

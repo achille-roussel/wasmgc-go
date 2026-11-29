@@ -1,35 +1,13 @@
 # encoding/json — wasmgc-go test skips
 BenchmarkTypeFieldsCache — reflect.StructOf (encoding/json/bench_test.go; field list not a constant struct in B)
 TestBlocking — lower/runtime/reflect gaps in encoding/json tests
-TestCaseSensitivity — lower/runtime/reflect gaps in encoding/json tests
 TestDecoderMaxBytesError — lower/runtime/reflect gaps in encoding/json tests
-TestEncodePointerString — lower/runtime/reflect gaps in encoding/json tests
 TestEncoderErrorAndReuseEncodeState — lower/runtime/reflect gaps in encoding/json tests
 TestHTTPDecoding — lower/runtime/reflect gaps in encoding/json tests
 TestInvalidUnmarshal — lower/runtime/reflect gaps in encoding/json tests
-TestMarshal — lower/runtime/reflect gaps in encoding/json tests
 TestMarshalErrorAndReuseEncodeState — lower/runtime/reflect gaps in encoding/json tests
-TestMarshalRawMessageValue — lower/runtime/reflect gaps in encoding/json tests
-TestMarshalUncommonFieldNames — lower/runtime/reflect gaps in encoding/json tests
-TestMergeComposite — lower/runtime/reflect gaps in encoding/json tests
-TestNilMarshalerTextMapKey — lower/runtime/reflect gaps in encoding/json tests
-TestNullRawMessage — lower/runtime/reflect gaps in encoding/json tests
-TestPointerReceiver — lower/runtime/reflect gaps in encoding/json tests
-TestRawMessage — lower/runtime/reflect gaps in encoding/json tests
-TestRefUnmarshal — lower/runtime/reflect gaps in encoding/json tests
 TestSamePointerNoCycle — lower/runtime/reflect gaps in encoding/json tests
 TestSliceNoCycle — lower/runtime/reflect gaps in encoding/json tests
-TestStringKind — lower/runtime/reflect gaps in encoding/json tests
-TestStringOption — lower/runtime/reflect gaps in encoding/json tests
-TestStructTagObjectKey — lower/runtime/reflect gaps in encoding/json tests
 TestSynctestMarshal — lower/runtime/reflect gaps in encoding/json tests
-TestUnmarshalEmbeddedUnexported — lower/runtime/reflect gaps in encoding/json tests
-TestUnmarshalMapWithTextUnmarshalerStringKey — lower/runtime/reflect gaps in encoding/json tests
-TestUnmarshalMarshal — lower/runtime/reflect gaps in encoding/json tests
 TestUnmarshalMaxDepth — lower/runtime/reflect gaps in encoding/json tests
-TestUnmarshalNulls — lower/runtime/reflect gaps in encoding/json tests
-TestUnmarshalRescanLiteralMangledUnquote — lower/runtime/reflect gaps in encoding/json tests
-TestUnmarshalUnexported — lower/runtime/reflect gaps in encoding/json tests
 TestUnsupportedValues — lower/runtime/reflect gaps in encoding/json tests
-TestUnmarshal — lower/runtime/reflect gaps in encoding/json tests
-TestInterfaceSet — lower/runtime/reflect gaps in encoding/json tests

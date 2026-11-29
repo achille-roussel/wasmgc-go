@@ -306,6 +306,103 @@ func (g *gen) fillReflectFatPtrGet() {
 	g.replaceBody(name, []*ir.Var{data}, []ir.Type{anyT}, body)
 }
 
+// fillReflectNormalizeScalarPtr: box → fat ptr (addr of .v); pass through
+// existing $go.ptr.* / null. Used when Set stores New(scalar) into *scalar slots.
+func (g *gen) fillReflectNormalizeScalarPtr() {
+	name := "runtime.ReflectNormalizeScalarPtr"
+	f := g.mod.LookupFunc(name)
+	if f == nil || !emptyBody(f) {
+		return
+	}
+	g.ensureFatPtrScalarTypes()
+	g.ensureFatPtrRefTypes()
+	g.ensureBoxString()
+	g.ensureBoxRef()
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	v := &ir.Var{Name: "v", Typ: anyT}
+	// Fallthrough: already a fat ptr / unknown — return as-is.
+	var chain ir.Region = &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+		&ir.Name{Raw: "v", Var: v},
+	}}}}
+	wrapBox := func(boxName, ptrName string, elseBody ir.Region) ir.Region {
+		boxTy := &ir.Ref{Named: boxName}
+		ptrTy := &ir.Ref{Named: ptrName}
+		addr := &ir.Instr{
+			Op:    ir.OpAddr,
+			Type:  ptrTy,
+			Field: "v",
+			Str:   boxName,
+			Args: []ir.Expr{&ir.Instr{
+				Op: ir.OpRefCast, Type: boxTy, Args: []ir.Expr{&ir.Name{Raw: "v", Var: v}},
+			}},
+		}
+		return &ir.Seq{Stmts: []ir.Stmt{
+			&ir.If{
+				Cond: &ir.Instr{Op: ir.OpRefTest, Type: boxTy, Args: []ir.Expr{&ir.Name{Raw: "v", Var: v}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.Return{Results: []ir.Expr{&ir.Instr{
+						Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{addr},
+					}}},
+				}},
+				Else: elseBody,
+			},
+		}}
+	}
+	// New(*T) / New(map)/… boxes → $go.ptr.ref; scalars → typed $go.ptr.*.
+	chain = wrapBox("$go.box.ref", "$go.ptr.ref", chain)
+	chain = wrapBox("$go.box.string", "$go.ptr.ref", chain)
+	chain = wrapBox("$go.box.f64", "$go.ptr.f64", chain)
+	chain = wrapBox("$go.box.f32", "$go.ptr.f32", chain)
+	chain = wrapBox("$go.box.i64", "$go.ptr.i64", chain)
+	chain = wrapBox("$go.box.i32", "$go.ptr.i32", chain)
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "v", Var: v}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+				&ir.Instr{Op: ir.OpRefNull, Type: anyT},
+			}}}},
+			Else: chain,
+		},
+		&ir.Unreachable{},
+	}}
+	g.replaceBody(name, []*ir.Var{v}, []ir.Type{anyT}, body)
+}
+
+// fillReflectPtrRefOrKeep: if loaded is $go.ptr.ref return it; else return keep.
+func (g *gen) fillReflectPtrRefOrKeep() {
+	name := "runtime.ReflectPtrRefOrKeep"
+	f := g.mod.LookupFunc(name)
+	if f == nil || !emptyBody(f) {
+		return
+	}
+	g.ensureFatPtrRefTypes()
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	keep := &ir.Var{Name: "keep", Typ: anyT}
+	loaded := &ir.Var{Name: "loaded", Typ: anyT}
+	ptrTy := &ir.Ref{Named: "$go.ptr.ref"}
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "loaded", Var: loaded}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+				&ir.Name{Raw: "keep", Var: keep},
+			}}}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpRefTest, Type: ptrTy, Args: []ir.Expr{&ir.Name{Raw: "loaded", Var: loaded}}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+						&ir.Name{Raw: "loaded", Var: loaded},
+					}}}},
+					Else: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+						&ir.Name{Raw: "keep", Var: keep},
+					}}}},
+				},
+			}},
+		},
+		&ir.Unreachable{},
+	}}
+	g.replaceBody(name, []*ir.Var{keep, loaded}, []ir.Type{anyT}, body)
+}
+
 func (g *gen) fillReflectFatPtrSet() {
 	name := "runtime.ReflectFatPtrSet"
 	f := g.mod.LookupFunc(name)
