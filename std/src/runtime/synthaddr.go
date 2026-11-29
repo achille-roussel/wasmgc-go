@@ -6,14 +6,10 @@ import "unsafe"
 // Wasm GC has no integer address space; invent stable uintptrs so consecutive
 // array element pointers differ by the Go element size (fixedbugs/bug260).
 //
-// &arr[i] for struct/array elems is an object pointer (the element ref), not a
-// fat pointer — lower.NoteElemAddr records baseID+index*elemsize keyed by that
-// element so Pointer/%p can still recover the packing delta.
-//
-// Kept in this file (not rtype.go) so EnsureMaps' typecheck of rtype.go does
-// not see map[unsafe.Pointer] and keep every hash* (TestSpecializeMapHashesIntOnly).
-// Map keys use the map runtime's iface-boxed equality — not unsafe.Pointer ==,
-// which ref.cast→eqref traps on non-eq anyrefs (bug257 / crypto).
+// Kept out of rtype.go so EnsureMaps' typecheck does not see map[unsafe.Pointer]
+// and keep every hash* (TestSpecializeMapHashesIntOnly). Map keys use the map
+// runtime's iface-boxed equality — Go unsafe.Pointer == ref.cast→eqref traps
+// on non-eq anyrefs (bug257/crypto).
 var (
 	synthBaseIDs   map[unsafe.Pointer]uintptr
 	synthElemAddrs map[unsafe.Pointer]uintptr

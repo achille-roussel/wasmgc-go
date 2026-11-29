@@ -494,7 +494,9 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 	if err := child.preinstallClosureCells(lit.Body); err != nil {
 		return err
 	}
-	// Skip preinstallAddrTakenCells — see pkg.go (issue48318).
+	if err := child.preinstallAddrTakenCells(lit.Body); err != nil {
+		return err
+	}
 	body, err := child.stmtBlock(lit.Body)
 	if err != nil {
 		return err
@@ -1733,7 +1735,7 @@ func (fl *funcLower) preinstallAddrTakenCells(body *ast.BlockStmt) error {
 			return
 		}
 		fl.markAssigned(obj)
-		if err := fl.ensureCaptureCellEarly(obj); err != nil && first == nil {
+		if err := fl.ensureCellEarly(obj, true); err != nil && first == nil {
 			first = err
 		}
 	}
@@ -1973,12 +1975,16 @@ func (fl *funcLower) paramVarByName(name string) *ir.Var {
 }
 
 func (fl *funcLower) ensureCaptureCellEarly(obj types.Object) error {
+	return fl.ensureCellEarly(obj, false)
+}
+
+func (fl *funcLower) ensureCellEarly(obj types.Object, addrTaken bool) error {
 	if obj == nil {
 		return nil
 	}
-	// Range iter vars are normally capture-by-value, but &v (escape.go
-	// range_escapes) still needs a cell. Callers that only want closure
-	// capture skip those via planCaptures; preinstallAddrTakenCells must box.
+	if !addrTaken && fl.rangeIterVars[obj] {
+		return nil
+	}
 	if !fl.pkg.varNeedsCell(obj) {
 		return nil
 	}

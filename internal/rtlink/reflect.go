@@ -135,7 +135,7 @@ func scanSynthNeeds(mod *ir.Module) bool {
 
 // ensureSynthAddr links synthaddr.go when NoteElemAddr is referenced but
 // missing (EnsureMaps loads rtype.go without synth maps). Map runtime must
-// already be present — EnsureMaps first — so AppendFiles only adds synth.
+// already be present for map[unsafe.Pointer] identity.
 func ensureSynthAddr(mod *ir.Module, rewriteDir string) error {
 	if !scanSynthNeeds(mod) || mod.LookupFunc("runtime.NoteElemAddr") != nil {
 		return nil

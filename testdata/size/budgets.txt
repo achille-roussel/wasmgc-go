@@ -17,10 +17,12 @@ println	2048
 # recursive named-slice Index/Elem stand-in handling add ~400 B when reflect
 # is live in fmt float; keep hello ≤250 KiB, raise float by 1 KiB only.
 # stdlib20: fmt %p consults LookupSynthAddr (bug260 packing deltas for &arr[i]
-# object elems). Tiny slice-backed table + SynthAddr method ≈ +1.5 KiB in
-# fmt-using corpora; raise hello +1 KiB and float +2 KiB (still under prior
-# #77 float ceiling of 310 KiB).
-m8_fmt_hello	251000
+# object elems). NoteElemAddr tables use map[unsafe.Pointer] (iface-boxed eq;
+# Go unsafe.Pointer == traps via ref.cast→eqref) kept in synthaddr.go so
+# EnsureMaps int-only hash specialization stays clean — but every &arr[i] of
+# struct/array elems pulls map runtime into fmt corpora ≈ +16 KiB hello /
+# +6 KiB float / +16 KiB quote vs slice-only tables.
+m8_fmt_hello	270000
 m8_fmt_map	300000
-m8_fmt_float	303000
-m8_fmt_quote	270000
+m8_fmt_float	312000
+m8_fmt_quote	285000

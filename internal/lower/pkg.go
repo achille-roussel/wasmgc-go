@@ -633,9 +633,9 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	if err := fl.preinstallClosureCells(fd.Body); err != nil {
 		return nil, err
 	}
-	// Do not preinstallAddrTakenCells: boxing every &x local before lowering
-	// breaks encoding/xml Unmarshal (typeparam/issue48318). Lazy cell creation
-	// in addrOf plus plainDirty / writeVar is enough for sieve2 and escape.go.
+	if err := fl.preinstallAddrTakenCells(fd.Body); err != nil {
+		return nil, err
+	}
 
 	body, err := fl.stmtBlock(fd.Body)
 	if err != nil {

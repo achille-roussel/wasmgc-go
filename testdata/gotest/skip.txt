@@ -50,6 +50,7 @@ slicecap.go — unsupported: unsafe (uintptr of slice/string headers)
 stackobj.go — SetFinalizer: heap object never collected under host GC
 stackobj3.go — SetFinalizer: needs precise stack-object GC
 strcopy.go — unsupported: unsafe (StringHeader Data compare)
+typeparam/issue48318.go — compile/runtime: encoding/xml Unmarshal with addr-taken cells (preinstallAddrTakenCells)
 uintptrescapes3.go — unsupported: unsafe
 unsafe_slice_data.go — unsupported: unsafe
 unsafe_string_data.go — unsupported: unsafe

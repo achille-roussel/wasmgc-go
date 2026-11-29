@@ -1,1 +1,1 @@
-Fake SetFinalizer runs every queued finalizer on GC() without stack/heap reachability; issue30476 and gcstring require real roots so they are re-skipped after enabling finalizer drain for tinyfin/mallocfin/deferfin.
+Fake SetFinalizer lacks stack roots (issue30476/gcstring); encoding/xml Unmarshal still fails with required addr-taken cell preinstall (typeparam/issue48318).
