@@ -271,6 +271,11 @@ func ReflectFatPtrGet(data unsafe.Pointer) unsafe.Pointer
 // Body-less: desc fills call_ref through ptr.class.set.
 func ReflectFatPtrSet(data unsafe.Pointer, v unsafe.Pointer)
 
+// ReflectNormalizeScalarPtr converts reflect.New's $go.box.* *scalar into a
+// $go.ptr.* fat pointer (or leaves fat ptrs / null unchanged) so Set into an
+// addressable *scalar slot type-checks (json InterfaceSet nil *int fill).
+func ReflectNormalizeScalarPtr(v unsafe.Pointer) unsafe.Pointer
+
 // ReflectMakeMap allocates an empty hmap (all map types share one layout).
 func ReflectMakeMap() unsafe.Pointer {
 	return unsafe.Pointer(makemap(0))

@@ -964,18 +964,30 @@ func (g *gen) emitSetFieldFunc(tr *typeRec, st *types.Struct, wasmName string) s
 			if wi < len(wasmFields) {
 				fieldIR = wasmFields[wi].Type
 			}
-			unboxed := g.unboxAnyToField(f.Type(), &ir.Name{Raw: "v", Var: val}, fieldIR)
 			fname := f.Name()
 			if wi < len(wasmFields) {
 				fname = wasmFields[wi].Name
 			} else if fname == "_" {
 				fname = fmt.Sprintf("_%d", fi)
 			}
-			set := &ir.ExprStmt{X: &ir.Instr{
-				Op: ir.OpStructSet, Type: sty, Field: fname,
-				Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}, unboxed},
-			}}
-			then = &ir.Seq{Stmts: []ir.Stmt{set, &ir.Return{}}}
+			// *scalar fields store $go.ptr.*; reflect.New returns $go.box.*.
+			// Normalize box|fat-ptr|null before struct.set (json EncodePointerString,
+			// string-option Pointer*, RefUnmarshal *Ref).
+			if boxName, ptrIR, ok := scalarPtrStoreShape(f.Type(), fieldIR); ok {
+				norm, stmts := g.normalizeBoxOrFatPtr(val, boxName, ptrIR)
+				set := &ir.ExprStmt{X: &ir.Instr{
+					Op: ir.OpStructSet, Type: sty, Field: fname,
+					Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}, norm},
+				}}
+				then = &ir.Seq{Stmts: append(append([]ir.Stmt{}, stmts...), set, &ir.Return{})}
+			} else {
+				unboxed := g.unboxAnyToField(f.Type(), &ir.Name{Raw: "v", Var: val}, fieldIR)
+				set := &ir.ExprStmt{X: &ir.Instr{
+					Op: ir.OpStructSet, Type: sty, Field: fname,
+					Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}, unboxed},
+				}}
+				then = &ir.Seq{Stmts: []ir.Stmt{set, &ir.Return{}}}
+			}
 		}
 		chain = &ir.If{
 			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
@@ -1025,6 +1037,67 @@ func (g *gen) boxFieldToAny(ft types.Type, val ir.Expr) ir.Expr {
 		}
 	}
 	return asAny(val)
+}
+
+// scalarPtrStoreShape reports whether ft is *scalar (incl. named basics like
+// json.Ref) stored as $go.ptr.*, and which $go.box.* New uses for the pointee.
+func scalarPtrStoreShape(ft types.Type, fieldIR ir.Type) (boxName string, ptrIR ir.Type, ok bool) {
+	if ft == nil {
+		return "", nil, false
+	}
+	p, isPtr := types.Unalias(ft).(*types.Pointer)
+	if !isPtr {
+		return "", nil, false
+	}
+	elem := types.Unalias(p.Elem())
+	if n, isNamed := elem.(*types.Named); isNamed {
+		elem = types.Unalias(n.Underlying())
+	}
+	b, isBasic := elem.(*types.Basic)
+	if !isBasic {
+		return "", nil, false
+	}
+	switch b.Kind() {
+	case types.Bool, types.Int, types.Int8, types.Int16, types.Int32,
+		types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uintptr:
+		boxName = "$go.box.i32"
+	case types.Int64, types.Uint64:
+		boxName = "$go.box.i64"
+	case types.Float32:
+		boxName = "$go.box.f32"
+	case types.Float64:
+		boxName = "$go.box.f64"
+	case types.String:
+		boxName = "$go.box.string"
+	default:
+		return "", nil, false
+	}
+	ptrIR = fieldIR
+	if ptrIR == nil {
+		if t, err := mapTypeApprox(ft); err == nil {
+			ptrIR = t
+		}
+	}
+	if ptrIR == nil {
+		return "", nil, false
+	}
+	// Only when the Wasm field is a fat pointer (not a shared struct/array ref).
+	if r, isRef := ptrIR.(*ir.Ref); !isRef || !strings.HasPrefix(r.Named, "$go.ptr.") {
+		return "", nil, false
+	}
+	return boxName, ptrIR, true
+}
+
+// normalizeBoxOrFatPtr converts reflect.New's $go.box.* or ValueOf(&x)'s
+// $go.ptr.* (or null) into the fat-pointer shape struct fields store.
+func (g *gen) normalizeBoxOrFatPtr(val *ir.Var, boxName string, ptrIR ir.Type) (ir.Expr, []ir.Stmt) {
+	out, stmts, err := g.loadRecvPtrFromBoxOrFatPtr(val, ptrIR, boxName)
+	if err != nil {
+		// Fall back to a plain cast — same as unboxAnyToField.
+		anyCast := &ir.Instr{Op: ir.OpRefCast, Type: ptrIR, Args: []ir.Expr{&ir.Name{Raw: "v", Var: val}}}
+		return anyCast, nil
+	}
+	return out, stmts
 }
 
 // unboxAnyToField converts a boxed anyref (from reflect.Value.data) into the

@@ -130,12 +130,10 @@ type StructField struct {
 }
 
 // IsExported reports whether the field is exported.
+// Matches go/src/reflect: exported fields have an empty PkgPath.
+// (ASCII A–Z checks wrongly treat Unicode names like "À" as unexported.)
 func (f StructField) IsExported() bool {
-	if f.Name == "" {
-		return false
-	}
-	c := f.Name[0]
-	return 'A' <= c && c <= 'Z'
+	return f.PkgPath == ""
 }
 
 type StructTag string
@@ -290,6 +288,11 @@ func (v Value) IsNil() bool {
 		if v.flag&flagRefBox != 0 {
 			return runtime.ReflectUnboxRef(v.data) == nil
 		}
+		// flagFatPtr / flagField / flagIndex: data addresses a slot; nil means
+		// the loaded pointer word is null (InterfaceSet **int→nil *int).
+		if v.flag&(flagFatPtr|flagField|flagIndex) != 0 {
+			return v.dataWord() == nil
+		}
 		return v.data == nil
 	case Interface, Slice, Map, Chan, Func, UnsafePointer:
 		return v.dataWord() == nil
@@ -364,7 +367,14 @@ func (v Value) Elem() Value {
 	}
 	switch v.Kind() {
 	case Pointer:
-		if v.data == nil {
+		// Prefer dataWord for field/index slots: Field.Set writes the parent
+		// via setField but leaves v.data stale (json EncodePointerString does
+		// v.Set(New(T)); v.Elem().Set(...)).
+		ptrData := v.data
+		if v.flag&(flagField|flagIndex) != 0 {
+			ptrData = v.dataWord()
+		}
+		if ptrData == nil {
 			return Value{}
 		}
 		et := runtime.ReflectPtrElem(runtime.ReflectExtra(v.typ.rt))
@@ -377,8 +387,17 @@ func (v Value) Elem() Value {
 			// newAddressableValue). Further Elem through a boxed *scalar/*struct
 			// unboxes then dereferences.
 			switch elem.Kind() {
-			case Map, Slice, Interface, Chan, Func, Pointer:
+			case Map, Slice, Interface, Chan, Func:
 				return Value{typ: elem, data: v.data, flag: fl | flagRefBox}
+			case Pointer:
+				// Nil boxed pointer: keep the box (New(*T).Elem() must stay
+				// settable). Non-nil: unbox so **T.Elem() does not share the
+				// **T box with *T (json InterfaceSet shallow-copy path).
+				ptr := runtime.ReflectUnboxRef(v.data)
+				if ptr == nil {
+					return Value{typ: elem, data: v.data, flag: fl | flagRefBox}
+				}
+				return Value{typ: elem, data: ptr, flag: fl | flagFatPtr}
 			}
 			ptr := runtime.ReflectUnboxRef(v.data)
 			if ptr == nil {
@@ -398,13 +417,23 @@ func (v Value) Elem() Value {
 		// must load through the fat pointer (errors.As).
 		if v.flag&flagFatPtr != 0 {
 			switch elem.Kind() {
-			case Map, Slice, Interface, Chan, Func, Pointer, Complex64, Complex128:
-				// Keep the addressable *T / *map slot so Set updates the var.
+			case Map, Slice, Interface, Chan, Func, Complex64, Complex128:
 				fl |= flagFatPtr
 				return Value{typ: elem, data: v.data, flag: fl}
+			case Pointer:
+				// **T / ***T: load one pointer from the slot so the next Elem
+				// addresses the inner pointer's cell (InterfaceSet ***int).
+				// Keeping v.data left ***int.Elem().Elem() on the outer cell.
+				ptr := runtime.ReflectFatPtrGet(v.data)
+				if ptr == nil {
+					return Value{}
+				}
+				fl |= flagFatPtr
+				return Value{typ: elem, data: ptr, flag: fl}
 			}
-			// **T → *T (flagFatPtr) → T: load the *T from the slot, then
-			// present its pointee (UnmarshalPtrPtr / string-option PointerC).
+			// *scalar slot → scalar: load *T (fat ptr/box to scalar); SetBox
+			// accepts both. Do not call FatPtrGet on the loaded $go.ptr.i32
+			// (that would box a snapshot and break SetInt writeback).
 			ptr := runtime.ReflectFatPtrGet(v.data)
 			if ptr == nil {
 				return Value{}
@@ -415,7 +444,7 @@ func (v Value) Elem() Value {
 		case Map, Slice, Interface, Chan, Func, Pointer, Complex64, Complex128:
 			fl |= flagFatPtr
 		}
-		return Value{typ: elem, data: v.data, flag: fl}
+		return Value{typ: elem, data: ptrData, flag: fl}
 	case Interface:
 		if v.dataWord() == nil {
 			return Value{}
@@ -445,7 +474,7 @@ func (v Value) Field(i int) Value {
 	fl := v.flag & (flagAddr | flagRO)
 	// Unexported fields are read-only (CanSet/CanInterface false), matching go/src/reflect.
 	sf := v.typ.Field(i)
-	if sf.PkgPath != "" || (len(sf.Name) > 0 && sf.Name[0] >= 'a' && sf.Name[0] <= 'z') {
+	if !sf.IsExported() {
 		fl |= flagRO
 	}
 	out := Value{typ: wrap(ft), data: fd, flag: fl}
@@ -801,7 +830,35 @@ func (v Value) setSlot(boxed unsafe.Pointer) {
 		return
 	}
 	// ValueOf(&local).Elem(): data is $go.ptr.*; store through class set.
+	// Scalars: ReflectSetBox* accepts both $go.box.* (New) and $go.ptr.*
+	// (ValueOf(&x)). ReflectFatPtrSet only understands fat pointers and
+	// mis-handles nested-pointer Elem leftovers (InterfaceSet **int).
 	if v.flag&flagFatPtr != 0 {
+		switch v.Kind() {
+		case Bool, Int, Int8, Int16, Int32:
+			runtime.ReflectSetBoxI32(v.data, runtime.ReflectUnboxI32(boxed))
+			return
+		case Int64:
+			runtime.ReflectSetBoxI64(v.data, runtime.ReflectUnboxI64(boxed))
+			return
+		case Uint, Uint8, Uint16, Uint32, Uintptr:
+			runtime.ReflectSetBoxI32(v.data, runtime.ReflectUnboxI32(boxed))
+			return
+		case Uint64:
+			runtime.ReflectSetBoxI64(v.data, runtime.ReflectUnboxI64(boxed))
+			return
+		case Float32:
+			runtime.ReflectSetBoxF32(v.data, runtime.ReflectUnboxF32(boxed))
+			return
+		case Float64:
+			runtime.ReflectSetBoxF64(v.data, runtime.ReflectUnboxF64(boxed))
+			return
+		case String:
+			runtime.ReflectSetBoxString(v.data, runtime.ReflectString(boxed))
+			return
+		case Pointer:
+			boxed = runtime.ReflectNormalizeScalarPtr(boxed)
+		}
 		runtime.ReflectFatPtrSet(v.data, boxed)
 		return
 	}
@@ -1924,12 +1981,32 @@ func (t *rtype) Field(i int) StructField {
 		typeKey = runtime.ReflectTypeName(t.rt)
 	}
 	// Unexported fields carry the defining package path (issue10332).
-	if f.Name != "" && f.Name[0] >= 'a' && f.Name[0] <= 'z' {
+	// ASCII lowercase plus non-letter starters (_); non-ASCII names like "À"
+	// stay exported (empty PkgPath) so json TestMarshalUncommonFieldNames works
+	// without pulling unicode tables into fmt float.
+	if f.Name != "" && !exportedIdent(f.Name) {
 		if i := lastDot(typeKey); i >= 0 {
 			f.PkgPath = typeKey[:i]
+		} else if typeKey != "" {
+			f.PkgPath = typeKey
+		} else {
+			f.PkgPath = "?"
 		}
 	}
 	return f
+}
+
+// exportedIdent reports whether name looks like an exported Go identifier.
+// ASCII A–Z only — non-ASCII is treated as exported (PkgPath left empty).
+func exportedIdent(name string) bool {
+	if name == "" {
+		return false
+	}
+	c := name[0]
+	if c < 0x80 {
+		return 'A' <= c && c <= 'Z'
+	}
+	return true
 }
 
 func (t *rtype) FieldByIndex(index []int) StructField {

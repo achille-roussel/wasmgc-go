@@ -680,7 +680,9 @@ func (g *gen) synthesizeAssertItabs() {
 				case *types.Basic:
 					// Only when Addr is live (json va.Addr().(Marshaler)); skip
 					// in fmt float where Stringer×named-basics would bloat *T itabs.
-					addPtr = addrLive && g.implementsForItab(c.typ, iface)
+					// Check *T implements (pointer-receiver methods like
+					// *CallCheck.MarshalJSON), not only value-receiver T.
+					addPtr = addrLive && g.implementsForItab(types.NewPointer(c.typ), iface)
 				}
 				if addPtr {
 					pt := types.NewPointer(c.typ)
