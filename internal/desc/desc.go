@@ -657,15 +657,25 @@ func (g *gen) synthesizeAssertItabs() {
 		for _, c := range concretes {
 			cands := []conc{c}
 			// json TypeAssert on va.Addr() → *T. Emit *T assert itabs for
-			// object pointers (*Struct / *[N]T). *scalar needs fat-ptr packing
-			// from Addr(New().Elem()) before wrappers can deref safely.
+			// object pointers (*Struct / *[N]T) always; for scalars/named
+			// basics only when T itself implements (value methods) so
+			// Addr(New().Elem()).(Iface) works (jsonbyte MarshalJSON) without
+			// emitting *T itabs for every Stringer in fmt float.
 			if _, isPtr := types.Unalias(c.typ).(*types.Pointer); !isPtr {
 				elem := types.Unalias(c.typ)
 				if n, ok := elem.(*types.Named); ok {
 					elem = n.Underlying()
 				}
+				addPtr := false
 				switch elem.(type) {
 				case *types.Struct, *types.Array:
+					addPtr = true
+				case *types.Basic:
+					// Only when Addr is live (json va.Addr().(Marshaler)); skip
+					// in fmt float where Stringer×named-basics would bloat *T itabs.
+					addPtr = g.callsFunc("reflect.Value.Addr") && g.implementsForItab(c.typ, iface)
+				}
+				if addPtr {
 					pt := types.NewPointer(c.typ)
 					cands = append(cands, conc{key: TypeKey(pt), typ: pt})
 				}
