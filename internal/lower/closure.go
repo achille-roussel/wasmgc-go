@@ -942,6 +942,16 @@ func (fl *funcLower) monoInstMethodValue(e ast.Expr, selExpr *ast.SelectorExpr, 
 		},
 	})
 	ex = &ir.Instr{Op: ir.OpRefCast, Type: &ir.Ref{Null: true, Named: closBaseName}, Args: []ir.Expr{ex}}
+	if fl.pkg != nil && fl.pkg.needFinRoots {
+		anyGo := types.Universe.Lookup("any").Type()
+		recvBox, rbst, rerr := fl.coerceExprFromIR(fl.useTemp(recvT), wantRecv, anyGo, typeIface)
+		if rerr == nil {
+			stmts = append(stmts, rbst...)
+			rt := fl.newTemp(typeIface)
+			stmts = append(stmts, fl.assignTemp(rt, recvBox))
+			fl.pendingMethodRecv = fl.useTemp(rt)
+		}
+	}
 	return ex, stmts, nil
 }
 
@@ -1097,6 +1107,18 @@ func (fl *funcLower) methodValue(e *ast.SelectorExpr, sel *types.Selection, want
 		},
 	})
 	ex = &ir.Instr{Op: ir.OpRefCast, Type: &ir.Ref{Null: true, Named: closBaseName}, Args: []ir.Expr{ex}}
+	// Stash boxed receiver for emitSetGlobalRoot → registerFinSlotEdge
+	// (issue54343: var m = p.M; m=nil releases p).
+	if fl.pkg != nil && fl.pkg.needFinRoots {
+		anyGo := types.Universe.Lookup("any").Type()
+		recvBox, rbst, rerr := fl.coerceExprFromIR(fl.useTemp(recvT), captureTy, anyGo, typeIface)
+		if rerr == nil {
+			stmts = append(stmts, rbst...)
+			rt := fl.newTemp(typeIface)
+			stmts = append(stmts, fl.assignTemp(rt, recvBox))
+			fl.pendingMethodRecv = fl.useTemp(rt)
+		}
+	}
 	_ = want
 	return ex, stmts, nil
 }

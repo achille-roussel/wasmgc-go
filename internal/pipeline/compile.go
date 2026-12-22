@@ -226,6 +226,12 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	if err := rtlink.EnsurePublic(mod, rewriteDir); err != nil {
 		return nil, err
 	}
+	// Finroots (linked by EnsurePublic when SetFinalizer is live) may introduce
+	// make(map) for the O(n) keep-set; ensure map runtime is present. No-op for
+	// fmt hello — finroots stays gated out.
+	if err := rtlink.EnsureMaps(mod, rewriteDir); err != nil {
+		return nil, err
+	}
 	if err := rtlink.EnsureComplexDiv(mod, rewriteDir); err != nil {
 		return nil, err
 	}

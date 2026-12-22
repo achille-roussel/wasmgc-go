@@ -86,6 +86,22 @@ type funcLower struct {
 	// capture them by value (Go 1.22 per-iteration vars) so each closure sees
 	// the iteration that created it, not a shared cell updated later.
 	rangeIterVars map[types.Object]bool
+
+	// rootSlot maps pointer-ish locals/params to compile-time fin root indices
+	// when pkg.needFinRoots (fake GC stack roots).
+	rootSlot map[types.Object]int
+	rootSeq  int
+	// finFrameActive is set when wrapFinRoots entered a frame for this
+	// function. Closures must not setRoot into the outer frame (deferfin).
+	finFrameActive bool
+	// keepAliveVars are locals/params passed to runtime.KeepAlive (live-until
+	// via keepAliveFin). lastUseStmt maps locals to their lexical last-use
+	// statement for clearRoot-after-last-use (see scanKeepAliveVars).
+	keepAliveVars map[types.Object]bool
+	lastUseStmt   map[types.Object]ast.Stmt
+	// pendingMethodRecv is the boxed receiver from the most recent method
+	// value; emitSetGlobalRoot consumes it for registerFinSlotEdge (issue54343).
+	pendingMethodRecv ir.Expr
 }
 
 // rangeFrame holds the state machine and early-exit cells for one

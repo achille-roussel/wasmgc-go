@@ -376,6 +376,9 @@ func (fl *funcLower) stmt(s ast.Stmt) ([]ir.Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	if clears := fl.maybeClearRootsAfterStmt(s); len(clears) > 0 {
+		stmts = append(stmts, clears...)
+	}
 	if len(prefix) == 0 {
 		return stmts, nil
 	}
@@ -594,12 +597,15 @@ func (fl *funcLower) assignDeclValue(obj types.Object, v *ir.Var, rhs ir.Expr) [
 		if _, ok := fl.cells[obj]; ok {
 			ws, err := fl.writeVar(obj, rhs)
 			if err == nil {
+				ws = append(ws, fl.maybeSetRootAfterAssign(obj, rhs)...)
 				return ws
 			}
 		}
 	}
 	fl.markPlainDirty(obj)
-	return []ir.Stmt{fl.assignVar(v, rhs)}
+	st := []ir.Stmt{fl.assignVar(v, rhs)}
+	st = append(st, fl.maybeSetRootAfterAssign(obj, rhs)...)
+	return st
 }
 
 // declZero is the Go zero for a DeclStmt. Unlike zeroValue alone, pointer /
@@ -1655,7 +1661,12 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 			fl.markAssigned(obj)
 			if fl.cells != nil {
 				if _, ok := fl.cells[obj]; ok {
-					return fl.writeVar(obj, rhs)
+					ws, err := fl.writeVar(obj, rhs)
+					if err != nil {
+						return nil, err
+					}
+					ws = append(ws, fl.maybeSetRootAfterAssign(obj, rhs)...)
+					return ws, nil
 				}
 			}
 			if g, ok := fl.pkg.globals[obj]; ok {
@@ -1664,14 +1675,18 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 		}
 		if v, err := fl.lookupVar(lhs); err == nil && v != nil {
 			fl.markPlainDirty(obj)
-			return []ir.Stmt{fl.assignVar(v, rhs)}, nil
+			st := []ir.Stmt{fl.assignVar(v, rhs)}
+			st = append(st, fl.maybeSetRootAfterAssign(obj, rhs)...)
+			return st, nil
 		}
 		v, err := fl.lookupVar(lhs)
 		if err != nil {
 			return nil, err
 		}
 		fl.markPlainDirty(obj)
-		return []ir.Stmt{fl.assignVar(v, rhs)}, nil
+		st := []ir.Stmt{fl.assignVar(v, rhs)}
+		st = append(st, fl.maybeSetRootAfterAssign(obj, rhs)...)
+		return st, nil
 	case *ast.StarExpr:
 		// *(*[N]T)(slice) = x — slice→*[N]T with off≠0 copies into a fresh
 		// array (no interior pointers), so stores must write back into the
