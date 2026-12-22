@@ -1384,7 +1384,44 @@ func (fl *funcLower) applyDeferPass(body *ir.Seq) (*ir.Seq, error) {
 		Params:  []*ir.Var{payload, exn},
 		Handler: handler,
 	}
-	return &ir.Seq{Stmts: append(init, try)}, nil
+	var inner ir.Region = try
+	if fl.pkg != nil && fl.pkg.needGoexit {
+		var ghandler *ir.Seq
+		gexn := fl.newVar("goexitExn", ir.TypeExn)
+		gsnap := fl.newVar("", &ir.Ref{Null: true, Named: deferTypeName})
+		gload := []ir.Stmt{fl.assignVar(gsnap, fl.useVar(fl.defersVar))}
+		if fl.deferListObj != nil {
+			head, err := fl.readVar(fl.deferListObj)
+			if err != nil {
+				return nil, err
+			}
+			gload = []ir.Stmt{fl.assignVar(gsnap, head)}
+			ws, err := fl.writeVar(fl.deferListObj, &ir.Instr{Op: ir.OpRefNull, Type: &ir.Ref{Null: true, Named: deferTypeName}})
+			if err != nil {
+				return nil, err
+			}
+			gload = append(gload, ws...)
+			gload = append(gload, fl.assignVar(fl.defersVar, &ir.Instr{Op: ir.OpRefNull, Type: &ir.Ref{Null: true, Named: deferTypeName}}))
+		} else {
+			gload = append(gload, fl.assignVar(fl.defersVar, &ir.Instr{Op: ir.OpRefNull, Type: &ir.Ref{Null: true, Named: deferTypeName}}))
+		}
+		ghandler = &ir.Seq{Stmts: []ir.Stmt{
+			&ir.ExprStmt{X: &ir.Instr{Op: ir.OpDrop, Args: []ir.Expr{fl.useVar(gexn)}}},
+		}}
+		ghandler.Stmts = append(ghandler.Stmts, gload...)
+		ghandler.Stmts = append(ghandler.Stmts,
+			&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.deferRun", Args: []ir.Expr{fl.useVar(gsnap)}}},
+			&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.goexit"}},
+			&ir.Unreachable{},
+		)
+		inner = &ir.Try{
+			Body:    try,
+			Tag:     "$go.goexit",
+			Params:  []*ir.Var{gexn},
+			Handler: ghandler,
+		}
+	}
+	return &ir.Seq{Stmts: append(init, inner)}, nil
 }
 
 func isCellAllocAssign(as *ir.Assign) bool {

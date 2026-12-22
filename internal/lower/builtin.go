@@ -503,18 +503,34 @@ func (fl *funcLower) builtinCopyIR(e *ast.CallExpr, dst, src ir.Expr, dstIR, src
 		}
 	}
 	if !zeroSize {
-		copyBody := &ir.Seq{Stmts: []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
-			Op: ir.OpArrayCopy, Type: &ir.Ref{Named: dstArr}, Type2: &ir.Ref{Named: srcArr},
-			// slice/string .data is already (ref $go.bytes); ref.as_non_null
-			// requires (ref null T) and is invalid on a non-null field get.
-			Args: []ir.Expr{
-				&ir.Instr{Op: ir.OpStructGet, Type: dstIR, Field: "data", Args: []ir.Expr{fl.useVar(dstV)}},
-				&ir.Instr{Op: ir.OpStructGet, Type: dstIR, Field: "off", Args: []ir.Expr{fl.useVar(dstV)}},
-				&ir.Instr{Op: ir.OpStructGet, Type: srcIR, Field: "data", Args: []ir.Expr{fl.useVar(srcV)}},
-				&ir.Instr{Op: ir.OpStructGet, Type: srcIR, Field: "off", Args: []ir.Expr{fl.useVar(srcV)}},
-				fl.useVar(nV),
-			},
-		}}}}
+		var copyBody *ir.Seq
+		var elemGo types.Type
+		if e != nil && len(e.Args) > 0 {
+			elemGo = rangeElemType(fl.typeOf(e.Args[0]))
+		}
+		if elemGo == nil && e != nil && len(e.Args) > 1 {
+			elemGo = rangeElemType(fl.typeOf(e.Args[1]))
+		}
+		if needsValueClone(elemGo) {
+			body, err := fl.copyValueElems(dstIR, srcIR, dstArr, srcArr, dstV, srcV, nV, elemGo)
+			if err != nil {
+				return nil, nil, err
+			}
+			copyBody = body
+		} else {
+			copyBody = &ir.Seq{Stmts: []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
+				Op: ir.OpArrayCopy, Type: &ir.Ref{Named: dstArr}, Type2: &ir.Ref{Named: srcArr},
+				// slice/string .data is already (ref $go.bytes); ref.as_non_null
+				// requires (ref null T) and is invalid on a non-null field get.
+				Args: []ir.Expr{
+					&ir.Instr{Op: ir.OpStructGet, Type: dstIR, Field: "data", Args: []ir.Expr{fl.useVar(dstV)}},
+					&ir.Instr{Op: ir.OpStructGet, Type: dstIR, Field: "off", Args: []ir.Expr{fl.useVar(dstV)}},
+					&ir.Instr{Op: ir.OpStructGet, Type: srcIR, Field: "data", Args: []ir.Expr{fl.useVar(srcV)}},
+					&ir.Instr{Op: ir.OpStructGet, Type: srcIR, Field: "off", Args: []ir.Expr{fl.useVar(srcV)}},
+					fl.useVar(nV),
+				},
+			}}}}
+		}
 		stmts = append(stmts, &ir.If{
 			Cond: &ir.Instr{Op: ir.OpI32Eqz, Args: []ir.Expr{fl.useVar(nV)}},
 			Then: &ir.Seq{},
@@ -1083,8 +1099,21 @@ func (fl *funcLower) builtinAppend(e *ast.CallExpr, want ir.Type) (ir.Expr, []ir
 					return nil, nil, fl.errorf(e, "append: unknown slice type")
 				}
 				args := make([]ir.Expr, 0, len(temps))
-				for _, t := range temps {
-					args = append(args, fl.useTemp(t))
+				var elemGo types.Type
+				if stSlice, ok := types.Unalias(fl.typeOf(e)).Underlying().(*types.Slice); ok {
+					elemGo = stSlice.Elem()
+				}
+				for i, t := range temps {
+					ex := ir.Expr(fl.useTemp(t))
+					if i > 0 {
+						cloned, cst, cerr := fl.cloneIfValue(ex, elemGo)
+						if cerr != nil {
+							return nil, nil, cerr
+						}
+						st = append(st, cst...)
+						ex = cloned
+					}
+					args = append(args, ex)
 				}
 				return &ir.Instr{Op: ir.OpSliceAppend, Type: ty, Args: args}, st, nil
 			}
@@ -1106,6 +1135,13 @@ func (fl *funcLower) builtinAppend(e *ast.CallExpr, want ir.Type) (ir.Expr, []ir
 	if st, ok := types.Unalias(fl.typeOf(e)).Underlying().(*types.Slice); ok {
 		elemGo = st.Elem()
 		elemIR, _ = fl.mapType(elemGo)
+		// append growth clones existing elements; emit the helper even when
+		// every argument is a fresh literal.
+		if needsValueClone(elemGo) {
+			if _, _, err := fl.ensureValueClone(elemGo); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 	for i, a := range e.Args[1:] {
 		isEllipsis := e.Ellipsis.IsValid() && i == len(e.Args)-2
@@ -1131,7 +1167,12 @@ func (fl *funcLower) builtinAppend(e *ast.CallExpr, want ir.Type) (ir.Expr, []ir
 			return nil, nil, err
 		}
 		stmts = append(stmts, st...)
-		args = append(args, ex)
+		cloned, cst, err := fl.cloneIfValue(ex, elemGo)
+		if err != nil {
+			return nil, nil, err
+		}
+		stmts = append(stmts, cst...)
+		args = append(args, cloned)
 	}
 	return &ir.Instr{Op: ir.OpSliceAppend, Type: ty, Args: args}, stmts, nil
 }

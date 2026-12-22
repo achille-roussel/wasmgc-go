@@ -869,7 +869,7 @@ func (rt *runtimeLower) ensureMakeZeroArrayFunc(arrName string) (string, bool) {
 		return "", false
 	}
 	r, ok := td.Elem.(*ir.Ref)
-	if !ok || r.Named == "" || !strings.HasPrefix(r.Named, "$go.struct.") {
+	if !ok || r.Named == "" || !allocStructElemIR(r.Named) {
 		return "", false
 	}
 	ntd := rt.mod.LookupType(r.Named)
@@ -974,6 +974,41 @@ func (rt *runtimeLower) arrayElemZero(arrName string) (ir.Expr, bool) {
 		}
 	}
 	return nil, false
+}
+
+// valueCloneForArray returns the clone helper for struct or array elements.
+// append growth copies element references; those elements must be cloned so
+// the old and new backings do not share struct objects.
+func (rt *runtimeLower) valueCloneForArray(arrName string) (string, ir.Type) {
+	td := rt.mod.LookupType(arrName)
+	if td == nil || td.Kind != ir.TypeArray {
+		return "", nil
+	}
+	r, ok := td.Elem.(*ir.Ref)
+	if !ok || r.Named == "" {
+		return "", nil
+	}
+	// *T shares T's IR ref, so a []*T backing is named $go.array.ptr.* while
+	// the element type is still $go.struct.T. Cloning those elements would
+	// replace each pointer with a copy and break identity (encoding/json
+	// keeps []*structField into a slice that append grows).
+	if strings.HasPrefix(arrName, "$go.array.ptr.") {
+		return "", nil
+	}
+	switch {
+	case allocStructElemIR(r.Named):
+		if ntd := rt.mod.LookupType(r.Named); ntd != nil && ntd.Kind == ir.TypeStruct && len(ntd.Fields) == 0 {
+			return "", nil
+		}
+	case strings.HasPrefix(r.Named, "$go.array."), r.Named == "$go.bytes", r.Named == "$go.i16s":
+	default:
+		return "", nil
+	}
+	name := valueCloneFuncName(r.Named)
+	if rt.mod.LookupFunc(name) == nil {
+		return "", nil
+	}
+	return name, &ir.Ref{Null: true, Named: r.Named}
 }
 
 // ensureZeroLenArrayGlobal returns a module-global canonical []T of length 0
@@ -1294,7 +1329,7 @@ func (rt *runtimeLower) structZeroExpr(td *ir.TypeDef, t ir.Type, seen map[strin
 	args := make([]ir.Expr, len(td.Fields))
 	for i, f := range td.Fields {
 		// Pointer fields (Ptr) and same-type $go.struct → *T (null).
-		if r, ok := f.Type.(*ir.Ref); ok && strings.HasPrefix(r.Named, "$go.struct.") {
+		if r, ok := f.Type.(*ir.Ref); ok && (strings.HasPrefix(r.Named, "$go.struct.") || runtimeValueStructIR(r.Named)) {
 			if f.Ptr || r.Named == td.Name {
 				args[i] = &ir.Instr{Op: ir.OpRefNull, Type: r}
 				continue
@@ -1582,6 +1617,27 @@ func (rt *runtimeLower) expandAppend(s *ir.Assign, in *ir.Instr, n *int) ([]ir.S
 		Op: ir.OpArrayCopy, Type: &ir.Ref{Named: arrName}, Type2: &ir.Ref{Named: arrName},
 		Args: []ir.Expr{nnData(ndataV), &ir.Const{Op: ir.OpI32Const, I64: 0}, nnData(dataV), useV(offV), useV(lenV)},
 	}})
+	if cloneName, elemTy := rt.valueCloneForArray(arrName); cloneName != "" {
+		iv := rt.newVar("acpi", ir.TypeI32)
+		growSeq.Stmts = append(growSeq.Stmts, &ir.VarDef{Var: iv}, assignV(iv, &ir.Const{Op: ir.OpI32Const, I64: 0}))
+		loopL := rt.fresh("aclone")
+		breakL := rt.fresh("acbrk")
+		body := &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Br{Label: breakL, Cond: &ir.Instr{Op: ir.OpI32GeS, Args: []ir.Expr{useV(iv), useV(lenV)}}},
+			&ir.ExprStmt{X: &ir.Instr{
+				Op: ir.OpArraySet, Type: &ir.Ref{Named: arrName},
+				Args: []ir.Expr{nnData(ndataV), useV(iv), &ir.Instr{
+					Op: ir.OpCall, Func: cloneName, Type: elemTy,
+					Args: []ir.Expr{&ir.Instr{Op: ir.OpArrayGet, Type: &ir.Ref{Named: arrName}, Args: []ir.Expr{nnData(ndataV), useV(iv)}}},
+				}},
+			}},
+			assignV(iv, &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{useV(iv), &ir.Const{Op: ir.OpI32Const, I64: 1}}}),
+			&ir.Br{Label: loopL},
+		}}
+		growSeq.Stmts = append(growSeq.Stmts, &ir.Block{Name: breakL, Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Loop{Name: loopL, Body: body},
+		}}})
+	}
 	for i, el := range elemEx {
 		idx := &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{useV(lenV), &ir.Const{Op: ir.OpI32Const, I64: int64(i)}}}
 		growSeq.Stmts = append(growSeq.Stmts, &ir.ExprStmt{X: &ir.Instr{

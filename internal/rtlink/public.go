@@ -31,6 +31,7 @@ var publicStubSyms = []string{
 	"runtime.ReadMemStats",
 	"runtime.MemProfile",
 	"runtime.Goexit",
+	"runtime.goexitDone",
 	"runtime.GOROOT",
 	"runtime.Version",
 	"runtime.(*Func).Name",

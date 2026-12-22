@@ -1165,3 +1165,105 @@ func runM5Exit(t *testing.T, name string, wantExit int, wantStdout, wantStderr s
 		t.Fatalf("stderr %q, want %q", stderr.String(), wantStderr)
 	}
 }
+
+// TestGoexitChildE2E: Goexit in a child runs defers, recover sees nil, main continues.
+func TestGoexitChildE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runHostMatch(t, "goexit_child", "")
+}
+
+// TestGoexitMainE2E: main Goexit runs defers, then the Go deadlock report and exit 2.
+func TestGoexitMainE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runHostMatch(t, "goexit_main", "")
+}
+
+// TestTimeZonesE2E compares Local and IANA LoadLocation against host Go
+// under several TZ values, including DST and a historical transition.
+func TestTimeZonesE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	for _, tz := range []string{"Europe/Paris", "Asia/Taipei", "America/New_York", "Australia/Sydney"} {
+		tz := tz
+		t.Run(tz, func(t *testing.T) {
+			runHostMatch(t, "time_zones", tz)
+		})
+	}
+}
+
+// runHostMatch builds a stdlib program and requires combined output and exit
+// status to match the host Go binary under the same TZ (empty TZ leaves the host zone).
+func runHostMatch(t *testing.T, name, tz string) {
+	t.Helper()
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	dir := t.TempDir()
+	srcDir := filepath.Join("testdata", name)
+	for _, n := range []string{"main.go", "go.mod"} {
+		data, err := os.ReadFile(filepath.Join(srcDir, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, n), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := os.Environ()
+	if tz != "" {
+		env = append(env, "TZ="+tz)
+	}
+
+	// Build and run the host binary. `go run` rewrites a non-zero status to 1
+	// and appends "exit status N", which is not the program's own report.
+	hostBin := filepath.Join(dir, "host.bin")
+	buildHost := exec.Command("go", "build", "-o", hostBin, ".")
+	buildHost.Dir = dir
+	if out, err := buildHost.CombinedOutput(); err != nil {
+		t.Fatalf("host go build: %v\n%s", err, out)
+	}
+	host := exec.Command(hostBin)
+	host.Dir = dir
+	host.Env = env
+	var hostOut, hostErr bytes.Buffer
+	host.Stdout = &hostOut
+	host.Stderr = &hostErr
+	hostEC := 0
+	if err := host.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			hostEC = ee.ExitCode()
+		} else {
+			t.Fatalf("host run: %v", err)
+		}
+	}
+
+	exe := buildDriver(t)
+	goroot := materializeGOROOT(t, exe)
+	cmd := exec.Command(exe, "run", "-goroot", goroot, ".")
+	cmd.Dir = dir
+	cmd.Env = append(append([]string{}, env...), "PATH="+jspiNodePATH())
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	ec := 0
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			ec = ee.ExitCode()
+		} else {
+			t.Fatalf("wasm run: %v\nstdout=%q stderr=%q", err, stdout.String(), stderr.String())
+		}
+	}
+	// Fatal runtime reports currently go to stdout in this runtime; host Go
+	// writes them to stderr. Compare the combined text and the exit status.
+	wasmAll := stdout.String() + stderr.String()
+	hostAll := hostOut.String() + hostErr.String()
+	if wasmAll != hostAll || ec != hostEC {
+		t.Fatalf("mismatch vs host go\nwasm exit %d output=%q\nhost exit %d output=%q",
+			ec, wasmAll, hostEC, hostAll)
+	}
+}

@@ -7,9 +7,62 @@ import (
 
 	"github.com/achille-roussel/wasmgc-go/internal/desc"
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
+	"github.com/achille-roussel/wasmgc-go/internal/load"
 )
 
 // packageUsesSetFinalizer reports whether any file calls runtime.SetFinalizer.
+func programUsesGoexit(pkgs []*load.Package, main *load.Package) bool {
+	seen := map[*load.Package]bool{}
+	check := func(pkg *load.Package) bool {
+		if pkg == nil || seen[pkg] {
+			return false
+		}
+		seen[pkg] = true
+		return packageUsesGoexit(pkg.Info, pkg.Syntax)
+	}
+	for _, pkg := range pkgs {
+		if check(pkg) {
+			return true
+		}
+	}
+	return check(main)
+}
+
+func packageUsesGoexit(info *types.Info, files []*ast.File) bool {
+	if info == nil {
+		return false
+	}
+	for _, f := range files {
+		found := false
+		ast.Inspect(f, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			var obj types.Object
+			switch e := n.(type) {
+			case *ast.SelectorExpr:
+				obj = info.Uses[e.Sel]
+			case *ast.Ident:
+				obj = info.Uses[e]
+			default:
+				return true
+			}
+			if obj == nil || obj.Pkg() == nil || obj.Pkg().Path() != "runtime" {
+				return true
+			}
+			if obj.Name() == "Goexit" {
+				found = true
+				return false
+			}
+			return true
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
 func packageUsesSetFinalizer(info *types.Info, files []*ast.File) bool {
 	if info == nil {
 		return false

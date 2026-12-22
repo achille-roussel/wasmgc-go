@@ -711,6 +711,23 @@ func structTypeName(t *types.Named) string {
 	return "$go.struct." + pkg + "." + t.Obj().Name() + mono.NamedIRSuffix(t) + mono.LocalTypeSuffix(t.Obj())
 }
 
+// runtimeValueStructIR reports a runtime layout that is a Go struct value.
+// $go.chan and $go.hmap are excluded: those IR names are also nil channels
+// and nil maps, whose zero must stay null.
+func runtimeValueStructIR(named string) bool {
+	switch named {
+	case "$go.waiter", "$go.waitq", "$go.g", "$go.chanOps", "$go.scase",
+		"$go.select", "$go.runqnode", "$go.semaRoot", "$go.panicObj", "$go.mapIter":
+		return true
+	}
+	return false
+}
+
+// allocStructElemIR reports an array element that must be a fresh zero object.
+func allocStructElemIR(named string) bool {
+	return strings.HasPrefix(named, "$go.struct.") || runtimeValueStructIR(named)
+}
+
 // runtimeStructAlias maps runtime named structs onto the shared $go.* layouts
 // so AppendFiles of the rewrite runtime agrees with user chan / g types.
 func runtimeStructAlias(t *types.Named) string {

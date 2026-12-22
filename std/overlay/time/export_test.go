@@ -6,7 +6,7 @@
 
 package time
 
-import "errors"
+import "sync"
 
 var (
 	NextStdChunk = nextStdChunk
@@ -73,11 +73,13 @@ var StdChunkNames = map[int]string{
 }
 
 var (
-	ParseTimeZone = parseTimeZone
-	ErrLocation   = errLocation
-	Tzset         = tzset
-	TzsetName     = tzsetName
-	TzsetOffset   = tzsetOffset
+	ParseTimeZone    = parseTimeZone
+	ErrLocation      = errLocation
+	Tzset            = tzset
+	TzsetName        = tzsetName
+	TzsetOffset      = tzsetOffset
+	GorootZoneSource = gorootZoneSource
+	LoadTzinfo       = loadTzinfo
 )
 
 type RuleKind int
@@ -107,11 +109,19 @@ func TzsetRule(s string) (Rule, string, bool) {
 	}, rs, ok
 }
 
-// Zoneinfo test stubs (no real zoneinfo zip in the thin rewrite).
-func ResetZoneinfoForTesting() { zoneinfo = nil }
+func ResetZoneinfoForTesting() {
+	zoneinfo = nil
+	zoneinfoOnce = sync.Once{}
+}
 func ZoneinfoForTesting() *string { return zoneinfo }
+
+var origPlatformZoneSources = platformZoneSources
+
 func DisablePlatformSources() (undo func()) {
-	return func() {}
+	platformZoneSources = nil
+	return func() {
+		platformZoneSources = origPlatformZoneSources
+	}
 }
 
 // Mono helpers wrap Time.setMono/mono. Prefer funcs over method-values so
@@ -121,11 +131,30 @@ func GetMono(t *Time) int64    { return t.mono() }
 
 const UnixToInternal = absoluteToInternal
 
-// ForceUSPacificForTesting keeps Local as US Pacific with DST (thin rewrite
-// default). Upstream reloads zoneinfo.zip; we already implement usPacificLookup.
-func ForceUSPacificForTesting() {}
+func ResetLocalOnceForTest() {
+	localOnce = sync.Once{}
+	localLoc = Location{}
+}
 
-func ResetLocalOnceForTest() {}
+func init() {
+	// Upstream internal_test.go does this. That file has no Test funcs, and the
+	// test scanner drops helper files nothing in the internal tests references,
+	// so the zone force lives here where the export overlay is always linked.
+	ForceUSPacificForTesting()
+}
+
+// ForceUSPacificForTesting sets Local to America/Los_Angeles, matching upstream.
+func ForceUSPacificForTesting() {
+	ResetLocalOnceForTest()
+	localOnce.Do(func() {
+		z, err := LoadLocation("America/Los_Angeles")
+		if err != nil {
+			panic("cannot load America/Los_Angeles for testing: " + err.Error())
+		}
+		z.name = "Local"
+		localLoc = *z
+	})
+}
 
 // CheckRuntimeTimerPeriodOverflow is a smoke stub: the rewrite has no
 // unexported runtimeTimer heap to corrupt. Wait on a short timer like
@@ -134,19 +163,9 @@ func CheckRuntimeTimerPeriodOverflow() {
 	<-After(25 * Millisecond)
 }
 
-// LoadLocationFromTZData rejects malformed (and all) tzdata: the thin
-// rewrite has no TZif parser. TestMalformedTZData wants a non-panic error.
-func LoadLocationFromTZData(name string, data []byte) (*Location, error) {
-	_ = name
-	if len(data) == 0 {
-		return nil, errors.New("empty tzdata")
-	}
-	return nil, errors.New("malformed tzdata")
-}
-
-// ReadFile is the zoneinfo zip reader; no host FS in the thin rewrite.
+// ReadFile is the zoneinfo reader used by time tests.
 func ReadFile(name string) ([]byte, error) {
-	return nil, errors.New("time: ReadFile not supported on wasmgc")
+	return readFile(name)
 }
 
 var (

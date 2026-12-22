@@ -162,7 +162,23 @@ func runPackageTest(opts packageTestOpts) int {
 		nodeArgs = append(nodeArgs, "-test.run", opts.Run)
 	}
 	cmd := exec.Command("node", nodeArgs...)
-	cmd.Env = append(os.Environ(), "WASMGC_JS="+opts.Glue)
+	// go test runs with the package directory as cwd so tests can open testdata/.
+	if src, err := pipeline.ResolveUpstreamSrc(opts.Root); err == nil {
+		pkgDir := filepath.Join(src, filepath.FromSlash(opts.ImportPath))
+		if st, err := os.Stat(pkgDir); err == nil && st.IsDir() {
+			cmd.Dir = pkgDir
+		}
+	}
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, e := range os.Environ() {
+		if strings.HasPrefix(e, "GOROOT=") {
+			continue
+		}
+		env = append(env, e)
+	}
+	// Materialized GOROOT carries lib/time/zoneinfo.zip for time tests that
+	// disable platform zone sources.
+	cmd.Env = append(env, "WASMGC_JS="+opts.Glue, "GOROOT="+opts.GOROOT)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

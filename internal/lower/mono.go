@@ -169,13 +169,13 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 		if len(l.subst) > 0 {
 			pt = l.subst.Apply(pt)
 		}
-		if isPointer(pt) || !isStruct(pt) {
+		if isPointer(pt) || !needsValueClone(pt) {
 			continue
 		}
-		if !fl.paramFieldAssigned(p, fd.Body) {
+		if !fl.paramMutated(p, fd.Body) {
 			continue
 		}
-		clone, err := fl.cloneStruct(fl.vars[p])
+		clone, err := fl.cloneStruct(fl.vars[p], pt)
 		if err != nil {
 			return nil, err
 		}
@@ -186,8 +186,8 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 		if len(l.subst) > 0 {
 			rt = l.subst.Apply(rt)
 		}
-		if !isPointer(rt) && isStruct(rt) && fl.paramFieldAssigned(recv, fd.Body) {
-			clone, err := fl.cloneStruct(fl.vars[recv])
+		if !isPointer(rt) && needsValueClone(rt) && fl.paramMutated(recv, fd.Body) {
+			clone, err := fl.cloneStruct(fl.vars[recv], rt)
 			if err != nil {
 				return nil, err
 			}

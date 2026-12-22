@@ -56,6 +56,9 @@ func (g *gen) ensurePrintStubs() error {
 	if f := g.m.LookupFunc("runtime.getEnvString"); f != nil && emptyPrintBody(f) {
 		g.fillGetEnvString = true
 	}
+	if f := g.m.LookupFunc("runtime.HostReadFile"); f != nil && emptyPrintBody(f) {
+		g.fillHostReadFile = true
+	}
 	if f := g.m.LookupFunc("syscall.js.valueOfString"); f != nil && emptyPrintBody(f) {
 		g.fillJSValueOfString = true
 	}
@@ -63,7 +66,7 @@ func (g *gen) ensurePrintStubs() error {
 		g.fillJSValueToString = true
 	}
 	if !needString && !needInt && !needNL && !g.fillWriteHost && !g.fillGetArgString &&
-		!g.fillGetEnvString && !g.fillJSValueOfString && !g.fillJSValueToString {
+		!g.fillGetEnvString && !g.fillHostReadFile && !g.fillJSValueOfString && !g.fillJSValueToString {
 		return nil
 	}
 	if g.fillGetArgString && !g.hasMemory {
@@ -77,6 +80,12 @@ func (g *gen) ensurePrintStubs() error {
 	}
 	if g.fillGetEnvString && !g.hostImported["runtime.getEnv"] {
 		return fmt.Errorf("codegen: getEnvString requires go.runtime.getEnv import")
+	}
+	if g.fillHostReadFile && !g.hasMemory {
+		return fmt.Errorf("codegen: hostReadFile requires linear memory")
+	}
+	if g.fillHostReadFile && !g.hostImported["runtime.readFile"] {
+		return fmt.Errorf("codegen: hostReadFile requires go.runtime.readFile import")
 	}
 	if g.fillJSValueOfString && !g.hasMemory {
 		return fmt.Errorf("codegen: valueOfString requires linear memory")

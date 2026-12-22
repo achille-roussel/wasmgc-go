@@ -3,7 +3,10 @@
 // Stdlib package tests only need a handful of predicates/skip helpers.
 package testenv
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 // Builder returns the name of the Go builder running this binary.
 // Empty under wasmgc (not a builder).
@@ -52,10 +55,10 @@ func MustHaveGoRun(t *testing.T) {
 	}
 }
 
-// GOROOT returns a placeholder; wasmgc does not ship a host GOROOT for tests.
+// GOROOT returns the test process GOROOT, or "" when the variable is unset.
 func GOROOT(t *testing.T) string {
 	t.Helper()
-	return ""
+	return runtime.GOROOT()
 }
 
 // SkipFlaky skips t unless the test binary was started with -flaky.

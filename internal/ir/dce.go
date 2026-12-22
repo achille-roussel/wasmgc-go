@@ -2,6 +2,191 @@ package ir
 
 import "strings"
 
+// PruneUnusedGoexit drops $go.goexit handlers when no live function calls
+// runtime.Goexit. slices imports iter, and iter.Pull calls Goexit, so a
+// package scan marks every fmt program as a Goexit user even when Pull is
+// dead. The defer pass then plants a rethrow in every deferred function and
+// DCE keeps the Goexit runtime. Reachability here ignores those rethrow
+// edges so a dead Pull does not pin the handlers.
+func PruneUnusedGoexit(m *Module) {
+	if m == nil || len(m.Funcs) == 0 {
+		return
+	}
+	if goexitCalledFromLive(m) {
+		return
+	}
+	for _, f := range m.Funcs {
+		if f == nil || f.Body == nil {
+			continue
+		}
+		f.Body = stripGoexitRegion(f.Body)
+	}
+}
+
+func goexitCalledFromLive(m *Module) bool {
+	byName := make(map[string]*Func, len(m.Funcs))
+	for _, f := range m.Funcs {
+		byName[f.Name] = f
+	}
+	byGlobal := make(map[string]*Global, len(m.Globals))
+	for _, g := range m.Globals {
+		byGlobal[g.Name] = g
+	}
+	live := map[string]bool{}
+	liveGl := map[string]bool{}
+	var q, gq []string
+	mark := func(name string) {
+		if name == "" || live[name] {
+			return
+		}
+		switch name {
+		case "runtime.Goexit", "runtime.goexit", "runtime.goexitDone":
+			return
+		}
+		if _, ok := byName[name]; !ok {
+			return
+		}
+		live[name] = true
+		q = append(q, name)
+	}
+	markGl := func(name string) {
+		if name == "" || liveGl[name] {
+			return
+		}
+		if _, ok := byGlobal[name]; !ok {
+			return
+		}
+		liveGl[name] = true
+		gq = append(gq, name)
+	}
+	for _, f := range m.Funcs {
+		if f.Export != "" {
+			mark(f.Name)
+		}
+	}
+	drain := func() {
+		for len(q) > 0 || len(gq) > 0 {
+			for len(q) > 0 {
+				name := q[0]
+				q = q[1:]
+				f := byName[name]
+				if f == nil || f.Body == nil {
+					continue
+				}
+				collectRefsRegion(f.Body, mark, markGl)
+			}
+			for len(gq) > 0 {
+				name := gq[0]
+				gq = gq[1:]
+				g := byGlobal[name]
+				if g == nil {
+					continue
+				}
+				collectRefsExpr(g.Init, mark, markGl)
+			}
+		}
+	}
+	drain()
+	// Same implicit seeds as PruneUnreachable. A missed seed would hide a
+	// live Goexit call and drop the handlers.
+	printLive := false
+	for _, n := range []string{"runtime.printstring", "runtime.printint", "runtime.printnl", "runtime.printuint"} {
+		if live[n] {
+			printLive = true
+			break
+		}
+	}
+	if printLive {
+		for _, n := range []string{"runtime.printstring", "runtime.printint", "runtime.printnl", "runtime.printuint"} {
+			mark(n)
+		}
+	}
+	if live["runtime.getArgString"] {
+		mark("runtime.getArg")
+	}
+	if live["runtime.getEnvString"] {
+		mark("runtime.getEnv")
+	}
+	if live["runtime.HostReadFile"] {
+		mark("runtime.readFile")
+	}
+	if live["syscall.js.valueOfString"] {
+		mark("syscall.js.jsValue")
+	}
+	if live["syscall.js.valueToString"] {
+		mark("syscall.js.jsStringCopy")
+	}
+	if live["syscall.js.FuncOf"] || live["syscall.js.jsMakeFunc"] {
+		mark("syscall.js._jsCallback")
+	}
+	drain()
+	for name := range live {
+		f := byName[name]
+		if f == nil || f.Body == nil {
+			continue
+		}
+		called := false
+		collectRefsRegion(f.Body, func(n string) {
+			if n == "runtime.Goexit" {
+				called = true
+			}
+		}, func(string) {})
+		if called {
+			return true
+		}
+	}
+	return false
+}
+
+func stripGoexitRegion(r Region) Region {
+	if r == nil {
+		return nil
+	}
+	switch r := r.(type) {
+	case *Seq:
+		for i, s := range r.Stmts {
+			r.Stmts[i] = stripGoexitStmt(s)
+		}
+		return r
+	case *Block:
+		r.Body = stripGoexitRegion(r.Body)
+		return r
+	case *Loop:
+		r.Body = stripGoexitRegion(r.Body)
+		return r
+	case *If:
+		r.Then = stripGoexitRegion(r.Then)
+		r.Else = stripGoexitRegion(r.Else)
+		return r
+	case *Switch:
+		for i := range r.Cases {
+			r.Cases[i].Body = stripGoexitRegion(r.Cases[i].Body)
+		}
+		r.Default = stripGoexitRegion(r.Default)
+		return r
+	case *Try:
+		r.Body = stripGoexitRegion(r.Body)
+		r.Handler = stripGoexitRegion(r.Handler)
+		if r.Tag == "$go.goexit" {
+			return r.Body
+		}
+		return r
+	case *Dispatch:
+		for i, arm := range r.Arms {
+			r.Arms[i] = stripGoexitRegion(arm)
+		}
+		return r
+	}
+	return r
+}
+
+func stripGoexitStmt(s Stmt) Stmt {
+	if r, ok := s.(Region); ok {
+		return stripGoexitRegion(r)
+	}
+	return s
+}
+
 // PruneUnreachable removes functions and globals that are not reachable from
 // exports. Reachability is a fixpoint over:
 //
@@ -117,6 +302,15 @@ func PruneUnreachable(m *Module) {
 		}
 		if liveFn["runtime.getEnvString"] {
 			markFn("runtime.getEnv")
+		}
+		if liveFn["runtime.HostReadFile"] {
+			markFn("runtime.readFile")
+		}
+		// Codegen wraps goroutine entries and calls goexitDone after
+		// $go.goexit; that call is not in IR yet when DCE runs.
+		if liveFn["runtime.Goexit"] || liveFn["runtime.goexit"] {
+			markFn("runtime.goexitDone")
+			markFn("runtime.goexit")
 		}
 		// JS string bridge fills call host imports that empty IR bodies omit.
 		if liveFn["syscall.js.valueOfString"] {

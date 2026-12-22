@@ -107,22 +107,22 @@ func KeepAlive(x any) {
 // Stubs overridden when finroots.go is typechecked together with this file.
 // Without finroots these stay no-ops / false so Caller/GC-only binaries
 // and fmt hello never pull unsafe.
-func finRootsKeep(obj any) bool      { return false }
-func finRootsActive() bool           { return false }
-func finRootsBeginGC()               {}
-func finRootsEndGC()                 {}
-func keepAliveFin(x any)             {}
-func enterRootFrame() int32          { return 0 }
-func leaveRootFrame(id int32)        {}
-func noteRoot(x any) int             { return -1 }
-func setRoot(i int, x any)           {}
-func setRoot2(i int, parent, kid any) {}
-func clearRoot(i int)                {}
-func noteGlobal(x any)               {}
-func setGlobalRoot(id int, x any)    {}
-func clearGlobalRoot(id int)         {}
-func clearGlobal(x any)              {}
-func registerFinEdge(kid, parent any) {}
+func finRootsKeep(obj any) bool             { return false }
+func finRootsActive() bool                  { return false }
+func finRootsBeginGC()                      {}
+func finRootsEndGC()                        {}
+func keepAliveFin(x any)                    {}
+func enterRootFrame() int32                 { return 0 }
+func leaveRootFrame(id int32)               {}
+func noteRoot(x any) int                    { return -1 }
+func setRoot(i int, x any)                  {}
+func setRoot2(i int, parent, kid any)       {}
+func clearRoot(i int)                       {}
+func noteGlobal(x any)                      {}
+func setGlobalRoot(id int, x any)           {}
+func clearGlobalRoot(id int)                {}
+func clearGlobal(x any)                     {}
+func registerFinEdge(kid, parent any)       {}
 func registerFinSlotEdge(kid any, slot int) {}
 
 // SetFinalizer queues finalizer to run on the next GC. The lowerer rewrites
@@ -515,14 +515,9 @@ func MemProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
 	return 0, true
 }
 
-// Goexit terminates the calling goroutine. Stub: returns to the caller so
-// surrounding defers still run when the function exits. Real $go.goexit EH
-// (non-returning) remains a follow-up; enough for language tests that only
-// need the symbol and defer sequencing.
-func Goexit() {}
-
-// GOROOT returns the Go root used by the toolchain. Stub: empty under wasmgc.
-func GOROOT() string { return "" }
+// Goexit terminates the calling goroutine. Body-less: codegen throws
+// $go.goexit so defers run and recover cannot stop the unwind.
+func Goexit()
 
 // Version returns the Go tree's version string.
 func Version() string { return "wasmgc-go" }

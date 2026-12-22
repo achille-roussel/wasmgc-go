@@ -215,6 +215,9 @@ func scanPanicNeeds(mod *ir.Module) bool {
 					need = true
 				}
 			}
+			if name == "runtime.Goexit" || name == "runtime.goexitDone" {
+				need = true
+			}
 		})
 		walkHighOps(f.Body, func(op ir.Op) {
 			switch op {

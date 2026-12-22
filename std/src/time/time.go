@@ -639,94 +639,6 @@ func ParseInLocation(layout, value string, loc *Location) (Time, error) {
 	return parse(layout, value, loc, loc)
 }
 
-// errLocation is returned by LoadLocation for syntactically invalid names.
-var errLocation = errors.New("time: invalid location name")
-
-// containsDotDot reports whether s contains "..".
-func containsDotDot(s string) bool {
-	for i := 0; i+1 < len(s); i++ {
-		if s[i] == '.' && s[i+1] == '.' {
-			return true
-		}
-	}
-	return false
-}
-
-// zoneinfo records the ZONEINFO path for tests (ZoneinfoForTesting).
-var zoneinfo *string
-
-// LoadLocation returns a Location with the given name (thin FixedZone stub).
-func LoadLocation(name string) (*Location, error) {
-	if zi, ok := runtime.Getenv("ZONEINFO"); ok && zi != "" {
-		s := zi
-		zoneinfo = &s
-	}
-	if name == "" || name == "UTC" {
-		return UTC, nil
-	}
-	if name == "Local" {
-		return Local, nil
-	}
-	if containsDotDot(name) || name[0] == '/' || name[0] == '\\' {
-		return nil, errLocation
-	}
-	// Etc/GMT±N: tzdata uses "east is negative"; Go FixedZone offset is east-positive.
-	if len(name) >= 8 && name[:7] == "Etc/GMT" {
-		sign := 0
-		rest := name[7:]
-		if len(rest) > 0 && (rest[0] == '+' || rest[0] == '-') {
-			if rest[0] == '+' {
-				sign = -1 // Etc/GMT+1 → offset -3600
-			} else {
-				sign = 1
-			}
-			rest = rest[1:]
-		}
-		if sign != 0 && len(rest) > 0 {
-			n := 0
-			ok := true
-			for i := 0; i < len(rest); i++ {
-				c := rest[i]
-				if c < '0' || c > '9' {
-					ok = false
-					break
-				}
-				n = n*10 + int(c-'0')
-			}
-			if ok && n <= 14 {
-				abbr := name[4:] // "GMT+1"
-				return FixedZone(abbr, sign*n*60*60), nil
-			}
-		}
-	}
-	switch name {
-	case "America/Los_Angeles", "US/Pacific", "PST8PDT":
-		// Same DST rules as Local (usPacificLookup); name kept for Zone()/String.
-		// PST8PDT also carries the 1918 spring-forward TestFirstZone needs.
-		return &Location{name: name, offset: -8 * 60 * 60, usPacific: true, tx: pst8pdtTx}, nil
-	case "America/New_York", "US/Eastern":
-		return &Location{name: name, offset: -5 * 60 * 60, usEastern: true}, nil
-	case "Asia/Baghdad":
-		return FixedZone("AST", 3*60*60), nil
-	case "Asia/Shanghai":
-		return &Location{name: name, offset: 8 * 60 * 60, tx: shanghaiTx}, nil
-	case "Pacific/Fakaofo":
-		return &Location{name: name, offset: 13 * 60 * 60, tx: fakaofoTx}, nil
-	case "Asia/Jerusalem":
-		return FixedZone("IST", 2*60*60), nil
-	case "Australia/Sydney":
-		return &Location{name: "AEST", offset: 10 * 60 * 60, dstApprox: true}, nil
-	case "Australia/Brisbane":
-		return FixedZone("AEST", 10*60*60), nil
-	case "Europe/Berlin", "Europe/Zurich":
-		return FixedZone("CET", 1*60*60), nil
-	case "America/Blanc-Sablon":
-		return FixedZone("AST", -4*60*60), nil
-	default:
-		return nil, errors.New("unknown time zone " + name)
-	}
-}
-
 // parseKitchen parses "3:04PM" / "03:04PM" / "12:00AM" style values.
 func parseKitchen(layout, value string) (Time, error) {
 	if len(value) < 6 {
@@ -866,7 +778,7 @@ func fmtInt(buf []byte, v uint64) int {
 	return w
 }
 
-func (d Duration) Nanoseconds() int64 { return int64(d) }
+func (d Duration) Nanoseconds() int64  { return int64(d) }
 func (d Duration) Microseconds() int64 { return int64(d) / 1e3 }
 func (d Duration) Milliseconds() int64 { return int64(d) / 1e6 }
 func (d Duration) Seconds() float64    { return float64(d) / float64(Second) }
@@ -1369,6 +1281,7 @@ func (t Time) Weekday() Weekday {
 	}
 	return Weekday(w)
 }
+
 // unixSec returns seconds since Unix epoch (handles mono/civil/ext).
 func (t Time) unixSec() int64 {
 	sec, _ := t.absSecNsec()
@@ -1412,36 +1325,6 @@ func (t Time) Date() (year int, month Month, day int) {
 	return t.date()
 }
 
-// zoneTrans is one DST/offset change at unix second `when`.
-type zoneTrans struct {
-	when   int64
-	name   string
-	offset int
-	isDST  bool
-}
-
-// Location is a stub timezone.
-type Location struct {
-	name   string
-	offset int // seconds east of UTC
-	// dstApprox enables a thin southern-hemisphere DST bit (Oct–Mar) used by
-	// Australia/Sydney stubs so Time.IsDST matches GOROOT TestTimeIsDST.
-	dstApprox bool
-	// usPacific / usEastern enable transition-aware lookup (ZoneBounds / Date).
-	usPacific bool
-	usEastern bool
-	tx        []zoneTrans
-}
-
-var (
-	utcLoc = Location{name: "UTC"}
-	// localLoc is fixed US Pacific (UTC-8). Name stays "Local" (TestLocationNames);
-	// Zone()/lookup report "PST" so Format/Parse match ForceUSPacificForTesting.
-	localLoc = Location{name: "Local", offset: -8 * 60 * 60}
-	UTC      = &utcLoc
-	Local    = &localLoc
-)
-
 func (t Time) Location() *Location {
 	if t.loc == nil {
 		return UTC
@@ -1461,12 +1344,6 @@ func (t Time) In(loc *Location) Time {
 	t.setLoc(loc)
 	return t
 }
-func (l *Location) String() string {
-	if l == nil {
-		return "UTC"
-	}
-	return l.name
-}
 func (t Time) Zone() (name string, offset int) {
 	name, offset, _, _, _ = t.Location().lookup(t.unixSec())
 	return
@@ -1474,12 +1351,7 @@ func (t Time) Zone() (name string, offset int) {
 
 // IsDST reports whether the time in the configured location is in daylight savings.
 func (t Time) IsDST() bool {
-	loc := t.Location()
-	if loc.dstApprox {
-		m := t.Month()
-		return m >= October || m <= March
-	}
-	_, _, _, _, isDST := loc.lookup(t.unixSec())
+	_, _, _, _, isDST := t.Location().lookup(t.unixSec())
 	return isDST
 }
 
@@ -1487,8 +1359,6 @@ func (t Time) IsDST() bool {
 // For FixedZone / UTC (no transitions), both times are the zero Time.
 func (t Time) ZoneBounds() (start, end Time) {
 	_, _, startSec, endSec, _ := t.Location().lookup(t.unixSec())
-	const alpha = -1 << 63
-	const omega = 1<<63 - 1
 	if startSec != alpha {
 		start = Unix(startSec, 0)
 		start.setLoc(t.Location())
@@ -1505,197 +1375,6 @@ func (t Time) ZoneBounds() (start, end Time) {
 func (t Time) wallUnixSec() int64 {
 	_, offset, _, _, _ := t.Location().lookup(t.unixSec())
 	return t.unixSec() + int64(offset)
-}
-
-// FixedZone returns a Location that always uses the given zone name and
-// offset (seconds east of UTC).
-func FixedZone(name string, offset int) *Location {
-	return &Location{name: name, offset: offset}
-}
-
-// lookup returns the zone name and offset for the given Unix second.
-// Local / usPacific use US Pacific DST; usEastern uses US Eastern DST.
-func (l *Location) lookup(sec int64) (name string, offset int, start, end int64, isDST bool) {
-	const alpha = int64(-1 << 63)
-	const omega = int64(1<<63 - 1)
-	if l == nil {
-		return "UTC", 0, alpha, omega, false
-	}
-	if len(l.tx) > 0 {
-		const modernPacific = int64(1167609600) // 2007-01-01 UTC
-		if !(l.usPacific && sec >= modernPacific) {
-			return lookupTx(l.tx, sec)
-		}
-		// PST8PDT: 1918 table above; post-2007 uses US Pacific rules.
-	}
-	if l == Local || l == &localLoc || l.usPacific {
-		n, off, start, end, dst := usPacificLookup(sec)
-		if l.usPacific && l.name != "" && l.name != "Local" {
-			// Keep IANA name for Location.String; Zone() still reports PST/PDT.
-			_ = l.name
-		}
-		return n, off, start, end, dst
-	}
-	if l.usEastern {
-		return usEasternLookup(sec)
-	}
-	return l.name, l.offset, alpha, omega, false
-}
-
-// usPacificLookup implements post-2007 US Pacific DST transitions.
-func usPacificLookup(sec int64) (name string, offset int, start, end int64, isDST bool) {
-	return usDSTLookup(sec, "PST", "PDT", -8*60*60, -7*60*60)
-}
-
-// usEasternLookup implements post-2007 US Eastern DST transitions.
-func usEasternLookup(sec int64) (name string, offset int, start, end int64, isDST bool) {
-	return usDSTLookup(sec, "EST", "EDT", -5*60*60, -4*60*60)
-}
-
-const zoneAlpha = int64(-1 << 63)
-const zoneOmega = int64(1<<63 - 1)
-
-// Historical tables for tests that pin exact IANA transitions (not post-2007 US DST).
-var (
-	pst8pdtTx = []zoneTrans{
-		{when: zoneAlpha, name: "PST", offset: -8 * 60 * 60, isDST: false},
-		{when: -1633269600, name: "PDT", offset: -7 * 60 * 60, isDST: true},
-		{when: -1615129200, name: "PST", offset: -8 * 60 * 60, isDST: false},
-	}
-	shanghaiTx = []zoneTrans{
-		{when: zoneAlpha, name: "CST", offset: 8 * 60 * 60, isDST: false},
-		{when: 653418000, name: "CST", offset: 8 * 60 * 60, isDST: false},
-		{when: 671565600, name: "CDT", offset: 9 * 60 * 60, isDST: true},
-		{when: 684867600, name: "CST", offset: 8 * 60 * 60, isDST: false},
-	}
-	fakaofoTx = []zoneTrans{
-		{when: zoneAlpha, name: "-11", offset: -11 * 60 * 60, isDST: false},
-		{when: 1325242800, name: "+13", offset: 13 * 60 * 60, isDST: false},
-	}
-)
-
-func lookupTx(tx []zoneTrans, sec int64) (name string, offset int, start, end int64, isDST bool) {
-	if len(tx) == 0 {
-		return "UTC", 0, zoneAlpha, zoneOmega, false
-	}
-	i := 0
-	for i+1 < len(tx) && tx[i+1].when <= sec {
-		i++
-	}
-	start = tx[i].when
-	end = zoneOmega
-	if i+1 < len(tx) {
-		end = tx[i+1].when
-	}
-	return tx[i].name, tx[i].offset, start, end, tx[i].isDST
-}
-
-func usDSTLookup(sec int64, stdName, dstName string, stdOff, dstOff int) (name string, offset int, start, end int64, isDST bool) {
-	const alpha = int64(-1 << 63)
-	const omega = int64(1<<63 - 1)
-	year := civilYearFromUnix(sec + int64(stdOff)) // civil year in standard local time
-	if year < 1967 {
-		return stdName, stdOff, alpha, omega, false
-	}
-	var march, nov int64
-	if year < 2007 {
-		// US DST 1967–2006: last Sunday of April → last Sunday of October.
-		march = lastSundayUnix(year, April, stdOff, true)
-		nov = lastSundayUnix(year, October, dstOff, false)
-	} else {
-		march = dstTransitionUnix(year, March, 2, true, stdOff)   // 2nd Sunday 2am std
-		nov = dstTransitionUnix(year, November, 1, false, dstOff) // 1st Sunday 2am dst
-	}
-	if sec < march {
-		start = alpha
-		if year >= 2038 {
-			start = jan1UTC(year)
-		} else if year >= 1967 {
-			if year < 2007 {
-				start = lastSundayUnix(year-1, October, dstOff, false)
-			} else {
-				start = dstTransitionUnix(year-1, November, 1, false, dstOff)
-			}
-		}
-		return stdName, stdOff, start, march, false
-	}
-	if sec < nov {
-		return dstName, dstOff, march, nov, true
-	}
-	end = omega
-	if year >= 2038 {
-		end = jan1UTC(year + 1)
-	} else if year < 2007 {
-		end = lastSundayUnix(year+1, April, stdOff, true)
-	} else {
-		end = dstTransitionUnix(year+1, March, 2, true, stdOff)
-	}
-	return stdName, stdOff, nov, end, false
-}
-
-func jan1UTC(year int) int64 {
-	return (daysFromCivil(year, 1, 1) - daysFromCivil(1970, 1, 1)) * 86400
-}
-
-func lastSundayUnix(year int, month Month, localOff int, spring bool) int64 {
-	// Last day of month, walk back to Sunday, 2:00 local.
-	dim := []int{0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
-	last := dim[int(month)]
-	if month == February && (year%4 == 0 && (year%100 != 0 || year%400 == 0)) {
-		last = 29
-	}
-	unixLast := (daysFromCivil(year, int(month), last)-daysFromCivil(1970, 1, 1))*86400 + 2*3600 - int64(localOff)
-	wd := int(Unix(unixLast, 0).UTC().Weekday())
-	day := last - wd // Sunday=0
-	return (daysFromCivil(year, int(month), day)-daysFromCivil(1970, 1, 1))*86400 + 2*3600 - int64(localOff)
-}
-
-// civilYearFromUnix returns the UTC calendar year for unix seconds.
-func civilYearFromUnix(sec int64) int {
-	days := sec / 86400
-	if sec%86400 < 0 {
-		days--
-	}
-	y, _, _ := civilFromDays(days + daysFromCivil(1970, 1, 1))
-	return y
-}
-
-// dstTransitionUnix returns the Unix second of the nth Sunday of month at
-// 2:00 local, using stdOff before spring-forward and dstOff before fall-back.
-func dstTransitionUnix(year int, month Month, nth int, spring bool, localOff int) int64 {
-	first := daysFromCivil(year, int(month), 1)
-	unixDay1 := (first - daysFromCivil(1970, 1, 1)) * 86400
-	wd := int(Unix(unixDay1, 0).UTC().Weekday()) // Sunday=0
-	day := 1 + (7-wd)%7
-	day += (nth - 1) * 7
-	return (daysFromCivil(year, int(month), day)-daysFromCivil(1970, 1, 1))*86400 + 2*3600 - int64(localOff)
-}
-
-// lookupName reports whether name is a zone abbreviation for this location at sec.
-func (l *Location) lookupName(name string, sec int64) (offset int, ok bool) {
-	if l == nil {
-		return 0, name == "UTC"
-	}
-	if l == Local || l == &localLoc {
-		n, off, _, _, _ := usPacificLookup(sec)
-		if name == n || name == "Local" || name == "PST" || name == "PDT" {
-			// Prefer exact match; PST/PDT both accepted for parse helpers.
-			if name == n || name == "Local" {
-				return off, true
-			}
-			if name == "PST" {
-				return -8 * 60 * 60, true
-			}
-			if name == "PDT" {
-				return -7 * 60 * 60, true
-			}
-		}
-		return 0, false
-	}
-	if name == l.name || (name == "UTC" && l.offset == 0) {
-		return l.offset, true
-	}
-	return 0, false
 }
 
 // Compare compares t with u. Returns -1, 0, or +1.
@@ -1921,7 +1600,7 @@ func norm(hi, lo, base int) (nhi, nlo int) {
 }
 
 // Date returns the Time corresponding to the given calendar arguments in loc.
-// Normalizes out-of-range month/day/hour/min/sec/nsec. Local uses US Pacific DST.
+// Normalizes out-of-range month/day/hour/min/sec/nsec.
 func Date(year int, month Month, day, hour, min, sec, nsec int, loc *Location) Time {
 	if loc == nil {
 		panic("time: missing Location in call to Date")

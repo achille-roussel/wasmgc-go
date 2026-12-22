@@ -57,6 +57,9 @@ func PackageHighMono(pkgs []*load.Package, main *load.Package, tab *mono.Table) 
 	if tab != nil {
 		fset = tab.Fset
 	}
+	if programUsesGoexit(pkgs, main) {
+		md.needsGoexit = true
+	}
 	seen := map[*load.Package]bool{}
 	for _, pkg := range pkgs {
 		if pkg == nil || seen[pkg] {
@@ -281,9 +284,10 @@ type meta struct {
 	finished  bool
 	closSeq   int
 	cellVars  map[types.Object]bool
-	needsEH    bool // set when any function uses defer/panic/recover
-	needsSched bool // set when go / chan / select / park may be needed
-	needsMaps  bool // set when map ops may be needed (M6)
+	needsEH     bool // set when any function uses defer/panic/recover
+	needsSched  bool // set when go / chan / select / park may be needed
+	needsMaps   bool // set when map ops may be needed (M6)
+	needsGoexit bool // set when any package calls runtime.Goexit
 }
 
 var moduleMeta = map[*ir.Module]*meta{}

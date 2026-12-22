@@ -33,6 +33,10 @@ type funcLower struct {
 
 	irName string
 
+	// inlineClone is set while emitting a $go.vclone helper so cloneValue
+	// expands the copy instead of calling the helper being defined.
+	inlineClone bool
+
 	// callerGoName is the gc-style function name for pushFrame (e.g.
 	// "main.main", "main.shouldNilPanic"). litSeq numbers nested func
 	// literals as callerGoName.funcN (devirtualization_nil_panics).
@@ -44,6 +48,10 @@ type funcLower struct {
 	namedResults []*ir.Var
 	extraLocals  []*ir.Var
 	vars         map[types.Object]*ir.Var
+	// scratch marks temporaries that are stored before they are read.
+	// They stay null until that store; zero-filling a struct scratch would
+	// allocate a dead object in every function that copies a value.
+	scratch map[*ir.Var]bool
 
 	tempSeq int
 	varSeq  int
@@ -159,6 +167,17 @@ func (fl *funcLower) newVar(name string, typ ir.Type) *ir.Var {
 	}
 	v := &ir.Var{Name: name, Typ: typ}
 	fl.extraLocals = append(fl.extraLocals, v)
+	return v
+}
+
+// newScratch is a local that the caller assigns before reading. The function
+// preamble leaves it null instead of allocating a Go zero value.
+func (fl *funcLower) newScratch(name string, typ ir.Type) *ir.Var {
+	v := fl.newVar(name, typ)
+	if fl.scratch == nil {
+		fl.scratch = map[*ir.Var]bool{}
+	}
+	fl.scratch[v] = true
 	return v
 }
 

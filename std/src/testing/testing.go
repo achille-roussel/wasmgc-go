@@ -5,6 +5,7 @@ package testing
 import (
 	"fmt"
 	"os"
+	"runtime"
 )
 
 // InternalTest is registered by generated _testmain.go.
@@ -39,20 +40,20 @@ type B struct {
 	N int
 }
 
-func (b *B) Helper()              {}
-func (b *B) Fatal(args ...any)    { _, _ = b, args }
+func (b *B) Helper()           {}
+func (b *B) Fatal(args ...any) { _, _ = b, args }
 func (b *B) Fatalf(format string, args ...any) {
 	_, _, _ = b, format, args
 }
-func (b *B) Error(args ...any)                  { _, _ = b, args }
-func (b *B) Errorf(format string, args ...any)  { _, _, _ = b, format, args }
-func (b *B) Log(args ...any)                    { _, _ = b, args }
-func (b *B) Logf(format string, args ...any)    { _, _, _ = b, format, args }
-func (b *B) SetBytes(n int64)                   { _, _ = b, n }
-func (b *B) ReportAllocs()                      {}
-func (b *B) ResetTimer()                        {}
-func (b *B) StartTimer()                        {}
-func (b *B) StopTimer()                         {}
+func (b *B) Error(args ...any)                 { _, _ = b, args }
+func (b *B) Errorf(format string, args ...any) { _, _, _ = b, format, args }
+func (b *B) Log(args ...any)                   { _, _ = b, args }
+func (b *B) Logf(format string, args ...any)   { _, _, _ = b, format, args }
+func (b *B) SetBytes(n int64)                  { _, _ = b, n }
+func (b *B) ReportAllocs()                     {}
+func (b *B) ResetTimer()                       {}
+func (b *B) StartTimer()                       {}
+func (b *B) StopTimer()                        {}
 func (b *B) Run(name string, f func(b *B)) bool {
 	_, _ = name, f
 	return true
@@ -90,11 +91,6 @@ type T struct {
 	chatty   bool
 	matchPat string
 }
-
-// skipPanic aborts a test function after Skip/Skipf/SkipNow (like runtime.Goexit
-// in gc's testing). Without it, Skip only sets a flag and the rest of the test
-// body keeps running (ZeroTimer/MultiWakeup* stress loops under -short).
-type skipPanic struct{}
 
 // M drives the suite.
 type M struct {
@@ -147,17 +143,18 @@ func (m *M) Run() int {
 		if Verbose() {
 			fmt.Fprintf(os.Stdout, "=== RUN   %s\n", t.name)
 		}
-		func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
 			defer func() {
 				if r := recover(); r != nil {
-					if _, ok := r.(skipPanic); ok {
-						return
-					}
-					panic(r)
+					t.failed = true
+					fmt.Fprintf(os.Stdout, "panic: %v\n", r)
 				}
 			}()
 			tc.F(t)
 		}()
+		<-done
 		if t.skipped {
 			if Verbose() {
 				fmt.Fprintf(os.Stdout, "--- SKIP: %s\n", t.name)
@@ -279,7 +276,10 @@ func (t *T) Failed() bool { return t.failed }
 func (t *T) Helper()      {}
 func (t *T) Parallel()    {}
 func (t *T) Fail()        { t.failed = true }
-func (t *T) FailNow()     { t.failed = true }
+func (t *T) FailNow() {
+	t.failed = true
+	runtime.Goexit()
+}
 func (t *T) Error(args ...any) {
 	fmt.Fprint(os.Stdout, fmt.Sprintln(args...))
 	t.Fail()
@@ -309,16 +309,16 @@ func (t *T) Logf(format string, args ...any) {
 func (t *T) Skip(args ...any) {
 	fmt.Fprint(os.Stdout, fmt.Sprintln(args...))
 	t.skipped = true
-	panic(skipPanic{})
+	runtime.Goexit()
 }
 func (t *T) Skipf(format string, args ...any) {
 	fmt.Fprintf(os.Stdout, format+"\n", args...)
 	t.skipped = true
-	panic(skipPanic{})
+	runtime.Goexit()
 }
 func (t *T) SkipNow() {
 	t.skipped = true
-	panic(skipPanic{})
+	runtime.Goexit()
 }
 func (t *T) Cleanup(f func())         { _ = f }
 func (t *T) TempDir() string          { t.Skip("TempDir not supported on wasmgc"); return "" }
@@ -334,17 +334,18 @@ func (t *T) Run(name string, f func(t *T)) bool {
 	if t.chatty {
 		fmt.Fprintf(os.Stdout, "=== RUN   %s\n", full)
 	}
-	func() {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
 		defer func() {
 			if r := recover(); r != nil {
-				if _, ok := r.(skipPanic); ok {
-					return
-				}
-				panic(r)
+				sub.failed = true
+				fmt.Fprintf(os.Stdout, "panic: %v\n", r)
 			}
 		}()
 		f(sub)
 	}()
+	<-done
 	if sub.skipped {
 		if t.chatty {
 			fmt.Fprintf(os.Stdout, "--- SKIP: %s\n", full)
