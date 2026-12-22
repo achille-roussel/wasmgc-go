@@ -6,7 +6,8 @@
 // of normal package runtime loads from the materialized GOROOT; EnsurePublic
 // typechecks the source directly and strips the stub bodies from public_stubs.
 // No unsafe / reflect: WasmGC iface values are $go.iface refs; field keep uses
-// lowerer-emitted edges (registerFinEdge) plus []any expansion in noteGlobal.
+// lowerer-emitted edges (registerFinEdge). Maps are OK here — finroots is
+// gated out of fmt hello; O(n) keep-set rebuild avoids O(n²) GC on gcstring.
 package runtime
 
 // rootFrame is one function's fin-root slots. Frames are identified by id so
@@ -26,10 +27,9 @@ var (
 )
 
 // globalSlots are package vars keyed by compile-time setGlobalRoot ids.
-// globalExtras holds unkeyed roots from noteGlobal / []any element expansion.
-// Separate slices so append expansion never collides with stable slots.
+// globalExtras holds unkeyed roots from noteGlobal.
 var (
-	globalSlots []any
+	globalSlots  []any
 	globalExtras []any
 )
 
@@ -45,6 +45,17 @@ type finSlotEdge struct {
 	kid  any
 	slot int
 }
+
+// keepSet is rebuilt once per GC() drain so finRootsKeep is O(1) amortized
+// instead of O(n_roots) per finalizer (gcstring: 10k finals × 10k roots).
+// slotKeepKids mirrors finSlotEdges whose globalSlots[slot] is live — checked
+// with anyEq because some iface keys (method-value receivers) are unreliable
+// as map keys under the late-linked map runtime (issue54343).
+var (
+	keepSet       map[any]bool
+	keepSetOn     bool
+	slotKeepKids  []any
+)
 
 func finRootsActive() bool { return true }
 
@@ -135,9 +146,6 @@ func anyEq(a, b any) bool {
 	case []any:
 		return false
 	}
-	// Func / clos values: identity via unsafe-free string form is unavailable;
-	// compare by interface data pointer using a typed two-step: only == when
-	// both are non-func. Detect func via a deferred recover on ==.
 	return anyEqCmp(a, b)
 }
 
@@ -150,22 +158,11 @@ func anyEqCmp(a, b any) (eq bool) {
 	return a == b
 }
 
-// noteGlobal appends x (and []any elements) to the unkeyed global root list.
-// Prefer setGlobalRoot for package vars that can be overwritten with nil.
+// noteGlobal appends x to the unkeyed global root list. Prefer setGlobalRoot
+// for package vars that can be overwritten with nil. Slice elements are walked
+// at keep-set rebuild time — do not expand into extras (O(n²) on gcstring).
 func noteGlobal(x any) {
-	noteGlobalDepth(x, 4)
-}
-
-func noteGlobalDepth(x any, depth int) {
-	if depth < 0 {
-		return
-	}
 	addGlobal(x)
-	if s, ok := x.([]any); ok {
-		for _, e := range s {
-			noteGlobalDepth(e, depth-1)
-		}
-	}
 }
 
 func addGlobal(x any) {
@@ -179,7 +176,8 @@ func addGlobal(x any) {
 }
 
 // setGlobalRoot stores x at a stable compile-time slot (package var overwrite /
-// nil clear for issue54343 method values).
+// nil clear for issue54343 method values). Slice elements stay inside the
+// stored value; markReachable walks them during finRootsBeginGC.
 func setGlobalRoot(id int, x any) {
 	if id < 0 {
 		return
@@ -188,13 +186,6 @@ func setGlobalRoot(id int, x any) {
 		globalSlots = append(globalSlots, nil)
 	}
 	globalSlots[id] = x
-	// Expand slice elements into extras so iface slice globals (gcstring
-	// things) keep their element pointers.
-	if s, ok := x.([]any); ok {
-		for _, e := range s {
-			addGlobal(e)
-		}
-	}
 }
 
 // clearGlobalRoot nils a slot without boxing (typed-nil func in an any is a
@@ -224,16 +215,11 @@ func clearGlobal(x any) {
 }
 
 // registerFinEdge records that kid stays live while parent is reachable
-// (SetFinalizer on t.ptr with t in a global).
+// (SetFinalizer on t.ptr with t in a global). Append-only: dedup scans were
+// O(n²) for gcstring's 10k SetFinalizer calls; rebuild walks edges once.
 func registerFinEdge(kid, parent any) {
 	if kid == nil || parent == nil {
 		return
-	}
-	for i, e := range finEdges {
-		if anyEq(e[0], kid) {
-			finEdges[i][1] = parent
-			return
-		}
 	}
 	finEdges = append(finEdges, [2]any{kid, parent})
 }
@@ -253,12 +239,93 @@ func registerFinSlotEdge(kid any, slot int) {
 	finSlotEdges = append(finSlotEdges, finSlotEdge{kid: kid, slot: slot})
 }
 
+// finRootsBeginGC builds the keep set once for this GC drain.
+func finRootsBeginGC() {
+	n := 64
+	for _, fr := range rootFrames {
+		n += len(fr.slots)
+	}
+	n += len(globalSlots) + len(globalExtras) + len(finEdges) + len(finSlotEdges)
+	keepSet = make(map[any]bool, n)
+	keepSetOn = true
+	for _, fr := range rootFrames {
+		for _, r := range fr.slots {
+			markReachable(r, 5)
+		}
+	}
+	for _, g := range globalSlots {
+		markReachable(g, 5)
+	}
+	for _, g := range globalExtras {
+		markReachable(g, 5)
+	}
+	for _, e := range finEdges {
+		if keepSetHas(e[1]) {
+			keepSetPut(e[0])
+		}
+	}
+	slotKeepKids = slotKeepKids[:0]
+	for _, e := range finSlotEdges {
+		if e.slot >= 0 && e.slot < len(globalSlots) && globalSlots[e.slot] != nil {
+			slotKeepKids = append(slotKeepKids, e.kid)
+			keepSetPut(e.kid)
+		}
+	}
+}
+
+func finRootsEndGC() {
+	keepSetOn = false
+	keepSet = nil
+	slotKeepKids = nil
+}
+
+func markReachable(r any, depth int) {
+	if r == nil || depth < 0 {
+		return
+	}
+	if s, ok := r.([]any); ok {
+		for _, e := range s {
+			markReachable(e, depth-1)
+		}
+		return
+	}
+	keepSetPut(r)
+}
+
+func keepSetPut(x any) {
+	if x == nil || keepSet == nil {
+		return
+	}
+	defer func() { recover() }()
+	keepSet[x] = true
+}
+
+func keepSetHas(x any) (ok bool) {
+	if x == nil || keepSet == nil {
+		return false
+	}
+	defer func() { recover() }()
+	return keepSet[x]
+}
+
 // finRootsKeep reports whether obj is reachable from active stack frames,
 // package-level roots, or a fin edge whose parent is reachable.
 func finRootsKeep(obj any) bool {
 	if obj == nil {
 		return false
 	}
+	if keepSetOn {
+		for _, k := range slotKeepKids {
+			if anyEq(k, obj) {
+				return true
+			}
+		}
+		if keepSetHas(obj) {
+			return true
+		}
+		return false
+	}
+	// Slow path if called outside a GC drain (should be rare).
 	if rootedKeep(obj, 5) {
 		return true
 	}

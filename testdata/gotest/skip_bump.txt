@@ -1,1 +1,1 @@
-Fake SetFinalizer lacks path-sensitive last-use stack maps (issue27518b / issue32477 / issue46725); kept as by-design host-GC limits alongside AllocsPerRun.
+Remaining SetFinalizer skips need path-sensitive last-use stack maps (issue27518b / issue32477 / issue46725); fake GC keep-set cannot express them yet.

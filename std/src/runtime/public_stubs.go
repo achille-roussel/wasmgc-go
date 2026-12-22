@@ -67,6 +67,7 @@ func keptHas(x any) bool {
 // skipping objects marked by KeepAlive / fin root frames / globals.
 func GC() {
 	gcGosched()
+	finRootsBeginGC()
 	q := finq
 	finq = nil
 	var rest []finentry
@@ -86,6 +87,7 @@ func GC() {
 		finq = append(finq, rest[i])
 	}
 	kept = nil
+	finRootsEndGC()
 }
 
 func KeepAlive(x any) {
@@ -107,6 +109,8 @@ func KeepAlive(x any) {
 // and fmt hello never pull unsafe.
 func finRootsKeep(obj any) bool      { return false }
 func finRootsActive() bool           { return false }
+func finRootsBeginGC()               {}
+func finRootsEndGC()                 {}
 func keepAliveFin(x any)             {}
 func enterRootFrame() int32          { return 0 }
 func leaveRootFrame(id int32)        {}

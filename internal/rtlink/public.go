@@ -138,6 +138,7 @@ func isFinRootStub(mod *ir.Module) bool {
 func stripFinRootFuncs(mod *ir.Module) {
 	drop := map[string]bool{
 		"runtime.finRootsKeep": true, "runtime.finRootsActive": true,
+		"runtime.finRootsBeginGC": true, "runtime.finRootsEndGC": true,
 		"runtime.keepAliveFin": true,
 		"runtime.enterRootFrame": true, "runtime.leaveRootFrame": true,
 		"runtime.noteRoot": true, "runtime.setRoot": true, "runtime.setRoot2": true,
@@ -161,7 +162,7 @@ func stripFinRootFuncs(mod *ir.Module) {
 // source so finroots.go can define the real bodies in the same typecheck.
 func stripFinRootStubs(src string) string {
 	names := []string{
-		"finRootsKeep", "finRootsActive", "keepAliveFin",
+		"finRootsKeep", "finRootsActive", "finRootsBeginGC", "finRootsEndGC", "keepAliveFin",
 		"enterRootFrame", "leaveRootFrame",
 		"noteRoot", "setRoot2", "setRoot", "clearRoot", "noteGlobal",
 		"setGlobalRoot", "clearGlobalRoot", "clearGlobal", "registerFinEdge", "registerFinSlotEdge",
