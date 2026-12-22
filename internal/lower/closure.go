@@ -2061,11 +2061,22 @@ func (fl *funcLower) markForBodyIterVars(body *ast.BlockStmt) {
 	}
 	defs := map[types.Object]bool{}
 	assigned := map[types.Object]bool{}
+	addrTaken := map[types.Object]bool{}
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.FuncLit:
 			// Still walk nested lits for assignment uses of outer defs.
 			return true
+		case *ast.UnaryExpr:
+			if n.Op == token.AND {
+				if id := identOf(n.X); id != nil {
+					if obj := fl.info.Uses[id]; obj != nil {
+						addrTaken[obj] = true
+					} else if obj := fl.info.Defs[id]; obj != nil {
+						addrTaken[obj] = true
+					}
+				}
+			}
 		case *ast.AssignStmt:
 			for _, lhs := range n.Lhs {
 				id, ok := lhs.(*ast.Ident)
@@ -2112,7 +2123,10 @@ func (fl *funcLower) markForBodyIterVars(body *ast.BlockStmt) {
 		return true
 	})
 	for obj := range defs {
-		if assigned[obj] {
+		if assigned[obj] || addrTaken[obj] {
+			// Assignment or &x means the parent and the closure share updates.
+			// A by-value capture would snapshot the loop local while &x writes
+			// a cell (issue11256: atomic.StoreInt32(&done) inside the loop).
 			continue
 		}
 		fl.markRangeIterVar(obj)

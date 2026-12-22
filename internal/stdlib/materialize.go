@@ -77,6 +77,9 @@ func Materialize(p Paths) (*Materialized, error) {
 	wantMarker := materializeMarker(pin, p)
 
 	if data, err := os.ReadFile(marker); err == nil && string(data) == wantMarker {
+		if err := installZoneinfo(srcRoot, goroot); err != nil {
+			return nil, err
+		}
 		return &Materialized{GOROOT: goroot, Pin: pin, Manifest: man}, nil
 	}
 
@@ -164,10 +167,30 @@ func Materialize(p Paths) (*Materialized, error) {
 		}
 	}
 
+	if err := installZoneinfo(srcRoot, goroot); err != nil {
+		return nil, err
+	}
 	if err := os.WriteFile(marker, []byte(wantMarker), 0o644); err != nil {
 		return nil, err
 	}
 	return &Materialized{GOROOT: goroot, Pin: pin, Manifest: man}, nil
+}
+
+// installZoneinfo copies the pin's zoneinfo.zip into the cache GOROOT so
+// time.LoadLocation can fall back to $GOROOT/lib/time/zoneinfo.zip.
+func installZoneinfo(srcRoot, goroot string) error {
+	src := filepath.Join(srcRoot, "lib", "time", "zoneinfo.zip")
+	dst := filepath.Join(goroot, "lib", "time", "zoneinfo.zip")
+	if _, err := os.Stat(src); err != nil {
+		return fmt.Errorf("stdlib: zoneinfo.zip: %w", err)
+	}
+	if st, err := os.Stat(dst); err == nil && st.Size() > 0 {
+		return nil
+	}
+	if err := copyFile(src, dst); err != nil {
+		return fmt.Errorf("stdlib: zoneinfo.zip: %w", err)
+	}
+	return nil
 }
 
 func materializeMarker(pin Pin, p Paths) string {

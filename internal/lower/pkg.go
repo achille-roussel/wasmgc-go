@@ -41,6 +41,9 @@ type pkgLower struct {
 	// the fake GC can approximate stack/global reachability. Gated so fmt
 	// hello never emits enterRootFrame / noteGlobal.
 	needFinRoots bool
+	// needGoexit is set when any function calls runtime.Goexit / goexit.
+	// Defer frames then catch $go.goexit, run remaining defers, and rethrow.
+	needGoexit bool
 	// globalRootSlot maps package vars to setGlobalRoot indices.
 	globalRootSlot map[types.Object]int
 }
@@ -55,6 +58,20 @@ func (l *pkgLower) lower() error {
 	l.traceCaller = packageUsesCaller(l.info, l.files)
 	l.needFuncPC = packageUsesValuePointer(l.info, l.files)
 	l.needFinRoots = packageUsesSetFinalizer(l.info, l.files)
+	if l.meta != nil && l.meta.needsGoexit {
+		l.needGoexit = true
+	} else {
+		l.needGoexit = packageUsesGoexit(l.info, l.files)
+		if l.needGoexit && l.meta != nil {
+			l.meta.needsGoexit = true
+		}
+	}
+	// rtlink lowers rewrite packages after user packages; inherit the module flag.
+	if l.mod != nil {
+		if md := metaOf(l.mod); md != nil && md.needsGoexit {
+			l.needGoexit = true
+		}
+	}
 	// Runtime stubs define pushFrame/Caller; instrumenting them would
 	// clearRecoverOk inside pushFrame and break deferred recover().
 	if l.pkg != nil && l.pkg.Path() == "runtime" {
@@ -301,6 +318,9 @@ func (l *pkgLower) lower() error {
 			// non-defaultable local"). Branch-only assigns in bytesToString are
 			// not enough for Wasm GC validation.
 			for _, v := range fl.extraLocals {
+				if fl.scratch[v] {
+					continue
+				}
 				if r, ok := v.Typ.(*ir.Ref); ok && strings.HasPrefix(r.Named, "$go.cell.") {
 					continue
 				}
@@ -590,7 +610,6 @@ func needsHeapZero(goTy types.Type, irTy ir.Type) bool {
 	return false
 }
 
-
 func (l *pkgLower) initName() string {
 	// Continue past any inits already in the module (AppendFiles / Ensure*
 	// may lower runtime pieces in several passes).
@@ -700,18 +719,18 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 		if isPointer(p.Type()) || !needsValueClone(p.Type()) {
 			continue
 		}
-		if !fl.paramFieldAssigned(p, fd.Body) {
+		if !fl.paramMutated(p, fd.Body) {
 			continue
 		}
-		clone, err := fl.cloneStruct(fl.vars[p])
+		clone, err := fl.cloneStruct(fl.vars[p], p.Type())
 		if err != nil {
 			return nil, err
 		}
 		clones = append(clones, clone...)
 	}
 	if recv := fl.sig.Recv(); recv != nil && !isPointer(recv.Type()) && needsValueClone(recv.Type()) {
-		if fl.paramFieldAssigned(recv, fd.Body) {
-			clone, err := fl.cloneStruct(fl.vars[recv])
+		if fl.paramMutated(recv, fd.Body) {
+			clone, err := fl.cloneStruct(fl.vars[recv], recv.Type())
 			if err != nil {
 				return nil, err
 			}
@@ -730,6 +749,9 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	// null (named struct values, strings). *T shares $go.struct.* IR with T —
 	// use the Go type so pointer locals stay null (e.g. var errInit *SemanticError).
 	for _, v := range append(fl.namedResults, fl.extraLocals...) {
+		if fl.scratch[v] {
+			continue
+		}
 		if r, ok := v.Typ.(*ir.Ref); ok && strings.HasPrefix(r.Named, "$go.cell.") {
 			continue
 		}
@@ -1026,57 +1048,104 @@ func (l *pkgLower) newFuncLower(fd *ast.FuncDecl, irName string) (*funcLower, er
 	return fl, nil
 }
 
-func (fl *funcLower) paramFieldAssigned(obj types.Object, body *ast.BlockStmt) bool {
-	assigned := false
+// paramMutated reports whether a by-value struct or array parameter must be
+// cloned on entry. Assignment copies into the existing object, so reassigning
+// the parameter itself (v = v.Field(i)) would otherwise overwrite the caller's
+// value. Taking the address of the parameter or of one of its fields would
+// likewise alias the caller.
+func (fl *funcLower) paramMutated(obj types.Object, body *ast.BlockStmt) bool {
+	mutated := false
 	ast.Inspect(body, func(n ast.Node) bool {
-		if assigned {
+		if mutated {
 			return false
 		}
-		as, ok := n.(*ast.AssignStmt)
-		if !ok {
-			return true
-		}
-		for _, lhs := range as.Lhs {
-			if fl.assignsFieldOf(lhs, obj) {
-				assigned = true
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range n.Lhs {
+				if fl.assignsInto(lhs, obj) {
+					mutated = true
+					return false
+				}
+			}
+		case *ast.UnaryExpr:
+			if n.Op == token.AND && fl.addrsObject(n.X, obj) {
+				mutated = true
 				return false
 			}
 		}
 		return true
 	})
-	return assigned
+	return mutated
 }
 
-func (fl *funcLower) assignsFieldOf(lhs ast.Expr, obj types.Object) bool {
+func (fl *funcLower) identObject(id *ast.Ident, obj types.Object) bool {
+	if id == nil || obj == nil {
+		return false
+	}
+	return fl.info.Uses[id] == obj || fl.info.Defs[id] == obj
+}
+
+// assignsInto reports an assignment that writes the parameter object: the
+// parameter itself, a field, or an array element.
+func (fl *funcLower) assignsInto(lhs ast.Expr, obj types.Object) bool {
 	switch lhs := lhs.(type) {
+	case *ast.Ident:
+		return fl.identObject(lhs, obj)
 	case *ast.SelectorExpr:
-		if id, ok := lhs.X.(*ast.Ident); ok {
-			if fl.info.Uses[id] == obj || fl.info.Defs[id] == obj {
-				return true
-			}
+		if id, ok := lhs.X.(*ast.Ident); ok && fl.identObject(id, obj) {
+			return true
 		}
-		return fl.assignsFieldOf(lhs.X, obj)
+		return fl.assignsInto(lhs.X, obj)
 	case *ast.IndexExpr:
 		// a[i] = … mutates by-value array (or nested array field) param a.
-		if id, ok := lhs.X.(*ast.Ident); ok {
-			if fl.info.Uses[id] == obj || fl.info.Defs[id] == obj {
-				return true
-			}
+		if id, ok := lhs.X.(*ast.Ident); ok && fl.identObject(id, obj) {
+			return true
 		}
-		return fl.assignsFieldOf(lhs.X, obj)
+		return fl.assignsInto(lhs.X, obj)
 	case *ast.ParenExpr:
-		return fl.assignsFieldOf(lhs.X, obj)
+		return fl.assignsInto(lhs.X, obj)
+	case *ast.StarExpr:
+		return fl.assignsInto(lhs.X, obj)
 	}
 	return false
 }
 
-func (fl *funcLower) cloneStruct(v *ir.Var) ([]ir.Stmt, error) {
+// addrsObject reports whether e names obj or a field or element of obj.
+func (fl *funcLower) addrsObject(e ast.Expr, obj types.Object) bool {
+	switch e := e.(type) {
+	case *ast.Ident:
+		return fl.identObject(e, obj)
+	case *ast.SelectorExpr:
+		return fl.addrsObject(e.X, obj)
+	case *ast.IndexExpr:
+		return fl.addrsObject(e.X, obj)
+	case *ast.ParenExpr:
+		return fl.addrsObject(e.X, obj)
+	case *ast.StarExpr:
+		return fl.addrsObject(e.X, obj)
+	}
+	return false
+}
+
+func (fl *funcLower) cloneStruct(v *ir.Var, gt types.Type) ([]ir.Stmt, error) {
 	// Deep-clone into a fresh object, then reseat the local (docs/design/03).
-	var gt types.Type
-	for obj, iv := range fl.vars {
-		if iv == v {
-			gt = obj.Type()
-			break
+	// gt is the concrete type. A generic specialization stores the origin
+	// parameter in fl.vars, whose type is still the type parameter.
+	if v == nil {
+		return nil, fmt.Errorf("clone: nil parameter")
+	}
+	if gt != nil && len(fl.pkg.subst) > 0 {
+		gt = fl.pkg.subst.Apply(gt)
+	}
+	if gt == nil || !needsValueClone(gt) {
+		for obj, iv := range fl.vars {
+			if iv == v {
+				gt = obj.Type()
+				if len(fl.pkg.subst) > 0 {
+					gt = fl.pkg.subst.Apply(gt)
+				}
+				break
+			}
 		}
 	}
 	if gt == nil || !needsValueClone(gt) {
@@ -1123,18 +1192,13 @@ func needsValueClone(t types.Type) bool {
 	if isZeroSize(t) {
 		return false
 	}
-	switch u := t.Underlying().(type) {
+	switch t.Underlying().(type) {
 	case *types.Array:
 		return true
 	case *types.Struct:
-		// Structs that hold func values are reference-shaped at those fields;
-		// cloning them is unnecessary for Go value semantics of the funcs and
-		// has broken range over tables of function pointers (jsonPackages).
-		for i := 0; i < u.NumFields(); i++ {
-			if _, ok := u.Field(i).Type().Underlying().(*types.Signature); ok {
-				return false
-			}
-		}
+		// Func fields are copied as references, but the struct object itself
+		// must still be cloned. Skipping the clone aliases the value, and an
+		// in-place assignment then mutates every alias (encoding/json field lists).
 		return true
 	default:
 		return false
@@ -1158,10 +1222,28 @@ func isFreshValueAlloc(ex ir.Expr) bool {
 }
 
 // cloneValue returns a deep copy of an array or struct value (docs/design/03).
+// Call sites invoke $go.vclone.* so a struct swap does not inline the field copy.
 func (fl *funcLower) cloneValue(src ir.Expr, goTy types.Type) (ir.Expr, []ir.Stmt, error) {
 	if goTy == nil {
 		return src, nil, nil
 	}
+	goTy = types.Unalias(goTy)
+	switch goTy.Underlying().(type) {
+	case *types.Array, *types.Struct:
+		if fl.inlineClone {
+			return fl.cloneValueInline(src, goTy)
+		}
+		name, irTy, err := fl.ensureValueClone(goTy)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &ir.Instr{Op: ir.OpCall, Func: name, Type: irTy, Args: []ir.Expr{src}}, nil, nil
+	default:
+		return src, nil, nil
+	}
+}
+
+func (fl *funcLower) cloneValueInline(src ir.Expr, goTy types.Type) (ir.Expr, []ir.Stmt, error) {
 	goTy = types.Unalias(goTy)
 	switch u := goTy.Underlying().(type) {
 	case *types.Array:
@@ -1222,7 +1304,7 @@ func (fl *funcLower) cloneStructValue(src ir.Expr, goTy types.Type) (ir.Expr, []
 		}
 		arg := ir.Expr(get)
 		if needsValueClone(goFields[i].Type()) {
-			cloned, pre, err := fl.cloneValue(get, goFields[i].Type())
+			cloned, pre, err := fl.cloneValueInline(get, goFields[i].Type())
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1256,58 +1338,109 @@ func (fl *funcLower) cloneArrayValue(src ir.Expr, goTy types.Type, arr *types.Ar
 	if _, _, err := fl.pkg.ensureArrayType(arr.Elem()); err != nil {
 		return nil, nil, err
 	}
-	n := arr.Len()
 	srcV := fl.newVar("casrc", arrIR)
 	dstV := fl.newVar("cadst", arrIR)
+	lenV := fl.newVar("calen", ir.TypeI32)
+	idxV := fl.newVar("caidx", ir.TypeI32)
+	stmts := []ir.Stmt{
+		fl.assignVar(srcV, src),
+	}
+	// A null source becomes this type's zero. The helper is shared across
+	// lengths, so the non-null path sizes the clone from the source object.
 	var zero ir.Expr
 	if z, ok := fl.goZeroValue(goTy, arrIR); ok {
 		zero = z
 	} else {
-		zero = &ir.Instr{
-			Op:   ir.OpArrayNewDefault,
-			Type: &ir.Ref{Named: r.Named},
-			Args: []ir.Expr{fl.i32const(n)},
+		z, err := fl.allocArrayLen(r.Named, arr.Elem(), fl.i32const(arr.Len()))
+		if err != nil {
+			return nil, nil, err
 		}
-	}
-	stmts := []ir.Stmt{
-		fl.assignVar(srcV, src),
-		fl.assignVar(dstV, zero), // null source keeps this; non-null fills it
+		zero = z
 	}
 	var cloneStmts []ir.Stmt
+	cloneStmts = append(cloneStmts,
+		fl.assignVar(lenV, &ir.Instr{Op: ir.OpArrayLen, Type: arrIR, Args: []ir.Expr{fl.useVar(srcV)}}),
+	)
 	if needsValueClone(arr.Elem()) {
-		for i := int64(0); i < n; i++ {
-			get := &ir.Instr{
-				Op:   ir.OpArrayGet,
-				Type: &ir.Ref{Named: r.Named},
-				Args: []ir.Expr{fl.useVar(srcV), fl.i32const(i)},
-			}
-			cloned, pre, err := fl.cloneValue(get, arr.Elem())
-			if err != nil {
-				return nil, nil, err
-			}
-			cloneStmts = append(cloneStmts, pre...)
-			cloneStmts = append(cloneStmts, &ir.ExprStmt{X: &ir.Instr{
-				Op:   ir.OpArraySet,
-				Type: &ir.Ref{Named: r.Named},
-				Args: []ir.Expr{fl.useVar(dstV), fl.i32const(i), cloned},
-			}})
+		fresh, err := fl.allocArrayLen(r.Named, arr.Elem(), fl.useVar(lenV))
+		if err != nil {
+			return nil, nil, err
 		}
+		cloneStmts = append(cloneStmts, fl.assignVar(dstV, fresh))
+		cloneStmts = append(cloneStmts, fl.assignVar(idxV, fl.i32const(0)))
+		fl.labSeq++
+		loopL := fmt.Sprintf("$vcloneloop%d", fl.labSeq)
+		breakL := fmt.Sprintf("$vclonebrk%d", fl.labSeq)
+		get := &ir.Instr{
+			Op:   ir.OpArrayGet,
+			Type: &ir.Ref{Named: r.Named},
+			Args: []ir.Expr{fl.useVar(srcV), fl.useVar(idxV)},
+		}
+		cloned, pre, err := fl.cloneValueInline(get, arr.Elem())
+		if err != nil {
+			return nil, nil, err
+		}
+		loopBody := &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Br{Label: breakL, Cond: &ir.Instr{Op: ir.OpI32GeS, Args: []ir.Expr{fl.useVar(idxV), fl.useVar(lenV)}}},
+		}}
+		loopBody.Stmts = append(loopBody.Stmts, pre...)
+		loopBody.Stmts = append(loopBody.Stmts, &ir.ExprStmt{X: &ir.Instr{
+			Op:   ir.OpArraySet,
+			Type: &ir.Ref{Named: r.Named},
+			Args: []ir.Expr{fl.useVar(dstV), fl.useVar(idxV), cloned},
+		}})
+		loopBody.Stmts = append(loopBody.Stmts,
+			fl.assignVar(idxV, &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{fl.useVar(idxV), fl.i32const(1)}}),
+			&ir.Br{Label: loopL},
+		)
+		cloneStmts = append(cloneStmts, &ir.Block{Name: breakL, Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Loop{Name: loopL, Body: loopBody},
+		}}})
 	} else {
+		fresh, err := fl.allocArrayLen(r.Named, arr.Elem(), fl.useVar(lenV))
+		if err != nil {
+			return nil, nil, err
+		}
+		cloneStmts = append(cloneStmts, fl.assignVar(dstV, fresh))
 		cloneStmts = append(cloneStmts, &ir.ExprStmt{X: &ir.Instr{
 			Op: ir.OpArrayCopy, Type: arrIR, Type2: arrIR,
 			Args: []ir.Expr{
 				fl.useVar(dstV), fl.i32const(0),
 				fl.useVar(srcV), fl.i32const(0),
-				fl.i32const(n),
+				fl.useVar(lenV),
 			},
 		}})
 	}
 	stmts = append(stmts, &ir.If{
 		Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{fl.useVar(srcV)}},
-		Then: &ir.Seq{},
+		Then: &ir.Seq{Stmts: []ir.Stmt{fl.assignVar(dstV, zero)}},
 		Else: &ir.Seq{Stmts: cloneStmts},
 	})
 	return fl.useVar(dstV), stmts, nil
+}
+
+// allocArrayLen allocates an array of n elements. (ref $go.string) is not
+// defaultable, so a string array is built with array.new of "". Struct and
+// nested-array elements get a fresh zero in every slot. Other element types
+// are defaultable and use array.new_default.
+func (fl *funcLower) allocArrayLen(arrName string, elem types.Type, n ir.Expr) (ir.Expr, error) {
+	aty := &ir.Ref{Named: arrName}
+	if arrName == "$go.array.go.string" || isString(elem) {
+		z, ok := fl.goZeroValue(types.Typ[types.String], &ir.Ref{Named: "$go.string"})
+		if !ok {
+			z = &ir.Instr{Op: ir.OpStringLit, Str: ""}
+		}
+		return &ir.Instr{Op: ir.OpArrayNew, Type: aty, Args: []ir.Expr{z, n}}, nil
+	}
+	if elem != nil && needsValueClone(elem) {
+		elemIR, err := fl.mapType(elem)
+		if err != nil {
+			return nil, err
+		}
+		fn := fl.ensureZeroArrayFunc(arrName, elem, elemIR)
+		return &ir.Instr{Op: ir.OpCall, Func: fn, Type: aty, Args: []ir.Expr{n}}, nil
+	}
+	return &ir.Instr{Op: ir.OpArrayNewDefault, Type: aty, Args: []ir.Expr{n}}, nil
 }
 
 // nullableRef returns a null-capable view of t for ref.null immediates.

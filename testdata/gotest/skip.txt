@@ -9,7 +9,6 @@ abi/part_live_2.go — unsupported: unsafe
 finprofiled.go — timeout: tiny alloc profiling unavailable under host GC (MemProfile empty)
 fixedbugs/bug246.go — unsupported: unsafe
 fixedbugs/bug328.go — unsupported: unsafe
-fixedbugs/issue11256.go — Goexit stub returns; Sleep/Gosched loop deadlocks without real goexit (times out)
 fixedbugs/issue15281.go — output mismatch: MemStats.Alloc delta always 0 under host GC (prints BUG)
 fixedbugs/issue15329.go — unsupported: unsafe
 fixedbugs/issue15528.go — unsupported: unsafe

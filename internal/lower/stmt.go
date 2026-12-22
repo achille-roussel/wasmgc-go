@@ -579,6 +579,12 @@ func (fl *funcLower) multiAssignAppend(s *ast.AssignStmt, out []ir.Stmt) ([]ir.S
 			srcGo != nil && !isIface(srcGo) && !isTypeParam(srcGo) {
 			ex = fl.boxIRToIface(ex, srcGo, dstGo)
 		}
+		if cloned, cst, cerr := fl.cloneForParallel(ex, dstGo); cerr != nil {
+			return nil, cerr
+		} else {
+			out = append(out, cst...)
+			ex = cloned
+		}
 		as, err := fl.commitParallelDest(preps[i], ex)
 		if err != nil {
 			return nil, err
@@ -863,19 +869,20 @@ func (fl *funcLower) assignStmt(s *ast.AssignStmt) ([]ir.Stmt, error) {
 				return nil, berr
 			}
 			rhs = boxed
-		} else {
-			var stmts []ir.Stmt
-			var err error
-			dstGo := fl.typeOf(s.Lhs[i])
-			if dstGo == nil {
-				if id, ok := s.Lhs[i].(*ast.Ident); ok {
-					if obj := fl.info.Defs[id]; obj != nil {
-						dstGo = obj.Type()
-					} else if obj := fl.info.Uses[id]; obj != nil {
-						dstGo = obj.Type()
-					}
+		}
+		dstGo := fl.typeOf(s.Lhs[i])
+		if dstGo == nil {
+			if id, ok := s.Lhs[i].(*ast.Ident); ok {
+				if obj := fl.info.Defs[id]; obj != nil {
+					dstGo = obj.Type()
+				} else if obj := fl.info.Uses[id]; obj != nil {
+					dstGo = obj.Type()
 				}
 			}
+		}
+		if rhs == nil {
+			var stmts []ir.Stmt
+			var err error
 			rhs, stmts, err = fl.coerceExpr(s.Rhs[i], dstGo, want)
 			if err != nil {
 				return nil, err
@@ -883,6 +890,12 @@ func (fl *funcLower) assignStmt(s *ast.AssignStmt) ([]ir.Stmt, error) {
 			out = append(out, stmts...)
 		}
 		if parallel {
+			if cloned, cst, cerr := fl.cloneForParallel(rhs, dstGo); cerr != nil {
+				return nil, cerr
+			} else if len(cst) > 0 || cloned != rhs {
+				out = append(out, cst...)
+				rhs = cloned
+			}
 			tmpTy := want
 			if tmpTy == nil {
 				switch r := rhs.(type) {
@@ -924,16 +937,16 @@ func (fl *funcLower) assignStmt(s *ast.AssignStmt) ([]ir.Stmt, error) {
 
 // parallelDest captures an LHS destination evaluated before parallel writes.
 type parallelDest struct {
-	kind   int // 0=assignTo, 1=slice/array index, 2=star store, 3=map, 4=field
-	lhs    ast.Expr
-	base   *ir.Temp
-	idx    *ir.Temp
-	arr    ir.Type
-	keyT   *ir.Temp
-	mT     *ir.Temp
-	keyS   string
-	elem   string
-	box    string
+	kind     int // 0=assignTo, 1=slice/array index, 2=star store, 3=map, 4=field
+	lhs      ast.Expr
+	base     *ir.Temp
+	idx      *ir.Temp
+	arr      ir.Type
+	keyT     *ir.Temp
+	mT       *ir.Temp
+	keyS     string
+	elem     string
+	box      string
 	sel      *types.Selection
 	baseTy   types.Type
 	nilCheck bool // kind 4: panicNil if base is null before struct.set
@@ -1078,6 +1091,11 @@ func (fl *funcLower) commitParallelDest(p parallelDest, rhs ir.Expr) ([]ir.Stmt,
 	switch p.kind {
 	case 1:
 		xt := fl.typeOf(p.lhs.(*ast.IndexExpr).X)
+		if copied, err := fl.assignSavedIndexCopy(xt, fl.useTemp(p.base), fl.useTemp(p.idx), rhs, p.arr); err != nil {
+			return nil, err
+		} else if copied != nil {
+			return copied, nil
+		}
 		if isSlice(xt) {
 			st, err := fl.mapType(xt)
 			if err != nil {
@@ -1093,6 +1111,13 @@ func (fl *funcLower) commitParallelDest(p parallelDest, rhs ir.Expr) ([]ir.Stmt,
 		base := fl.useTemp(p.base)
 		if p.nilCheck {
 			stmts = append(stmts, fl.panicIfNilRef(base))
+		}
+		if p.sel != nil && fl.nestedValue(p.sel.Type()) {
+			copied, err := fl.assignSavedFieldCopy(base, p.baseTy, p.sel, rhs)
+			if err != nil {
+				return nil, err
+			}
+			return append(stmts, copied...), nil
 		}
 		setStmts, err := fl.fieldSetChain(base, p.baseTy, p.sel, rhs)
 		if err != nil {
@@ -1134,7 +1159,14 @@ func (fl *funcLower) assignParallel(lhs []ast.Expr, rhs []ir.Expr) ([]ir.Stmt, e
 		return nil, err
 	}
 	for i := range lhs {
-		as, err := fl.commitParallelDest(preps[i], rhs[i])
+		rhsI := rhs[i]
+		if cloned, cst, cerr := fl.cloneForParallel(rhsI, fl.typeOf(lhs[i])); cerr != nil {
+			return nil, cerr
+		} else {
+			out = append(out, cst...)
+			rhsI = cloned
+		}
+		as, err := fl.commitParallelDest(preps[i], rhsI)
 		if err != nil {
 			return nil, err
 		}
@@ -1149,6 +1181,21 @@ func (fl *funcLower) assignToSavedStar(lhs *ast.StarExpr, ptr, rhs ir.Expr) ([]i
 	var stmts []ir.Stmt
 	if xt := fl.typeOf(lhs.X); xt != nil && isObjectPointer(xt) {
 		elem := types.Unalias(xt).Underlying().(*types.Pointer).Elem()
+		if fl.nestedValue(elem) || isStruct(elem) || isArray(elem) {
+			pt, err := fl.mapType(xt)
+			if err != nil {
+				return nil, err
+			}
+			pv := fl.newVar("pstar", pt)
+			stmts = append(stmts, fl.assignVar(pv, ptr))
+			ptr = fl.useVar(pv)
+			stmts = append(stmts, fl.panicIfNilRef(ptr))
+			copied, err := fl.copyValueInto(ptr, rhs, elem)
+			if err != nil {
+				return nil, err
+			}
+			return append(stmts, copied...), nil
+		}
 		if arr, ok := types.Unalias(elem).Underlying().(*types.Array); ok {
 			arrIR, err := fl.mapType(elem)
 			if err != nil {
@@ -1603,10 +1650,25 @@ func (fl *funcLower) multiAssignTypeAssert(s *ast.AssignStmt, ta *ast.TypeAssert
 }
 
 func (fl *funcLower) assignTo(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error) {
-	// Array/struct values: clone before reseating a slot (docs/design/03).
-	// *p = v for object pointers copies into the existing object — skip here.
-	// Blank `_` only needs drop — cloning a failed type-assert null would
-	// struct.get/array.get on null (errors.TestIs / errorUncomparable.Is).
+	// *(*[N]T)(slice) = x must write back into the slice backing. A slice
+	// with a non-zero offset converts to a fresh array, so an in-place value
+	// copy would update that temporary and leave the slice unchanged
+	// (fixedbugs/issue54467).
+	if star, ok := lhs.(*ast.StarExpr); ok {
+		if stmts, handled, err := fl.assignThroughSliceArrayPtr(star, rhs); handled || err != nil {
+			return stmts, err
+		}
+	}
+	// Array/struct values copy into the existing object so &v stays valid
+	// across v = ... (docs/design/03). Map elements are not addressable and
+	// still reseat. Blank `_` only needs drop.
+	if !isBlankIdent(lhs) {
+		if ty := fl.assignLHSGoType(lhs); fl.valueCopyDest(lhs, ty) {
+			return fl.assignValueCopy(lhs, rhs, ty)
+		}
+	}
+	// Non-addressable value slots (map elements) still clone before reseat.
+	// *p = v copies into the existing object inside assignToCloned.
 	var pre []ir.Stmt
 	if !isBlankIdent(lhs) {
 		if _, isStar := lhs.(*ast.StarExpr); !isStar {
@@ -2438,6 +2500,12 @@ func (fl *funcLower) emitRangeAssignForm(
 	commit := func(p prepared, rhs ir.Expr, obj types.Object, v *ir.Var) error {
 		if p.kind == 1 {
 			xt := fl.typeOf(p.lhs.(*ast.IndexExpr).X)
+			if copied, err := fl.assignSavedIndexCopy(xt, p.base, p.idx, rhs, p.arr); err != nil {
+				return err
+			} else if copied != nil {
+				out = append(out, copied...)
+				return nil
+			}
 			if isSlice(xt) {
 				st, err := fl.mapType(xt)
 				if err != nil {
@@ -2461,13 +2529,27 @@ func (fl *funcLower) emitRangeAssignForm(
 		return nil
 	}
 	if needKey {
-		if err := commit(preps[pi], fl.useTemp(keyTmp), keyObj, keyVar); err != nil {
+		keyRHS := ir.Expr(fl.useTemp(keyTmp))
+		if cloned, cst, cerr := fl.cloneForParallel(keyRHS, fl.typeOf(s.Key)); cerr != nil {
+			return nil, cerr
+		} else {
+			out = append(out, cst...)
+			keyRHS = cloned
+		}
+		if err := commit(preps[pi], keyRHS, keyObj, keyVar); err != nil {
 			return nil, err
 		}
 		pi++
 	}
 	if needVal {
-		if err := commit(preps[pi], fl.useTemp(valTmp), valObj, valVar); err != nil {
+		valRHS := ir.Expr(fl.useTemp(valTmp))
+		if cloned, cst, cerr := fl.cloneForParallel(valRHS, fl.typeOf(s.Value)); cerr != nil {
+			return nil, cerr
+		} else {
+			out = append(out, cst...)
+			valRHS = cloned
+		}
+		if err := commit(preps[pi], valRHS, valObj, valVar); err != nil {
 			return nil, err
 		}
 	}
@@ -2703,6 +2785,14 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 			elem = &ir.Instr{Op: ir.OpSliceGet, Type: elemIR, Args: []ir.Expr{fl.useVar(xv), fl.useVar(i)}}
 		}
 		if valVar != nil {
+			if elemGo != nil && needsValueClone(elemGo) {
+				cloned, cst, cerr := fl.cloneIfValue(elem, elemGo)
+				if cerr != nil {
+					return nil, cerr
+				}
+				bodySeq.Stmts = append(bodySeq.Stmts, cst...)
+				elem = cloned
+			}
 			if valGo := fl.goTypeOfLocal(valVar); valGo != nil && isIface(valGo) && !isTypeParam(valGo) &&
 				elemGo != nil && !isIface(elemGo) && !isTypeParam(elemGo) {
 				elem = fl.boxIRToIface(elem, elemGo, valGo)

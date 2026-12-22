@@ -289,6 +289,8 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	// Remove write-only package globals (pow10Tab, math tables) and their
 	// init stores, then drop empty inits / unused data.
 	ir.PruneDeadInits(mod)
+	// Drop Goexit handlers when no live call remains (dead iter.Pull).
+	ir.PruneUnusedGoexit(mod)
 	// Drop funcs not reachable from exports / ref.func sites.
 	ir.PruneUnreachable(mod)
 	// LookupSynthAddr tables only if still reachable (bug260). Else strip nop calls.

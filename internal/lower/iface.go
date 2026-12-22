@@ -190,6 +190,16 @@ func (fl *funcLower) convertToIface(e ast.Expr, src types.Type, dst types.Type, 
 	if err != nil {
 		return nil, nil, err
 	}
+	// Boxing a struct or array must not alias the source. A later assignment
+	// copies in place, and the interface would otherwise observe that write.
+	if needsValueClone(src) {
+		cloned, cst, cerr := fl.cloneIfValue(x, src)
+		if cerr != nil {
+			return nil, nil, cerr
+		}
+		stmts = append(stmts, cst...)
+		x = cloned
+	}
 
 	// Ensure mono instances for methods of a generic concrete type so itab
 	// wrappers have a real call target (IteratorFunc[T].Iterate, etc.).

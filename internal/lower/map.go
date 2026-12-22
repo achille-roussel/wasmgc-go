@@ -198,6 +198,14 @@ func (fl *funcLower) mapIndexAssign(lhs *ast.IndexExpr, rhs ir.Expr, rhsGo types
 	// Box rhs to any. rhs is already lowered; wrap via iface.make when concrete.
 	var val ir.Expr
 	if elemT != nil && !isIface(elemT) {
+		if needsValueClone(elemT) {
+			cloned, cst, cerr := fl.cloneIfValue(rhs, elemT)
+			if cerr != nil {
+				return nil, cerr
+			}
+			stmts = append(stmts, cst...)
+			rhs = cloned
+		}
 		box := boxKind(elemT)
 		itab := desc.ItabGlobal(emptyIface, elemT)
 		val = &ir.Instr{

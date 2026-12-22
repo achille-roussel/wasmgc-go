@@ -216,7 +216,8 @@ func scanSchedNeeds(mod *ir.Module) schedNeed {
 				"runtime.chanClose", "runtime.makechan", "runtime.defaultChanOps",
 				"runtime.gopark", "runtime.goready", "runtime.Gosched",
 				"runtime.park", "runtime.ready", "runtime.spawn",
-				"runtime.trySelectReady":
+				"runtime.trySelectReady", "runtime.Goexit", "runtime.goexit",
+				"runtime.goexitDone":
 				need.any = true
 			case "runtime.selectGo", "runtime.chanRecvNonblock",
 				"runtime.fastrand", "runtime.fastrandn":

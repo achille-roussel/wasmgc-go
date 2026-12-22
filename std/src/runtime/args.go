@@ -16,6 +16,12 @@ func getArgString(i int32) string
 func getEnv(keyPtr, keyLen, outPtr, max int32) int32
 func getEnvString(key string) (string, bool)
 
+// readFile copies a host file into linear memory. max=0 queries length;
+// returns -1 when the path is missing or unreadable. HostReadFile is filled
+// by codegen and is only linked when time zone loading needs it.
+func readFile(pathPtr, pathLen, outPtr, max int32) int32
+func HostReadFile(path string) ([]byte, bool)
+
 // GetArgc returns the number of process arguments from the host.
 func GetArgc() int { return int(getArgc()) }
 
@@ -26,6 +32,16 @@ func GetArg(i int) string { return getArgString(int32(i)) }
 // A single-slot Setenv override (no map) lets testing.T.Setenv work
 // without leaking hmap into fmt hello.
 var setenvKey, setenvVal string
+
+// GOROOT returns the GOROOT environment variable, or "" if it is unset.
+// The wasmgc binary does not bake in a toolchain root.
+func GOROOT() string {
+	v, ok := Getenv("GOROOT")
+	if !ok {
+		return ""
+	}
+	return v
+}
 
 func Getenv(key string) (string, bool) {
 	if setenvKey != "" && key == setenvKey {

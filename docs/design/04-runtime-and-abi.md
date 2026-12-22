@@ -75,7 +75,7 @@ The goroutine entry, which is the function the host calls under `WebAssembly.pro
 
 wasm3 ran every defer on a global list and then called `exit(0)` on a recovered panic, because the panicking function was marked noreturn and there was no `try_table` to return through (`docs/wasm3-study/02-runtime-and-abi.md`). An unrecovered panic recursed until the engine stack overflowed, and the value was not printed. Neither behavior is kept. The prototype's `propagate` case is the cross-function path wasm3 could not do.
 
-`runtime.Goexit` throws a distinct tag `$go.goexit` that `deferRun` does not treat as a recoverable panic. Defers run. `recover` returns nil. The goroutine entry swallows it and returns. `Goexit` in `main` exits the process with status 0, after defers.
+`runtime.Goexit` throws a distinct tag `$go.goexit` that `deferRun` does not treat as a recoverable panic. Defers run. `recover` returns nil. The goroutine entry swallows it and returns. `Goexit` on the main goroutine waits until no other goroutine can run, then reports `fatal error: no goroutines (main called runtime.Goexit) - deadlock!` and exits with status 2, matching Go.
 
 ## Goroutines
 

@@ -1,7 +1,5 @@
 # time — wasmgc-go test skips
 TestCountMallocs — alloc-counting: testing.AllocsPerRun always 0 under host GC
-TestEmbeddedTZData — time/tzdata zipdata + TZif parser not in thin rewrite
-TestLoadLocationFromTZData — no TZif parser in thin rewrite (LoadLocationFromTZData stubs error)
-TestLoadLocationFromTZDataSlim — no TZif parser / testdata zip
+TestEmbeddedTZData — time/tzdata zipdata is not embedded in the wasmgc binary
 # Not compiled on GOOS=js: TestAusZoneAbbr, TestToEnglishName, TestUSPacificZoneAbbr,
 # TestEnvTZUsage, TestAndroidTzdata. TestReadFileLimit self-skips (no /dev/zero).

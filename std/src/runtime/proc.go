@@ -173,6 +173,19 @@ func NumGoroutine() int {
 	return int(ngo)
 }
 
+// goexitDone runs after $go.goexit is swallowed at a goroutine entry.
+// Child goroutines return so sched can drop ngo. Main waits until no
+// other goroutine remains, then reports Go's Goexit deadlock.
+func goexitDone() {
+	if gp == nil || gp.id != 1 {
+		return
+	}
+	for ngo > 1 || runqLen > 0 || ntimers > 0 || npendingReady > 0 {
+		Gosched()
+	}
+	fatal("no goroutines (main called runtime.Goexit) - deadlock!")
+}
+
 // checkDeadlock panics if this park would leave nothing runnable and nothing
 // that can call ready. Host-callback parks are exempt (04).
 func checkDeadlock(reason int32) {

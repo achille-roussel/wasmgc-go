@@ -1613,8 +1613,18 @@ func (fl *funcLower) goZeroValue(goTy types.Type, irTy ir.Type) (ir.Expr, bool) 
 		if err != nil {
 			return nil, false
 		}
-		// Only emit when zeroValue allocates (named struct), not bare null.
+		// zeroValue leaves runtime layouts null because the same IR name can
+		// be a nil channel or map. A Go struct value still needs an object.
 		if in, ok := z.(*ir.Instr); ok && in.Op == ir.OpRefNull {
+			if r, ok := irTy.(*ir.Ref); ok && r.Named != "" {
+				if td := fl.mod.LookupType(r.Named); td != nil && td.Kind == ir.TypeStruct {
+					z, err = fl.structZero(td, irTy, map[string]bool{})
+					if err != nil {
+						return nil, false
+					}
+					return z, true
+				}
+			}
 			return nil, false
 		}
 		return z, true
@@ -1653,7 +1663,7 @@ func (fl *funcLower) structZero(td *ir.TypeDef, t ir.Type, seen map[string]bool)
 	for i, f := range td.Fields {
 		// Nested $go.struct refs: pointer fields (Ptr) and same-type fields
 		// are *T (null); other named structs are nested values.
-		if r, ok := f.Type.(*ir.Ref); ok && strings.HasPrefix(r.Named, "$go.struct.") {
+		if r, ok := f.Type.(*ir.Ref); ok && (strings.HasPrefix(r.Named, "$go.struct.") || runtimeValueStructIR(r.Named)) {
 			if f.Ptr || r.Named == td.Name {
 				args[i] = &ir.Instr{Op: ir.OpRefNull, Type: r}
 				continue

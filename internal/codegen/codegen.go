@@ -137,8 +137,11 @@ type gen struct {
 	// M5 exception handling.
 	hasEH            bool
 	ehNeeded         bool
-	panicTagIdx      uint32
-	panicTagDeclared bool
+	panicTagIdx       uint32
+	panicTagDeclared  bool
+	goexitTagIdx      uint32
+	goexitTagDeclared bool
+	fillHostReadFile  bool
 	hasEHStubs       bool
 	ehFill           map[string]bool
 	hasExit          bool
@@ -224,6 +227,7 @@ func (g *gen) scanNeeds() {
 					case "runtime.printstring", "runtime.printint", "runtime.printnl",
 						"go.runtime.write", "syscall.writeHost", "runtime.getArgString",
 						"runtime.getArg", "runtime.getEnvString", "runtime.getEnv",
+						"runtime.HostReadFile", "runtime.readFile",
 						"syscall.js.valueOfString", "syscall.js.valueToString",
 						"syscall.js.jsValue", "syscall.js.jsStringCopy":
 						g.needsMemory = true
@@ -262,6 +266,7 @@ func (g *gen) scanNeeds() {
 	for _, name := range []string{
 		"runtime.printstring", "runtime.printint", "runtime.printnl",
 		"syscall.writeHost", "runtime.getArgString", "runtime.getEnvString",
+		"runtime.HostReadFile",
 		"syscall.js.valueOfString", "syscall.js.valueToString",
 	} {
 		if f := g.m.LookupFunc(name); f != nil && emptyPrintBody(f) {

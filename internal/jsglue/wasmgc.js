@@ -108,9 +108,12 @@ function createScheduler(opts) {
       waiters.delete(id);
       // When host timers are armed, resume on a macrotask so setTimeout can
       // fire between park/ready turns (AfterFuncStarvation / go.dev/issue/65178).
-      // With no timers, resolve synchronously so M7/chan tests settle before
-      // Node drains the event loop.
-      if (timers.size > 0) {
+      // Also yield while a spawn is still queued: a channel ping-pong that
+      // resumes synchronously never returns to the event loop, so the timer
+      // goroutine's spawn never runs and the timer is never armed.
+      // With no timers and no pending spawn, resolve synchronously so
+      // M7/chan tests settle before Node drains the event loop.
+      if (timers.size > 0 || pendingSpawn > 0) {
         setTimeout(() => resolve(id), 0);
       } else {
         resolve(id);
@@ -120,8 +123,12 @@ function createScheduler(opts) {
     alreadyReady.add(id);
   }
 
+  let pendingSpawn = 0;
+
   function spawn() {
+    pendingSpawn++;
     setTimeout(() => {
+      pendingSpawn--;
       if (exited) return;
       const exports = exportsRef;
       if (!exports || typeof exports._sched !== "function") {
@@ -337,6 +344,33 @@ function buildImports(module, opts) {
             new Uint8Array(mem.buffer, ptr >>> 0, n).set(bytes.subarray(0, n));
           }
           return bytes.length | 0;
+        };
+        break;
+      case "runtime.readFile":
+        // readFile(pathPtr, pathLen, outPtr, max) → byte length, or -1.
+        // max=0 queries length. Relative paths resolve against the process cwd.
+        fn = (pathPtr, pathLen, outPtr, max) => {
+          const mem = getMemory();
+          const pathBytes = new Uint8Array(
+            mem.buffer,
+            pathPtr >>> 0,
+            pathLen >>> 0,
+          );
+          const path = new TextDecoder().decode(pathBytes);
+          if (!path) {
+            return -1;
+          }
+          try {
+            const buf = readFileSync(path);
+            const cap = max >>> 0;
+            const n = buf.length < cap ? buf.length : cap;
+            if (n > 0) {
+              new Uint8Array(mem.buffer, outPtr >>> 0, n).set(buf.subarray(0, n));
+            }
+            return buf.length | 0;
+          } catch {
+            return -1;
+          }
         };
         break;
       case "runtime.getEnv":

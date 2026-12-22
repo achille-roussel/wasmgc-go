@@ -22,6 +22,11 @@ func (g *gen) ensureEH() error {
 	if err := g.ensurePanicTag(); err != nil {
 		return err
 	}
+	if g.callsHost("runtime.goexit") || g.callsHost("runtime.Goexit") || g.m.LookupFunc("runtime.goexit") != nil {
+		if err := g.ensureGoexitTag(); err != nil {
+			return err
+		}
+	}
 	g.markEHFills()
 	g.wrapRunForUnrecovered()
 	return nil
@@ -86,7 +91,8 @@ func (g *gen) scanEHNeeds() bool {
 				"runtime.panicBounds", "runtime.panicSliceB",
 				"runtime.panicNil", "runtime.panicWrapNil", "runtime.panicDivide", "runtime.panicNegativeShift",
 				"runtime.panicUncomparable", "runtime.panicTypeAssert", "runtime.panicTypeAssertTypes",
-				"runtime.panicTypeAssertNil", "runtime.panicTypeAssertMissing", "runtime.panicrangestate":
+				"runtime.panicTypeAssertNil", "runtime.panicTypeAssertMissing", "runtime.panicrangestate",
+				"runtime.goexit", "runtime.Goexit", "runtime.goexitDone":
 				need = true
 			}
 		})
@@ -154,6 +160,17 @@ func (g *gen) ensurePanicTag() error {
 	tagTy := g.wm.AddFuncType([]wasm.ValType{wasm.Ref(wasm.TypeIndexHeap(panicIdx))}, nil)
 	g.panicTagIdx = g.wm.AddTag(tagTy)
 	g.panicTagDeclared = true
+	return nil
+}
+
+func (g *gen) ensureGoexitTag() error {
+	if g.goexitTagDeclared {
+		return nil
+	}
+	// $go.goexit carries no payload.
+	tagTy := g.wm.AddFuncType(nil, nil)
+	g.goexitTagIdx = g.wm.AddTag(tagTy)
+	g.goexitTagDeclared = true
 	return nil
 }
 
@@ -249,6 +266,7 @@ func (g *gen) markEHFills() {
 	for _, name := range []string{
 		"runtime.throwPanic", "runtime.deferRun", "runtime.gorecover",
 		"runtime.unrecoveredPanic", "runtime.concatstrings",
+		"runtime.goexit", "runtime.Goexit",
 	} {
 		f := g.m.LookupFunc(name)
 		if f == nil {
@@ -256,7 +274,7 @@ func (g *gen) markEHFills() {
 			// programs never call them. Still synth throw/unrecovered/concat
 			// for unit tests that skip rtlink but need the panic catch path.
 			switch name {
-			case "runtime.deferRun", "runtime.gorecover":
+			case "runtime.deferRun", "runtime.gorecover", "runtime.goexit", "runtime.Goexit":
 				continue
 			}
 			g.synthEHFunc(name)
@@ -301,6 +319,8 @@ func (g *gen) synthEHFunc(name string) {
 		f = &ir.Func{Name: name, Params: []*ir.Var{{Name: "allow", Typ: ir.TypeI32}}, Results: []ir.Type{iface}, Body: &ir.Seq{}}
 	case "runtime.deferRun":
 		f = &ir.Func{Name: name, Params: []*ir.Var{{Name: "d", Typ: deferRef}}, Body: &ir.Seq{}}
+	case "runtime.goexit", "runtime.Goexit":
+		f = &ir.Func{Name: name, Body: &ir.Seq{}}
 	case "runtime.unrecoveredPanic":
 		f = &ir.Func{Name: name, Params: []*ir.Var{{Name: "p", Typ: panicRef}}, Body: &ir.Seq{}}
 	case "runtime.concatstrings":
@@ -379,6 +399,24 @@ func (g *gen) wrapEntryForUnrecovered(name string) {
 		Params:  []*ir.Var{payload, exn},
 		Handler: handler,
 	}
+	inner := ir.Region(&ir.Seq{Stmts: []ir.Stmt{try}})
+	// Swallow $go.goexit at the goroutine entry: defers already ran. Main
+	// reports the Goexit deadlock once no other goroutines remain.
+	if g.goexitTagDeclared || g.m.LookupFunc("runtime.goexitDone") != nil {
+		gexn := &ir.Var{Name: "gexn", Typ: ir.TypeExn}
+		gtry := &ir.Try{
+			Body: inner,
+			Tag:  "$go.goexit",
+			Params: []*ir.Var{gexn},
+			Handler: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpDrop, Args: []ir.Expr{&ir.Name{Raw: gexn.Name, Var: gexn}}}},
+				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.goexitDone"}},
+				&ir.Return{},
+			}},
+		}
+		fn.Body = &ir.Seq{Stmts: []ir.Stmt{gtry}}
+		return
+	}
 	fn.Body = &ir.Seq{Stmts: []ir.Stmt{try}}
 }
 
@@ -388,6 +426,53 @@ func (fe *funcEmitter) emitTry(r *ir.Try) error {
 			return err
 		}
 	}
+	if r.Tag == "$go.goexit" {
+		if err := fe.g.ensureGoexitTag(); err != nil {
+			return err
+		}
+		if len(r.Params) < 1 {
+			return fmt.Errorf("goexit try handler needs exn param")
+		}
+		exn := r.Params[len(r.Params)-1]
+		fe.ensureLocal(exn)
+		handlerTy := fe.g.internFuncType(nil, []wasm.ValType{wasm.ExnRef()})
+		outer := r.Name
+		if outer == "" {
+			outer = "$try.outer"
+		}
+		handler := "$try.handler"
+		fe.labels = append(fe.labels, outer)
+		fe.enc.Block(wasm.BlockEmpty())
+		fe.labels = append(fe.labels, handler)
+		fe.enc.Block(wasm.BlockTypeIndex(handlerTy))
+		fe.enc.TryTable(wasm.BlockEmpty(), []wasm.CatchClause{{
+			Kind:     wasm.CatchRef,
+			TagIdx:   fe.g.goexitTagIdx,
+			LabelIdx: 0,
+		}})
+		if r.Body != nil {
+			if err := fe.emitRegion(r.Body); err != nil {
+				return err
+			}
+		}
+		fe.enc.End()
+		fe.enc.Unreachable()
+		fe.enc.End()
+		fe.labels = fe.labels[:len(fe.labels)-1]
+		fe.enc.LocalSet(fe.localOf[exn.Name])
+		if r.Handler != nil {
+			if err := fe.emitRegion(r.Handler); err != nil {
+				return err
+			}
+		}
+		fe.enc.End()
+		fe.labels = fe.labels[:len(fe.labels)-1]
+		if len(fe.fn.Results) > 0 {
+			fe.enc.Unreachable()
+		}
+		return nil
+	}
+
 	if len(r.Params) < 2 {
 		return fmt.Errorf("try handler needs payload and exn params")
 	}
@@ -522,6 +607,9 @@ func (g *gen) bodyGorecover() wasm.Code {
 func (g *gen) bodyDeferRun() wasm.Code {
 	// Walk LIFO. Each call_ref is wrapped in try_table so a re-panic
 	// updates the current panic and the remaining defers still run (04).
+	if g.m.LookupFunc("runtime.goexit") != nil || g.m.LookupFunc("runtime.Goexit") != nil {
+		_ = g.ensureGoexitTag()
+	}
 	deferTy, ok1 := g.types.ByName["$go.defer"]
 	closTy, ok2 := g.types.ByName["$go.clos"]
 	gTy := g.types.ByName["$go.g"]
@@ -587,19 +675,35 @@ func (g *gen) bodyDeferRun() wasm.Code {
 	enc.I32Const(1)
 	enc.StructSet(gTy, 3)
 	enc.Block(wasm.BlockEmpty()) // $cont
+	if g.goexitTagDeclared {
+		goCatchTy := g.internFuncType(nil, []wasm.ValType{wasm.ExnRef()})
+		enc.Block(wasm.BlockTypeIndex(goCatchTy)) // $gohandler
+	}
 	enc.Block(wasm.BlockTypeIndex(catchTy)) // $handler
-	enc.TryTable(wasm.BlockEmpty(), []wasm.CatchClause{{
+	catches := []wasm.CatchClause{{
 		Kind:     wasm.CatchRef,
 		TagIdx:   g.panicTagIdx,
 		LabelIdx: 0, // → $handler
-	}})
+	}}
+	if g.goexitTagDeclared {
+		catches = append(catches, wasm.CatchClause{
+			Kind:     wasm.CatchRef,
+			TagIdx:   g.goexitTagIdx,
+			LabelIdx: 1, // → $gohandler
+		})
+	}
+	enc.TryTable(wasm.BlockEmpty(), catches)
 	enc.LocalGet(1)
 	enc.LocalGet(1)
 	enc.StructGet(closTy, 0)
 	enc.RefCast(wasm.TypeIndexHeap(thunkTy))
 	enc.CallRef(thunkTy)
 	enc.End() // try_table
-	enc.Br(1) // → $cont (normal)
+	if g.goexitTagDeclared {
+		enc.Br(2) // → $cont (normal)
+	} else {
+		enc.Br(1) // → $cont (normal)
+	}
 	enc.Unreachable()
 	enc.End() // $handler
 	enc.LocalSet(3) // exn
@@ -629,6 +733,13 @@ func (g *gen) bodyDeferRun() wasm.Code {
 	enc.End()
 	enc.End()
 	enc.End()
+	if g.goexitTagDeclared {
+		enc.Br(1) // panic handled → $cont (skip goexit handler)
+		enc.End() // $gohandler
+		enc.Drop() // goexit exn
+		enc.I32Const(1)
+		enc.LocalSet(7) // goexitPending
+	}
 	enc.End() // $cont
 	enc.GlobalGet(g.globals["$g"])
 	enc.I32Const(0)
@@ -745,14 +856,37 @@ func (g *gen) bodyDeferRun() wasm.Code {
 	enc.End() // startPanic non-null
 	enc.End() // not recovered
 	enc.End() // panic non-null
-	return wasm.CodeFrom([]wasm.Local{
+	if g.goexitTagDeclared {
+		enc.LocalGet(7)
+		enc.If(wasm.BlockEmpty())
+		enc.Throw(g.goexitTagIdx)
+		enc.Unreachable()
+		enc.End()
+	}
+	locals := []wasm.Local{
 		{Count: 1, Type: wasm.Ref(wasm.TypeIndexHeap(closTy))},
 		{Count: 1, Type: wasm.Ref(wasm.TypeIndexHeap(panicObj))},
 		{Count: 1, Type: wasm.ExnRef()},
 		{Count: 1, Type: wasm.RefNull(wasm.TypeIndexHeap(panicObj))}, // prior
 		{Count: 1, Type: wasm.RefNull(wasm.TypeIndexHeap(panicObj))}, // startPanic
 		{Count: 1, Type: wasm.RefNull(wasm.TypeIndexHeap(panicObj))}, // walk
-	}, enc)
+	}
+	if g.goexitTagDeclared {
+		locals = append(locals, wasm.Local{Count: 1, Type: wasm.I32()}) // goexitPending
+	}
+	return wasm.CodeFrom(locals, enc)
+}
+
+func (g *gen) bodyGoexit() wasm.Code {
+	if err := g.ensureGoexitTag(); err != nil {
+		enc := wasm.NewEncoder()
+		enc.Unreachable()
+		return wasm.CodeFrom(nil, enc)
+	}
+	enc := wasm.NewEncoder()
+	enc.Throw(g.goexitTagIdx)
+	enc.Unreachable()
+	return wasm.CodeFrom(nil, enc)
 }
 
 func (g *gen) bodyUnrecoveredPanic() wasm.Code {

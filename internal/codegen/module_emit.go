@@ -54,6 +54,7 @@ var hostImportIR = []struct {
 	{"runtime.getArgc", "runtime.getArgc", false},
 	{"runtime.getArg", "runtime.getArg", false},
 	{"runtime.getEnv", "runtime.getEnv", false},
+	{"runtime.readFile", "runtime.readFile", false},
 	// syscall/js host imports (07); reachability-gated like clocks/args.
 	{"syscall.js.jsGet", "js.get", false},
 	{"syscall.js.jsSet", "js.set", false},
@@ -131,6 +132,10 @@ func (g *gen) needsHostImport(irName string) bool {
 	if irName == "runtime.getEnv" {
 		gs := g.m.LookupFunc("runtime.getEnvString")
 		return gs != nil && emptyPrintBody(gs) && g.callsHost("runtime.getEnvString")
+	}
+	if irName == "runtime.readFile" {
+		gs := g.m.LookupFunc("runtime.HostReadFile")
+		return gs != nil && emptyPrintBody(gs) && g.callsHost("runtime.HostReadFile")
 	}
 	// js.value / js.stringCopy are called from string-bridge fills.
 	if irName == "syscall.js.jsValue" {
@@ -332,6 +337,9 @@ func (g *gen) emitFuncBodies() error {
 		case f.Name == "runtime.getEnvString" && g.fillGetEnvString:
 			g.wm.AddCode(g.bodyGetEnvString())
 			continue
+		case f.Name == "runtime.HostReadFile" && g.fillHostReadFile:
+			g.wm.AddCode(g.bodyHostReadFile())
+			continue
 		case f.Name == "syscall.js.valueOfString" && g.fillJSValueOfString:
 			g.wm.AddCode(g.bodyJSValueOfString())
 			continue
@@ -376,6 +384,8 @@ func (g *gen) emitFuncBodies() error {
 				g.wm.AddCode(g.bodyDeferRun())
 			case "runtime.unrecoveredPanic":
 				g.wm.AddCode(g.bodyUnrecoveredPanic())
+			case "runtime.goexit", "runtime.Goexit":
+				g.wm.AddCode(g.bodyGoexit())
 			case "runtime.concatstrings":
 				g.wm.AddCode(g.bodyConcatStrings())
 			case "runtime.semaPtrSame":

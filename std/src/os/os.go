@@ -91,10 +91,10 @@ func (f *File) Readdir(n int) ([]FileInfo, error) {
 }
 
 var (
-	ErrInvalid = errInvalid()
-	ErrClosed  = errClosed()
-	ErrExist   = errExist()
-	ErrNotExist = errNotExist()
+	ErrInvalid    = errInvalid()
+	ErrClosed     = errClosed()
+	ErrExist      = errExist()
+	ErrNotExist   = errNotExist()
 	ErrPermission = errPermission()
 )
 
@@ -151,6 +151,16 @@ func Remove(name string) error {
 // RemoveAll removes path and any children. Stub: no host FS.
 func RemoveAll(path string) error {
 	return &PathError{Op: "removeall", Path: path, Err: syscall.ENOSYS}
+}
+
+// ReadFile reads the named file from the host and returns its contents.
+// Open and Stat still do not expose a host file handle.
+func ReadFile(name string) ([]byte, error) {
+	b, ok := runtime.HostReadFile(name)
+	if !ok {
+		return nil, &PathError{Op: "open", Path: name, Err: syscall.ENOENT}
+	}
+	return b, nil
 }
 
 // Open opens the named file for reading. v1 has no host filesystem.

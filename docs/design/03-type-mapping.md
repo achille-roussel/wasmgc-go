@@ -127,9 +127,9 @@ Three-index slice `s[i:j:k]` checks `0 ≤ i ≤ j ≤ k ≤ cap` and builds a h
   (field $Y (mut i32)))))
 ```
 
-A struct value that is stored (a field, an element, a global, an escaped local) is `(ref null $go.struct.T)`, and the pointer `*T` is that same reference. Assignment `*p = v` copies fields into the existing object. Assignment `b = a` of struct values allocates a new object and copies fields. Nested struct fields are references and are cloned; pointer, slice, map, and chan fields are copied as references. That is a deep copy of values and a shallow copy of reference types, which is what Go does.
+A struct value that is stored (a field, an element, a global, an escaped local) is `(ref null $go.struct.T)`, and the pointer `*T` is that same reference. Assignment into an existing struct variable, field, or slice/array element copies fields into the object already stored there, so a pointer taken before the assignment still observes the new value. Nested struct and array fields are copied the same way; pointer, slice, map, and chan fields are copied as references. That is a deep copy of values and a shallow copy of reference types, which is what Go does. A map element is not addressable, so assigning a struct into a map may store a fresh object.
 
-A struct parameter is one reference. The caller passes its reference. The callee that writes a field of a by-value parameter must not be visible to the caller, so the lowerer clones at the start of the callee when any field of the parameter is assigned, and skips the clone when the parameter is not mutated. The analysis is the set of assignments in that function, not a heuristic.
+A struct parameter is one reference. The caller passes its reference. The callee must not make a write to a by-value parameter visible to the caller, so the lowerer clones at the start of the callee when the parameter is assigned, when a field or element of it is assigned, or when its address or the address of a field is taken. Assignment copies into the existing object, so reassigning the parameter itself is a mutation of that object. The lowerer skips the clone when the parameter is not mutated. The analysis is the set of assignments and address expressions in that function, not a heuristic.
 
 A local struct that does not escape and is not addressed is not allocated. Its fields are vars. Escape of the struct, or `&` of the struct, allocates it at the point of escape.
 
@@ -149,7 +149,7 @@ Three representations, and a pointer value is exactly one of them.
 
 ### Object pointer
 
-`*Struct` and `*[N]T` are `(ref null $go.struct.T)` and `(ref null $go.array.elem)`. Nil is null. Equality is `ref.eq`. These are the pointees whose assignment writes through the reference instead of reseating a slot.
+`*Struct` and `*[N]T` are `(ref null $go.struct.T)` and `(ref null $go.array.elem)`. Nil is null. Equality is `ref.eq`. Assignment through these pointers, and assignment to the struct or array variable itself, writes through the existing reference instead of replacing it.
 
 ### Fat pointer
 
