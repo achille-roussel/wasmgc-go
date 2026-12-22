@@ -76,9 +76,9 @@ func newGen(m *ir.Module, opts Options) *gen {
 }
 
 type gen struct {
-	m    *ir.Module
-	opts Options
-	wm   *wasm.Module
+	m     *ir.Module
+	opts  Options
+	wm    *wasm.Module
 	types *TypeTable
 
 	funcs   map[string]uint32 // IR func name → wasm func index
@@ -135,17 +135,18 @@ type gen struct {
 	fillPanicNil        bool
 
 	// M5 exception handling.
-	hasEH            bool
-	ehNeeded         bool
+	hasEH             bool
+	ehNeeded          bool
 	panicTagIdx       uint32
 	panicTagDeclared  bool
 	goexitTagIdx      uint32
 	goexitTagDeclared bool
 	fillHostReadFile  bool
-	hasEHStubs       bool
-	ehFill           map[string]bool
-	hasExit          bool
-	exitIdx          uint32
+	fillHostZoneDump  bool
+	hasEHStubs        bool
+	ehFill            map[string]bool
+	hasExit           bool
+	exitIdx           uint32
 
 	// Host imports (park/ready/spawn/…): IR name → already imported.
 	hostImported map[string]bool
@@ -228,6 +229,7 @@ func (g *gen) scanNeeds() {
 						"go.runtime.write", "syscall.writeHost", "runtime.getArgString",
 						"runtime.getArg", "runtime.getEnvString", "runtime.getEnv",
 						"runtime.HostReadFile", "runtime.readFile",
+						"runtime.HostZoneDump", "runtime.zoneDump",
 						"syscall.js.valueOfString", "syscall.js.valueToString",
 						"syscall.js.jsValue", "syscall.js.jsStringCopy":
 						g.needsMemory = true
@@ -266,7 +268,7 @@ func (g *gen) scanNeeds() {
 	for _, name := range []string{
 		"runtime.printstring", "runtime.printint", "runtime.printnl",
 		"syscall.writeHost", "runtime.getArgString", "runtime.getEnvString",
-		"runtime.HostReadFile",
+		"runtime.HostReadFile", "runtime.HostZoneDump",
 		"syscall.js.valueOfString", "syscall.js.valueToString",
 	} {
 		if f := g.m.LookupFunc(name); f != nil && emptyPrintBody(f) {

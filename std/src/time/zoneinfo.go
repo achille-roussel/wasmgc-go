@@ -224,6 +224,16 @@ func LoadLocation(name string) (*Location, error) {
 	} else if firstErr == nil {
 		firstErr = err
 	}
+	if z, err := loadEmbeddedTZData(name); err == nil {
+		return z, nil
+	} else if firstErr == nil && err != errNoZoneFile {
+		firstErr = err
+	}
+	// No zone file and no embedded tzdata: ask the host (Intl in the browser).
+	// A known IANA name must not fall through to UTC.
+	if z, ok := loadHostLocation(name); ok {
+		return z, nil
+	}
 	if firstErr != nil {
 		return nil, firstErr
 	}
@@ -252,6 +262,14 @@ func initLocal() {
 			localLoc.name = "Local"
 			return
 		}
+		// Browser and other hosts without /etc/localtime: Local's IANA name
+		// comes from the host (Intl.DateTimeFormat().resolvedOptions().timeZone).
+		if z, ok := loadHostLocation(""); ok {
+			// Keep the IANA name from Intl. A filesystem Local is named "Local";
+			// a browser has no zone file, and callers need the host zone name.
+			localLoc = *z
+			return
+		}
 	case tz != "":
 		if tz[0] == ':' {
 			tz = tz[1:]
@@ -266,13 +284,16 @@ func initLocal() {
 				}
 				return
 			}
+			panic("time: cannot load local zone file " + tz)
 		} else if tz != "" && tz != "UTC" {
-			if z, err := loadLocation(tz, platformZoneSources); err == nil {
+			if z, err := LoadLocation(tz); err == nil {
 				localLoc = *z
 				return
 			}
+			panic("time: cannot load local zone " + tz)
 		}
 	}
+	// TZ unset and the host has no zone, or TZ is empty / UTC.
 	localLoc = Location{name: "UTC"}
 }
 
@@ -602,6 +623,10 @@ func loadTzinfoFromZip(zipfile, name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return tzifFromZipBytes(data, name, zipfile)
+}
+
+func tzifFromZipBytes(data []byte, name, zipfile string) ([]byte, error) {
 	const (
 		zecheader = 0x06054b50
 		zcheader  = 0x02014b50

@@ -30,7 +30,7 @@ JSPI is always on. The API is `WebAssembly.Suspending` and `WebAssembly.promisin
 | Node.js 25 | on by default ([wasm-bindgen JSPI table](https://wasm-bindgen.github.io/wasm-bindgen/reference/jspi.html); the v25 line took it from V8 directly) |
 | Node.js 24 | `--experimental-wasm-jspi`, and only if `typeof WebAssembly.Suspending === "function"`. The v24 backport is nodejs/node#65123, merged 2026-08-13. Not in CI. |
 | Node.js 22 | not supported. `--experimental-wasm-jspi` exposes `WebAssembly.Suspender` and does not expose `Suspending` or `promising`. Dropped from CI. |
-| Chrome and Edge 137+ | on by default |
+| Chrome and Edge 137+ | on by default. CI runs the browser suite in headless Chrome. |
 | Firefox 153+ | on by default |
 | Safari 27+ | on by default |
 
@@ -55,7 +55,9 @@ All of them are in the module `go`. Names are stable. Types are Wasm types; `i32
 | `runtime.gosched` | yes | `()` | resolves on a macrotask. |
 | `runtime.scheduleTimer` | no | `(id i32, lo i32, hi i32)` | `ns` is the `i64` split in two `i32`s because a JS number is not an `i64`. `setTimeout` of `ns/1e6` milliseconds, then `ready(id)`. |
 | `runtime.clearTimer` | no | `(id i32)` | clear that timeout. |
-| `runtime.getArgc` / `getArg` / `getEnv` | no | linear-memory copies | `os.Args` and `os.Environ`. |
+| `runtime.getArgc` / `getArg` / `getEnv` | no | linear-memory copies | `os.Args` and `os.Environ`. The browser uses `globalThis.goArgs` and an empty environment unless the page passes `programArgs` or `env`. |
+| `runtime.readFile` | no | `(pathPtr i32, pathLen i32, outPtr i32, max i32) -> i32` | Node reads the host file. The browser returns -1. `max=0` queries the length. |
+| `runtime.zoneDump` | no | `(namePtr i32, nameLen i32, outPtr i32, max i32) -> i32` | Transition table from `Intl` for a zone name, or for the local zone when the name is empty. Used when zone files and `time/tzdata` are absent. |
 | `js.get` `js.set` `js.call` `js.new` `js.value` | no, except `js.call` which is suspending when the JS result is a Promise the Go side chooses to await | `externref` in and out | `syscall/js`, below. |
 
 `scheduleTimer` takes the delay as two `i32` limbs so the import stays inside the types JS can pass without a BigInt conversion at every call. The runtime splits the `i64`. This is a concession to the JS API, not to the Wasm ABI: inside the module the duration is `i64`.
@@ -73,7 +75,7 @@ Returning a reference from an import works, both for a Wasm struct and for an `e
 
 There is no `_start`. WASI is not a v1 target.
 
-`run` calls the generated init functions in dependency order and then `main.main`. When `main.main` returns, `run` returns. The glue's promise reaction exits (`process.exit(0)` in Node) as a microtask, and `spawn`'s `setTimeout(0)` is a macrotask, so a returning `main` does not run queued goroutines. See `04`. Park, ready, spawn, gosched, scheduleTimer, and clearTimer are wired in `lib/wasmgc.js` (M7); every compiled module imports park/ready/spawn, and the glue always constructs `WebAssembly.Suspending` for suspending imports.
+`run` calls the generated init functions in dependency order and then `main.main`. When `main.main` returns, `run` returns. The glue's promise reaction finishes as a microtask (`process.exit(0)` on the Node CLI; `runWasm` resolves with 0 in the browser), and `spawn`'s `setTimeout(0)` is a macrotask, so a returning `main` does not run queued goroutines. See `04`. Park, ready, spawn, gosched, scheduleTimer, and clearTimer are wired in `lib/wasmgc.js` (M7); every compiled module imports park/ready/spawn, and the glue always constructs `WebAssembly.Suspending` for suspending imports.
 
 ## Linear memory
 
@@ -104,7 +106,13 @@ func Global() Value
 
 ## Browser and Node differences
 
-The glue branches on `typeof process`. Node writes with `fs.writeSync`. The browser writes with `console.log` of a decoded chunk for fd 2 and a registered `write` callback for fd 1, defaulting to `console.log` as well. `exit` in the browser throws instead of killing the page. Arguments in the browser are `location` search parameters only if the page set `globalThis.goArgs`; otherwise the slice is empty. The Node path uses `process.argv.slice(2)` when the runner was started as `node prog.wasm.js args...`.
+The glue is one ES module. It has no static `node:` import, so a browser can load it. Node builtins (`node:fs`, `node:path`, `node:url`) are imported only when `process.versions.node` is set.
+
+`runWasm(source, opts)` instantiates from a URL, a `Response`, or bytes and resolves with the exit code. `opts.stdout` and `opts.stderr` receive each write as a `Uint8Array`. Without those callbacks, Node writes with `fs.writeSync` and the browser decodes the chunk to `console.log` (fd 1) or `console.error` (fd 2).
+
+Node `main()` and `wasmgc-go run` still call `process.exit`. The browser does not: `runtime.exit` throws `GoExit`, `runWasm` catches it and resolves with the code, and the page stays up. Arguments in the browser come from `opts.programArgs`, or from `globalThis.goArgs` when that is unset.
+
+`wasmgc-go build -target browser` writes a module that imports the copied `wasmgc.js` and calls `runWasm` on the sibling wasm file.
 
 `fetch` for the HTTP client is `globalThis.fetch` in both. Node 26 has it.
 

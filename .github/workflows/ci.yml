@@ -84,7 +84,36 @@ jobs:
           node std/src/runtime/testdata/run_m7.mjs
 
       - name: E2E programs + size corpus
-        run: go test ./cmd/wasmgc-go/ -count=1
+        run: go test ./cmd/wasmgc-go/ -count=1 -skip TestBrowserE2E
+
+  browser:
+    name: "2b. Browser e2e"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26.13.1"
+
+      - name: Install wasm-tools
+        run: |
+          curl -fsSL \
+            "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VERSION}/wasm-tools-${WASM_TOOLS_VERSION}-x86_64-linux.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin --strip-components=1
+
+      - name: Chrome with JSPI
+        run: |
+          google-chrome --version
+
+      - name: Browser e2e
+        env:
+          WASMGC_BROWSER: "1"
+        run: go test ./cmd/wasmgc-go/ -count=1 -run TestBrowserE2E -timeout 15m
 
   gotest:
     name: "3. GOROOT/test"

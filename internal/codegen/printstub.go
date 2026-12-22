@@ -59,6 +59,9 @@ func (g *gen) ensurePrintStubs() error {
 	if f := g.m.LookupFunc("runtime.HostReadFile"); f != nil && emptyPrintBody(f) {
 		g.fillHostReadFile = true
 	}
+	if f := g.m.LookupFunc("runtime.HostZoneDump"); f != nil && emptyPrintBody(f) {
+		g.fillHostZoneDump = true
+	}
 	if f := g.m.LookupFunc("syscall.js.valueOfString"); f != nil && emptyPrintBody(f) {
 		g.fillJSValueOfString = true
 	}
@@ -66,7 +69,7 @@ func (g *gen) ensurePrintStubs() error {
 		g.fillJSValueToString = true
 	}
 	if !needString && !needInt && !needNL && !g.fillWriteHost && !g.fillGetArgString &&
-		!g.fillGetEnvString && !g.fillHostReadFile && !g.fillJSValueOfString && !g.fillJSValueToString {
+		!g.fillGetEnvString && !g.fillHostReadFile && !g.fillHostZoneDump && !g.fillJSValueOfString && !g.fillJSValueToString {
 		return nil
 	}
 	if g.fillGetArgString && !g.hasMemory {
@@ -86,6 +89,12 @@ func (g *gen) ensurePrintStubs() error {
 	}
 	if g.fillHostReadFile && !g.hostImported["runtime.readFile"] {
 		return fmt.Errorf("codegen: hostReadFile requires go.runtime.readFile import")
+	}
+	if g.fillHostZoneDump && !g.hasMemory {
+		return fmt.Errorf("codegen: hostZoneDump requires linear memory")
+	}
+	if g.fillHostZoneDump && !g.hostImported["runtime.zoneDump"] {
+		return fmt.Errorf("codegen: hostZoneDump requires go.runtime.zoneDump import")
 	}
 	if g.fillJSValueOfString && !g.hasMemory {
 		return fmt.Errorf("codegen: valueOfString requires linear memory")
@@ -281,7 +290,7 @@ func (g *gen) bodyPrintString() wasm.Code {
 
 	locals := []wasm.Local{
 		{Count: 1, Type: wasm.Ref(wasm.TypeIndexHeap(bytesIdx))}, // data
-		{Count: 4, Type: wasm.I32()},                              // off, len, i, ptr
+		{Count: 4, Type: wasm.I32()},                             // off, len, i, ptr
 	}
 	return wasm.CodeFrom(locals, enc)
 }
@@ -391,7 +400,7 @@ func (g *gen) bodyWriteHost() wasm.Code {
 
 	locals := []wasm.Local{
 		{Count: 1, Type: wasm.Ref(wasm.TypeIndexHeap(bytesIdx))}, // data
-		{Count: 4, Type: wasm.I32()},                              // off, len, i, ptr
+		{Count: 4, Type: wasm.I32()},                             // off, len, i, ptr
 	}
 	return wasm.CodeFrom(locals, enc)
 }
