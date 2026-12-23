@@ -29,6 +29,8 @@ var dynHelperFuncs = []string{
 	"reflect.dynElem", "reflect.dynZero", "reflect.dynNew",
 	"reflect.valueFromAny", "reflect.dynValOf", "reflect.dynPtrOf",
 	"reflect.dynZeroSlots", "reflect.newDynVal", "reflect.zeroAny",
+	"reflect.dynTypeEqual", "reflect.dynContainerOf", "reflect.copyDynAggregate",
+	"reflect.cloneDynAny", "reflect.cloneDynValue", "reflect.cloneDynVal",
 	"reflect.Value.dynParent", "reflect.Value.dynLoadSlot", "reflect.Value.dynStoreSlot",
 	"reflect.internDyn", "reflect.matchCompiled",
 	"reflect.chanLenImpl", "reflect.chanCapImpl",
