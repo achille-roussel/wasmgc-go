@@ -48,13 +48,16 @@ type finSlotEdge struct {
 
 // keepSet is rebuilt once per GC() drain so finRootsKeep is O(1) amortized
 // instead of O(n_roots) per finalizer (gcstring: 10k finals × 10k roots).
+// keepList mirrors keepSet for anyEq fallback when an iface key is not
+// reliably hashable (issue46725 pointer/slice ifaces).
 // slotKeepKids mirrors finSlotEdges whose globalSlots[slot] is live — checked
 // with anyEq because some iface keys (method-value receivers) are unreliable
 // as map keys under the late-linked map runtime (issue54343).
 var (
-	keepSet       map[any]bool
-	keepSetOn     bool
-	slotKeepKids  []any
+	keepSet      map[any]bool
+	keepList     []any
+	keepSetOn    bool
+	slotKeepKids []any
 )
 
 func finRootsActive() bool { return true }
@@ -273,6 +276,10 @@ func finRootsBeginGC() {
 	}
 	n += len(globalSlots) + len(globalExtras) + len(finEdges) + len(finSlotEdges)
 	keepSet = make(map[any]bool, n)
+	keepList = keepList[:0]
+	if cap(keepList) < n {
+		keepList = make([]any, 0, n)
+	}
 	keepSetOn = true
 	for _, fr := range rootFrames {
 		for _, r := range fr.slots {
@@ -302,6 +309,7 @@ func finRootsBeginGC() {
 func finRootsEndGC() {
 	keepSetOn = false
 	keepSet = nil
+	keepList = nil
 	slotKeepKids = nil
 }
 
@@ -322,31 +330,46 @@ func keepSetPut(x any) {
 	if x == nil || keepSet == nil {
 		return
 	}
+	keepList = append(keepList, x)
 	defer func() { recover() }()
 	keepSet[x] = true
 }
 
-func keepSetHas(x any) (ok bool) {
+func keepSetHas(x any) bool {
 	if x == nil || keepSet == nil {
 		return false
 	}
-	defer func() { recover() }()
-	return keepSet[x]
+	hit := false
+	func() {
+		defer func() { recover() }()
+		hit = keepSet[x]
+	}()
+	if hit {
+		return true
+	}
+	for _, k := range keepList {
+		if anyEq(k, x) {
+			return true
+		}
+	}
+	return false
 }
 
 // finRootsKeep reports whether obj is reachable from active stack frames,
 // package-level roots, or a fin edge whose parent is reachable.
-// Prefer anyEq-based rootedKeep over keepSet map lookup: pointer/slice ifaces
-// are not reliably hashable as map keys in the WasmGC map runtime.
 func finRootsKeep(obj any) bool {
 	if obj == nil {
 		return false
 	}
-	for _, k := range slotKeepKids {
-		if anyEq(k, obj) {
-			return true
+	if keepSetOn {
+		for _, k := range slotKeepKids {
+			if anyEq(k, obj) {
+				return true
+			}
 		}
+		return keepSetHas(obj)
 	}
+	// Slow path if called outside a GC drain (should be rare).
 	if rootedKeep(obj, 5) {
 		return true
 	}
@@ -359,9 +382,6 @@ func finRootsKeep(obj any) bool {
 		if anyEq(e.kid, obj) && e.slot >= 0 && e.slot < len(globalSlots) && globalSlots[e.slot] != nil {
 			return true
 		}
-	}
-	if keepSetOn && keepSetHas(obj) {
-		return true
 	}
 	return false
 }
