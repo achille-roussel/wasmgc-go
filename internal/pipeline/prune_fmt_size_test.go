@@ -40,4 +40,13 @@ func TestHelloFmtFloatPruned(t *testing.T) {
 	if strings.Contains(s, "fmtFloat") {
 		t.Fatal("printArg still references fmtFloat")
 	}
+	if res.IR.LookupFunc("strconv.appendEscapedRune") != nil {
+		t.Fatal("strconv.appendEscapedRune should be DCE'd for Println(string)")
+	}
+	if res.IR.LookupFunc("reflect.(*rtype).FieldByName") != nil {
+		t.Fatal("reflect.(*rtype).FieldByName should be DCE'd when Type.FieldByName is never called")
+	}
+	if res.IR.LookupFunc("runtime.ReflectTypeName") == nil {
+		t.Fatal("runtime.ReflectTypeName missing")
+	}
 }

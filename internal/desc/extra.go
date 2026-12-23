@@ -2545,8 +2545,8 @@ func (g *gen) stringConstExpr(s string) ir.Expr {
 }
 
 func (g *gen) nameExpr(tr *typeRec) ir.Expr {
-	// Keep name null in global init: codegen emits globals before data
-	// segments, so array.new_data in a descriptor init cannot resolve.
-	// reflect.Type.String synthesizes from kind / field metadata instead.
+	// Keep name null in global init: Wasm constant expressions reject
+	// array.new_data. Display names live in the packed $descname.tab blob;
+	// runtime.ReflectTypeName looks them up by type id.
 	return &ir.Instr{Op: ir.OpRefNull, Type: &ir.Ref{Null: true, Named: "$go.string"}}
 }

@@ -23,11 +23,17 @@ func PruneDeadFmtTypeCases(m *Module) {
 	for name := range liveAnyItabGlobals(m) {
 		boxed[strings.TrimPrefix(name, p)] = true
 	}
+	// Concrete keys from live iface makes. Passing an interface to ...any
+	// keeps the original itab (error, reflect.Type, io.Writer, …).
+	for key := range liveItabTypeKeys(m) {
+		boxed[key] = true
+	}
 	// Always keep string/bool arms — Println paths and nil formatting use them.
 	boxed["string"] = true
 	boxed["bool"] = true
-	// printValue walks struct fields via reflect without boxing them as any.
-	// Mark field types of boxed structs so float/int arms stay live.
+	// printValue walks struct fields and array/slice/map elems via reflect
+	// without boxing those constituents as any. Mark them so named Formatter
+	// types ([5]byteFormatter) and float/int arms stay live.
 	markBoxedStructFieldTypes(m, boxed)
 
 	liveKinds := kindsFromBoxed(boxed)
@@ -88,6 +94,7 @@ func markBoxedStructFieldTypes(m *Module, boxed map[string]bool) {
 		// map[K]complex128 — anonymous struct TypeDefs use $go.struct.anon.*
 		// names that LookupType("$go.struct."+key) misses, so scan keys too.
 		markScalarKeysFromTypeKey(k, boxed)
+		markTypeKeyConstituents(k, boxed, &queue)
 	}
 	seen := map[string]bool{}
 	for len(queue) > 0 {
@@ -97,6 +104,8 @@ func markBoxedStructFieldTypes(m *Module, boxed map[string]bool) {
 			continue
 		}
 		seen[key] = true
+		markScalarKeysFromTypeKey(key, boxed)
+		markTypeKeyConstituents(key, boxed, &queue)
 		// *T boxes still need T's fields (Println of *Struct via Interface).
 		structKey := strings.TrimPrefix(key, "*")
 		td := m.LookupType("$go.struct." + structKey)
@@ -107,6 +116,181 @@ func markBoxedStructFieldTypes(m *Module, boxed map[string]bool) {
 			markFmtFieldType(m, f.Type, boxed, &queue)
 		}
 	}
+}
+
+// markTypeKeyConstituents records named array/slice/map/pointer/chan/struct
+// constituents so handleMethods keeps Formatter/Stringer arms for types that
+// printValue reaches only through reflect (fmt.Printf("%v", [5]T{})).
+func markTypeKeyConstituents(key string, boxed map[string]bool, queue *[]string) {
+	for _, c := range typeKeyConstituents(key) {
+		if c == "" || boxed[c] {
+			continue
+		}
+		boxed[c] = true
+		if queue != nil {
+			*queue = append(*queue, c)
+		}
+	}
+}
+
+func typeKeyConstituents(key string) []string {
+	var out []string
+	var walk func(string)
+	walk = func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			return
+		}
+		switch {
+		case strings.HasPrefix(k, "*"):
+			elem := k[1:]
+			out = append(out, elem)
+			walk(elem)
+		case strings.HasPrefix(k, "[]"):
+			elem := k[2:]
+			out = append(out, elem)
+			walk(elem)
+		case strings.HasPrefix(k, "["):
+			rest := k[1:]
+			if i := indexByteDepth0(rest, ']'); i >= 0 && i+1 < len(rest) {
+				elem := rest[i+1:]
+				out = append(out, elem)
+				walk(elem)
+			}
+		case strings.HasPrefix(k, "map["):
+			rest := k[4:]
+			i := indexByteDepth0(rest, ']')
+			if i < 0 {
+				return
+			}
+			mk, mv := rest[:i], rest[i+1:]
+			out = append(out, mk, mv)
+			walk(mk)
+			walk(mv)
+		case strings.HasPrefix(k, "chan_"):
+			elem := k[5:]
+			out = append(out, elem)
+			walk(elem)
+		case strings.HasPrefix(k, "<-chan_"):
+			elem := k[7:]
+			out = append(out, elem)
+			walk(elem)
+		case strings.HasPrefix(k, "chan<-_"):
+			elem := k[7:]
+			out = append(out, elem)
+			walk(elem)
+		case strings.HasPrefix(k, "struct{"):
+			for _, ft := range structKeyFieldTypes(k) {
+				out = append(out, ft)
+				walk(ft)
+			}
+		default:
+			// Named generic / nested keys: pkg.T$arg, pkg.T$x1$outer$arg.
+			if i := strings.IndexByte(k, '$'); i > 0 {
+				for _, part := range splitTypeKeyArgs(k[i+1:]) {
+					if strings.HasPrefix(part, "x") && len(part) > 1 && part[1] >= '0' && part[1] <= '9' {
+						continue
+					}
+					out = append(out, part)
+					walk(part)
+				}
+			}
+		}
+	}
+	walk(key)
+	return out
+}
+
+func structKeyFieldTypes(key string) []string {
+	if !strings.HasPrefix(key, "struct{") || !strings.HasSuffix(key, "}") {
+		return nil
+	}
+	body := key[len("struct{") : len(key)-1]
+	if body == "" {
+		return nil
+	}
+	var fields []string
+	start := 0
+	depth := 0
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case '{', '[', '(':
+			depth++
+		case '}', ']', ')':
+			if depth > 0 {
+				depth--
+			}
+		case ';':
+			if depth == 0 {
+				fields = append(fields, body[start:i])
+				start = i + 1
+			}
+		}
+	}
+	fields = append(fields, body[start:])
+	var types []string
+	for _, f := range fields {
+		f = stripStructKeyTag(f)
+		colon := indexByteDepth0(f, ':')
+		if colon < 0 || colon+1 >= len(f) {
+			continue
+		}
+		types = append(types, f[colon+1:])
+	}
+	return types
+}
+
+func stripStructKeyTag(field string) string {
+	// Tags are encoded as _`...` with spaces replaced by _.
+	if i := strings.Index(field, "_`"); i >= 0 {
+		return field[:i]
+	}
+	return field
+}
+
+func splitTypeKeyArgs(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var parts []string
+	start := 0
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '{', '[', '(':
+			depth++
+		case '}', ']', ')':
+			if depth > 0 {
+				depth--
+			}
+		case '$':
+			if depth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func indexByteDepth0(s string, b byte) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if depth == 0 && c == b {
+			return i
+		}
+		switch c {
+		case '{', '[', '(':
+			depth++
+		case '}', ']', ')':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return -1
 }
 
 // markScalarKeysFromTypeKey sets boxed["complex128"] / ["float64"] / … when
@@ -310,7 +494,10 @@ func pruneFmtRegion(r Region, boxed map[string]bool, typeOfVar map[string]string
 	case *If:
 		cleared := false
 		if key, ok := condTypeKey(r.Cond, typeOfVar); ok && !boxed[key] {
+			// Drop the arm and the itab/type load in Cond so DCE can
+			// collect unused error/Stringer itabs (and strconv.Quote).
 			r.Then = &Seq{}
+			r.Cond = &Const{Op: OpI32Const, I64: 0}
 			cleared = true
 		} else if liveKinds != nil {
 			// Only blank arms whose tags are real reflect.Kind values
@@ -319,9 +506,11 @@ func pruneFmtRegion(r Region, boxed map[string]bool, typeOfVar map[string]string
 			// kinds blanks the byte-array %s/%q/%x/%X path (TestSprintf).
 			if kind, ok := condKindEq(r.Cond); ok && isReflectKind(kind) && !liveKinds[kind] {
 				r.Then = &Seq{}
+				r.Cond = &Const{Op: OpI32Const, I64: 0}
 				cleared = true
 			} else if allOrKindsDead(r.Cond, liveKinds) {
 				r.Then = &Seq{}
+				r.Cond = &Const{Op: OpI32Const, I64: 0}
 				cleared = true
 			}
 		}
@@ -445,6 +634,13 @@ func typeGlobalKey(e Expr) (string, bool) {
 	case *Instr:
 		if e.Op == OpGlobalGet && strings.HasPrefix(e.Global, "$go.type.") {
 			return strings.TrimPrefix(e.Global, "$go.type."), true
+		}
+		// Error/Stringer type switches compare itab type pointers:
+		// global.get $go.itab.error.@.*time.ParseError
+		if e.Op == OpGlobalGet && strings.HasPrefix(e.Global, "$go.itab.") {
+			if i := strings.Index(e.Global, ".@."); i >= 0 {
+				return e.Global[i+3:], true
+			}
 		}
 		for _, a := range e.Args {
 			if k, ok := typeGlobalKey(a); ok {

@@ -301,6 +301,10 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	ir.PruneUnusedGoexit(mod)
 	// Drop funcs not reachable from exports / ref.func sites.
 	ir.PruneUnreachable(mod)
+	// Stub itab slots no remaining function loads so unused interface
+	// methods (reflect.Type.FieldByName, …) can DCE.
+	ir.PruneUnusedItabMethods(mod)
+	ir.PruneUnreachable(mod)
 	// LookupSynthAddr tables only if still reachable (bug260). Else strip nop calls.
 	hadLookup := mod.LookupFunc("runtime.LookupSynthAddr") != nil
 	if err := rtlink.EnsureSynthAddr(mod, rewriteDir, mapHold); err != nil {
@@ -319,8 +323,13 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	// Second scrub after late synthaddr / restored maps / note stripping.
 	ir.PruneDeadInits(mod)
 	ir.PruneUnreachable(mod)
+	ir.PruneUnusedItabMethods(mod)
+	ir.PruneUnreachable(mod)
 	// Drop TypeDefs only interned by dead bodies (Call's $go.func.* sigs).
 	ir.PruneUnusedTypes(mod)
+	// Drop packed type-name / Implements records for descriptors DCE removed.
+	desc.PruneDeadTypeNameTable(mod)
+	desc.PruneDeadImplementsTable(mod)
 	// Pack remaining live const struct tables (e.g. pow10Tab when floats are
 	// printed) after dead-init scrub so we do not keep side-effecting fill
 	// loops for write-only tables.

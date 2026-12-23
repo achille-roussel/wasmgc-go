@@ -7,13 +7,13 @@
 # Remaining gap vs same-env #65 (~175 KiB): fmt/reflect/panic-assert growth.
 empty_main	512
 println	2048
-# Size opt: blank dead reflect.Value.Interface kind arms (no float/int itab
-# seed), slim ReflectImplements to itabs + liveAny×ifaces + iface×iface /
-# empty-iface fast-path (not all×all), and PruneDeadFmtTypeCases only on
-# export-reachable any-itabs so dead Scan/time bodies no longer keep
-# fmtFloat/strconv. hello ~250→169 KiB, quote ~265→184, map ~298→218;
-# float stays ~291 (needs float formatting). Headroom ~1 KiB.
-m8_fmt_hello	170500
-m8_fmt_map	219500
-m8_fmt_float	293000
-m8_fmt_quote	186000
+# Round 1 (#95): blank dead Interface kinds and fmt float paths.
+# hello ~250→169 KiB, quote ~265→184, map ~298→218; float stayed ~291.
+# Round 2: packed ReflectTypeName / ReflectImplements tables, Println-only
+# and constant-format verb prune, dead itab method slots, composite/iface
+# boxed-set closure for fmt. hello 169→96 KiB, quote 184→129, map 218→145,
+# float 291→253. Headroom ~1.7 KiB (builds jitter by tens of bytes).
+m8_fmt_hello	97500
+m8_fmt_map	146800
+m8_fmt_float	254500
+m8_fmt_quote	130500

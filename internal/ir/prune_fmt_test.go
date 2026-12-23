@@ -4,12 +4,12 @@ import "testing"
 
 func TestMarkScalarKeysFromTypeKeyComplex(t *testing.T) {
 	boxed := map[string]bool{
-		"struct{C:complex128}": true,
-		"[2]complex128":        true,
-		"[]complex64":          true,
+		"struct{C:complex128}":  true,
+		"[2]complex128":         true,
+		"[]complex64":           true,
 		"map[string]complex128": true,
-		"*complex64":           true,
-		"string":               true,
+		"*complex64":            true,
+		"string":                true,
 	}
 	for k := range boxed {
 		markScalarKeysFromTypeKey(k, boxed)
@@ -178,4 +178,102 @@ func TestPruneFmtTypeSwitchNullCheckShape(t *testing.T) {
 	if len(then.Stmts) != 0 {
 		t.Fatalf("float arm not blanked after null-check shape")
 	}
+}
+
+func TestTypeKeyConstituents(t *testing.T) {
+	got := map[string]bool{}
+	for _, c := range typeKeyConstituents("[5]main.byteFormatter") {
+		got[c] = true
+	}
+	if !got["main.byteFormatter"] {
+		t.Fatalf("[5]T constituents: %v", got)
+	}
+	got = map[string]bool{}
+	for _, c := range typeKeyConstituents("map[string][]main.T") {
+		got[c] = true
+	}
+	if !got["string"] || !got["[]main.T"] || !got["main.T"] {
+		t.Fatalf("map constituents: %v", got)
+	}
+	got = map[string]bool{}
+	for _, c := range typeKeyConstituents("struct{F:main.byteFormatter;N:int}") {
+		got[c] = true
+	}
+	if !got["main.byteFormatter"] || !got["int"] {
+		t.Fatalf("struct constituents: %v", got)
+	}
+	got = map[string]bool{}
+	for _, c := range typeKeyConstituents("*[]main.byteFormatter") {
+		got[c] = true
+	}
+	if !got["[]main.byteFormatter"] || !got["main.byteFormatter"] {
+		t.Fatalf("pointer constituents: %v", got)
+	}
+}
+
+func TestPruneFmtKeepsArrayElemNamedType(t *testing.T) {
+	body, arm := fmtTypeArmBody("main.byteFormatter")
+	m := &Module{
+		Funcs: []*Func{
+			{Name: "main.main", Export: "main", Body: &Seq{Stmts: []Stmt{
+				&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.[5]main.byteFormatter"}},
+			}}},
+			{Name: "fmt.(*pp).handleMethods", Body: body},
+		},
+		Globals: []*Global{
+			{Name: "$go.itab.any.@.[5]main.byteFormatter"},
+			{Name: "$go.type.main.byteFormatter"},
+		},
+	}
+	PruneDeadFmtTypeCases(m)
+	then := arm.Then.(*Seq)
+	if len(then.Stmts) == 0 {
+		t.Fatal("Formatter arm for array elem type was blanked")
+	}
+}
+
+func TestPruneFmtKeepsLiveIfaceConcreteKey(t *testing.T) {
+	body, arm := fmtTypeArmBody("*reflect.rtype")
+	m := &Module{
+		Funcs: []*Func{
+			{Name: "main.main", Export: "main", Body: &Seq{Stmts: []Stmt{
+				&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.reflect.Type.@.*reflect.rtype"}},
+			}}},
+			{Name: "fmt.(*pp).handleMethods", Body: body},
+		},
+		Globals: []*Global{
+			{Name: "$go.itab.reflect.Type.@.*reflect.rtype"},
+			{Name: "$go.type.*reflect.rtype"},
+		},
+	}
+	PruneDeadFmtTypeCases(m)
+	then := arm.Then.(*Seq)
+	if len(then.Stmts) == 0 {
+		t.Fatal("Stringer arm for live reflect.Type concrete was blanked")
+	}
+}
+
+func fmtTypeArmBody(key string) (*Seq, *If) {
+	ok := &Var{Name: "$rt.ok", Typ: TypeI32}
+	h := &Var{Name: "$rt.h", Typ: TypeI32}
+	ty := &Var{Name: "$rt.ty", Typ: &Ref{Named: "$go.type"}}
+	arm := &If{
+		Cond: &Name{Raw: "$rt.h", Var: h},
+		Then: &Seq{Stmts: []Stmt{
+			&ExprStmt{X: &Instr{Op: OpCall, Func: "fmt.(*pp).fmtString"}},
+		}},
+		Else: &Seq{},
+	}
+	body := &Seq{Stmts: []Stmt{
+		&Assign{Lhs: []Dest{{Name: "$rt.ok", Var: ok}}, Rhs: &Instr{
+			Op: OpRefEq,
+			Args: []Expr{
+				&Name{Raw: "$rt.ty", Var: ty},
+				&Instr{Op: OpGlobalGet, Global: "$go.type." + key},
+			},
+		}},
+		&Assign{Lhs: []Dest{{Name: "$rt.h", Var: h}}, Rhs: &Name{Raw: "$rt.ok", Var: ok}},
+		arm,
+	}}
+	return body, arm
 }

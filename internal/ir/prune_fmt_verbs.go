@@ -1,6 +1,9 @@
 package ir
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // PruneDeadFmtVerbs blanks fmt verb-switch arms and flag branches that this
 // program cannot reach. Print/Println/Fprint/Fprintln only ever pass verb
@@ -15,17 +18,69 @@ func PruneDeadFmtVerbs(m *Module) {
 	hasPrintf := false
 	flagsEverSet := map[string]bool{} // field name → set somewhere
 
+	// Scan only export-reachable funcs. fmt.(*pp).doPrintf is still in the
+	// module when this pass runs (DCE is later) even for Println-only
+	// programs; treating mere presence as "has Printf" kept %q/%x/%c arms.
+	liveFn, _ := reachableFromExports(m)
+	scanAll := len(liveFn) == 0
 	for _, f := range m.Funcs {
+		if !scanAll && !liveFn[f.Name] {
+			continue
+		}
 		switch f.Name {
 		case "fmt.Printf", "fmt.Sprintf", "fmt.Fprintf", "fmt.Appendf",
 			"fmt.Errorf", "fmt.(*pp).doPrintf":
 			hasPrintf = true
 		}
-		collectFmtFlagSets(f.Body, flagsEverSet)
+		if isPrintfFamilyFunc(f.Name) {
+			hasPrintf = true
+		}
+		// Value-copy helpers store every fmtFlags field; that is not a
+		// format-string write. Counting them kept sharpV/%#v arms live.
+		if !strings.HasPrefix(f.Name, "$go.vcopy.") && !strings.HasPrefix(f.Name, "$go.vclone.") {
+			collectFmtFlagSets(f.Body, flagsEverSet)
+		}
 		collectPrintArgVerbs(f.Body, liveVerb)
 	}
+	// Taking fmt.Sprintf (etc.) as a value lowers to ref.func of the $clos
+	// wrapper and an indirect call_ref. Those calls are invisible to the
+	// direct-call scan, so Println-only and constant-format pruning must
+	// both stay off.
+	if moduleTakesPrintfFamilyValue(m, liveFn, scanAll) {
+		hasPrintf = true
+	}
 	if hasPrintf {
-		// Conservative: keep all verbs/flags when format strings exist.
+		// When every live Printf-family call has a constant format, keep
+		// only the verbs and flags those strings can produce. A non-constant
+		// format (m8_fmt_float's verb+"\\n") stays fully conservative.
+		formats, unknown := collectConstPrintfFormats(m, liveFn, scanAll)
+		if unknown || len(formats) == 0 {
+			return
+		}
+		liveVerb = map[int64]bool{}
+		flagsEverSet = map[string]bool{}
+		for _, format := range formats {
+			scanFmtFormat(format, liveVerb, flagsEverSet)
+		}
+		for _, f := range m.Funcs {
+			if !scanAll && !liveFn[f.Name] {
+				continue
+			}
+			collectPrintArgVerbs(f.Body, liveVerb)
+		}
+		if len(liveVerb) == 0 {
+			liveVerb[int64('v')] = true
+		}
+		for _, f := range m.Funcs {
+			switch f.Name {
+			case "fmt.(*pp).fmtString", "fmt.(*pp).fmtBool", "fmt.(*pp).fmtInteger",
+				"fmt.(*pp).fmtBytes", "fmt.(*pp).fmtPointer", "fmt.(*pp).printArg",
+				"fmt.(*pp).printValue", "fmt.(*fmt).fmtInteger":
+				if f.Body != nil {
+					pruneVerbRegion(f.Body, liveVerb, flagsEverSet)
+				}
+			}
+		}
 		return
 	}
 	if len(liveVerb) == 0 {
@@ -297,4 +352,433 @@ func flagFieldFromGet(e Expr) (string, bool) {
 		return field, true
 	}
 	return "", false
+}
+
+func isPrintfFamilyFunc(name string) bool {
+	name = strings.TrimSuffix(name, "$clos")
+	switch name {
+	case "fmt.Printf", "fmt.Sprintf", "fmt.Fprintf", "fmt.Appendf", "fmt.Errorf":
+		return true
+	}
+	return false
+}
+
+// moduleTakesPrintfFamilyValue reports a non-direct reference to a
+// Printf-family function: ref.func of the function or its $clos wrapper,
+// including global initializers.
+func moduleTakesPrintfFamilyValue(m *Module, liveFn map[string]bool, scanAll bool) bool {
+	if m == nil {
+		return false
+	}
+	found := false
+	var walkExpr func(Expr)
+	walkExpr = func(e Expr) {
+		if found || e == nil {
+			return
+		}
+		in, ok := e.(*Instr)
+		if !ok {
+			return
+		}
+		if in.Op == OpRefFunc && isPrintfFamilyFunc(in.Func) {
+			found = true
+			return
+		}
+		for _, a := range in.Args {
+			walkExpr(a)
+		}
+	}
+	var walkRegion func(Region)
+	walkRegion = func(r Region) {
+		if found || r == nil {
+			return
+		}
+		switch r := r.(type) {
+		case *Seq:
+			for _, s := range r.Stmts {
+				walkPrintfValueStmt(s, walkExpr, walkRegion)
+			}
+		case *Block:
+			walkRegion(r.Body)
+		case *Loop:
+			walkRegion(r.Body)
+		case *If:
+			walkExpr(r.Cond)
+			walkRegion(r.Then)
+			walkRegion(r.Else)
+		case *Switch:
+			walkExpr(r.Tag)
+			for _, c := range r.Cases {
+				walkRegion(c.Body)
+			}
+			walkRegion(r.Default)
+		case *Try:
+			walkRegion(r.Body)
+			walkRegion(r.Handler)
+		case *Dispatch:
+			for _, arm := range r.Arms {
+				walkRegion(arm)
+			}
+		}
+	}
+	for _, f := range m.Funcs {
+		if !scanAll && !liveFn[f.Name] {
+			continue
+		}
+		walkRegion(f.Body)
+		if found {
+			return true
+		}
+	}
+	for _, g := range m.Globals {
+		if g == nil {
+			continue
+		}
+		walkExpr(g.Init)
+		if found {
+			return true
+		}
+	}
+	return found
+}
+
+func walkPrintfValueStmt(s Stmt, walkExpr func(Expr), walkRegion func(Region)) {
+	switch s := s.(type) {
+	case *ExprStmt:
+		walkExpr(s.X)
+	case *Assign:
+		walkExpr(s.Rhs)
+	case *Return:
+		for _, e := range s.Results {
+			walkExpr(e)
+		}
+	case *Br:
+		walkExpr(s.Cond)
+	case Region:
+		walkRegion(s)
+	}
+}
+
+func collectConstPrintfFormats(m *Module, liveFn map[string]bool, scanAll bool) ([]string, bool) {
+	if moduleTakesPrintfFamilyValue(m, liveFn, scanAll) {
+		return nil, true
+	}
+	var formats []string
+	unknown := false
+	for _, f := range m.Funcs {
+		if !scanAll && !liveFn[f.Name] {
+			continue
+		}
+		// fmt.Printf forwards its format parameter to Fprintf; only
+		// callers outside package fmt carry the user's format string.
+		if strings.HasPrefix(f.Name, "fmt.") {
+			continue
+		}
+		locs := constStringsInFunc(m, f)
+		collectPrintfCalls(m, f.Body, locs, &formats, &unknown)
+		if unknown {
+			return nil, true
+		}
+	}
+	return formats, unknown
+}
+
+func collectPrintfCalls(m *Module, r Region, locs map[string]string, formats *[]string, unknown *bool) {
+	if r == nil || *unknown {
+		return
+	}
+	switch r := r.(type) {
+	case *Seq:
+		for _, s := range r.Stmts {
+			collectPrintfCallsStmt(m, s, locs, formats, unknown)
+		}
+	case *Block:
+		collectPrintfCalls(m, r.Body, locs, formats, unknown)
+	case *Loop:
+		collectPrintfCalls(m, r.Body, locs, formats, unknown)
+	case *If:
+		collectPrintfCallsExpr(m, r.Cond, locs, formats, unknown)
+		collectPrintfCalls(m, r.Then, locs, formats, unknown)
+		collectPrintfCalls(m, r.Else, locs, formats, unknown)
+	case *Switch:
+		collectPrintfCallsExpr(m, r.Tag, locs, formats, unknown)
+		for _, c := range r.Cases {
+			collectPrintfCalls(m, c.Body, locs, formats, unknown)
+		}
+		collectPrintfCalls(m, r.Default, locs, formats, unknown)
+	case *Try:
+		collectPrintfCalls(m, r.Body, locs, formats, unknown)
+		collectPrintfCalls(m, r.Handler, locs, formats, unknown)
+	case *Dispatch:
+		for _, arm := range r.Arms {
+			collectPrintfCalls(m, arm, locs, formats, unknown)
+		}
+	}
+}
+
+func collectPrintfCallsStmt(m *Module, s Stmt, locs map[string]string, formats *[]string, unknown *bool) {
+	switch s := s.(type) {
+	case *ExprStmt:
+		collectPrintfCallsExpr(m, s.X, locs, formats, unknown)
+	case *Assign:
+		collectPrintfCallsExpr(m, s.Rhs, locs, formats, unknown)
+	case *Return:
+		for _, e := range s.Results {
+			collectPrintfCallsExpr(m, e, locs, formats, unknown)
+		}
+	case Region:
+		collectPrintfCalls(m, s, locs, formats, unknown)
+	}
+}
+
+func collectPrintfCallsExpr(m *Module, e Expr, locs map[string]string, formats *[]string, unknown *bool) {
+	in, ok := e.(*Instr)
+	if !ok {
+		return
+	}
+	if in.Op == OpRefFunc && isPrintfFamilyFunc(in.Func) {
+		*unknown = true
+		return
+	}
+	if in.Op == OpCall {
+		idx := -1
+		switch in.Func {
+		case "fmt.Printf", "fmt.Sprintf", "fmt.Errorf":
+			idx = 0
+		case "fmt.Fprintf", "fmt.Appendf":
+			idx = 1
+		}
+		if idx >= 0 {
+			if idx >= len(in.Args) {
+				*unknown = true
+				return
+			}
+			s, ok := constStringExpr(m, in.Args[idx], locs)
+			if !ok {
+				*unknown = true
+				return
+			}
+			*formats = append(*formats, s)
+		}
+	}
+	for _, a := range in.Args {
+		collectPrintfCallsExpr(m, a, locs, formats, unknown)
+	}
+}
+
+func constStringsInFunc(m *Module, f *Func) map[string]string {
+	out := map[string]string{}
+	dataOf := map[string]string{} // temp → data segment from array.new_data
+	conflict := map[string]bool{}
+	var walk func(Region)
+	walk = func(r Region) {
+		if r == nil {
+			return
+		}
+		switch r := r.(type) {
+		case *Seq:
+			for _, s := range r.Stmts {
+				if a, ok := s.(*Assign); ok && len(a.Lhs) == 1 {
+					name := destName(a.Lhs[0])
+					if name != "" {
+						if in, ok := a.Rhs.(*Instr); ok && in.Op == OpArrayNewData && in.Data != "" {
+							dataOf[name] = in.Data
+						}
+						if str, ok := constStringExprData(m, a.Rhs, out, dataOf); ok {
+							if prev, exists := out[name]; exists && prev != str {
+								conflict[name] = true
+							}
+							out[name] = str
+						} else if _, exists := out[name]; exists {
+							conflict[name] = true
+						}
+					}
+				}
+				if reg, ok := s.(Region); ok {
+					walk(reg)
+				}
+			}
+		case *Block:
+			walk(r.Body)
+		case *Loop:
+			walk(r.Body)
+		case *If:
+			walk(r.Then)
+			walk(r.Else)
+		case *Switch:
+			for _, c := range r.Cases {
+				walk(c.Body)
+			}
+			walk(r.Default)
+		case *Try:
+			walk(r.Body)
+			walk(r.Handler)
+		case *Dispatch:
+			for _, arm := range r.Arms {
+				walk(arm)
+			}
+		}
+	}
+	walk(f.Body)
+	for name := range conflict {
+		delete(out, name)
+	}
+	return out
+}
+
+func constStringExpr(m *Module, e Expr, locs map[string]string) (string, bool) {
+	return constStringExprData(m, e, locs, nil)
+}
+
+func constStringExprData(m *Module, e Expr, locs map[string]string, dataOf map[string]string) (string, bool) {
+	switch e := e.(type) {
+	case *Const:
+		if e.Op == OpStringLit {
+			return e.Str, true
+		}
+	case *Name:
+		if locs == nil {
+			return "", false
+		}
+		s, ok := locs[nameKey(e)]
+		return s, ok
+	case *Instr:
+		if e.Op == OpStringLit {
+			return e.Str, true
+		}
+		if e.Op == OpStructNew && len(e.Args) >= 3 {
+			seg := ""
+			switch data := e.Args[0].(type) {
+			case *Instr:
+				if data.Op == OpArrayNewData {
+					seg = data.Data
+				}
+			case *Name:
+				if dataOf != nil {
+					seg = dataOf[nameKey(data)]
+				}
+			}
+			if seg == "" {
+				return "", false
+			}
+			off, ok1 := constI32(e.Args[1])
+			n, ok2 := constI32(e.Args[2])
+			if !ok1 || !ok2 || off < 0 || n < 0 {
+				return "", false
+			}
+			d := m.LookupData(seg)
+			if d == nil || int(off+n) > len(d.Bytes) {
+				return "", false
+			}
+			return string(d.Bytes[off : off+n]), true
+		}
+	}
+	return "", false
+}
+
+func scanFmtFormat(format string, verbs map[int64]bool, flags map[string]bool) {
+	for i := 0; i < len(format); {
+		if format[i] != '%' {
+			i++
+			continue
+		}
+		i++
+		if i >= len(format) {
+			return
+		}
+		if format[i] == '%' {
+			i++
+			continue
+		}
+		sharp, plus := false, false
+		for i < len(format) {
+			switch format[i] {
+			case '#':
+				sharp = true
+				flags["sharp"] = true
+			case '0':
+				flags["zero"] = true
+			case '+':
+				plus = true
+				flags["plus"] = true
+			case '-':
+				flags["minus"] = true
+			case ' ':
+				flags["space"] = true
+			default:
+				goto flagsDone
+			}
+			i++
+		}
+	flagsDone:
+		if i < len(format) && format[i] == '[' {
+			for i < len(format) && format[i] != ']' {
+				i++
+			}
+			if i < len(format) {
+				i++
+			}
+		}
+		if i < len(format) && format[i] == '*' {
+			flags["widthPresent"] = true
+			i++
+			if i < len(format) && format[i] == '[' {
+				for i < len(format) && format[i] != ']' {
+					i++
+				}
+				if i < len(format) {
+					i++
+				}
+			}
+		} else {
+			start := i
+			for i < len(format) && format[i] >= '0' && format[i] <= '9' {
+				i++
+			}
+			if i > start {
+				flags["widthPresent"] = true
+			}
+		}
+		if i < len(format) && format[i] == '.' {
+			flags["precPresent"] = true
+			i++
+			if i < len(format) && format[i] == '*' {
+				i++
+				if i < len(format) && format[i] == '[' {
+					for i < len(format) && format[i] != ']' {
+						i++
+					}
+					if i < len(format) {
+						i++
+					}
+				}
+			} else {
+				for i < len(format) && format[i] >= '0' && format[i] <= '9' {
+					i++
+				}
+			}
+		}
+		if i < len(format) && format[i] == '[' {
+			for i < len(format) && format[i] != ']' {
+				i++
+			}
+			if i < len(format) {
+				i++
+			}
+		}
+		if i >= len(format) {
+			return
+		}
+		r, size := utf8.DecodeRuneInString(format[i:])
+		i += size
+		verbs[int64(r)] = true
+		if r == 'v' || r == 'w' {
+			if sharp {
+				flags["sharpV"] = true
+			}
+			if plus {
+				flags["plusV"] = true
+			}
+		}
+	}
 }
