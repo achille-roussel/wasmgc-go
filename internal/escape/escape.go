@@ -96,18 +96,30 @@ func markEscaping(r ir.Region, addrs map[string]*addrInfo) {
 		case *ir.Assign:
 			// Copy of pointer to another name: if RHS is addr-holder, LHS becomes holder too
 			// or marks escape if assigned in a way that leaves — treat copy to var as alias.
+			lhs := s.Lhs[0].Name
+			if s.Lhs[0].Var != nil {
+				lhs = s.Lhs[0].Var.Name
+			}
+			if s.Lhs[0].Temp != nil {
+				lhs = s.Lhs[0].Temp.Name
+			}
 			if n, ok := s.Rhs.(*ir.Name); ok {
 				if info, ok := addrs[n.String()]; ok {
-					lhs := s.Lhs[0].Name
-					if s.Lhs[0].Var != nil {
-						lhs = s.Lhs[0].Var.Name
-					}
-					if s.Lhs[0].Temp != nil {
-						lhs = s.Lhs[0].Temp.Name
-					}
 					// Share the same addrInfo so escape via a copy (e.g. fat-ptr
 					// compare temps) keeps the original OpAddr materialization.
 					addrs[lhs] = info
+				}
+			}
+			// Map/iface boxing: val temp = iface.make(mvp) then map.set(..., val).
+			// Alias the boxed pointer so a later store of the iface temp still
+			// materializes mvp's OpAddr (map literal `{"k": mvp}`).
+			if in, ok := s.Rhs.(*ir.Instr); ok && in.Op == ir.OpIfaceMake {
+				for _, a := range in.Args {
+					if n, ok := a.(*ir.Name); ok {
+						if info, ok := addrs[n.String()]; ok {
+							addrs[lhs] = info
+						}
+					}
 				}
 			}
 			markUses(s.Rhs, addrs, false) // assigning addr to local does not escape by itself
@@ -121,6 +133,16 @@ func markEscaping(r ir.Region, addrs map[string]*addrInfo) {
 					if len(in.Args) > 1 {
 						markUses(in.Args[1], addrs, true) // stored value escapes if it's a pointer
 						escapeName(in.Args[1])
+					}
+				case ir.OpMapSet, ir.OpSliceSet, ir.OpArraySet:
+					// Storing a pointer into a map/slice/array escapes it.
+					// map literal `{"k": mvp}` lowers to map.set after boxing mvp.
+					if len(in.Args) > 0 {
+						markUses(in.Args[0], addrs, false)
+					}
+					for i := 1; i < len(in.Args); i++ {
+						markUses(in.Args[i], addrs, true)
+						escapeName(in.Args[i])
 					}
 				case ir.OpGlobalSet:
 					for _, a := range in.Args {
@@ -183,6 +205,14 @@ func markUses(e ir.Expr, addrs map[string]*addrInfo, escapeContext bool) {
 				e.I32 = 1
 			}
 		case ir.OpCall, ir.OpCallRef, ir.OpGlobalSet:
+			for _, a := range e.Args {
+				markUses(a, addrs, true)
+			}
+		case ir.OpLiteral, ir.OpStructNew, ir.OpArrayNewFixed, ir.OpIfaceMake, ir.OpMapSet, ir.OpSliceSet, ir.OpArraySet:
+			// Storing a pointer into a composite / iface / map / slice / array
+			// escapes it. Without this, `xp := &x; s := T{P: xp}` or
+			// `m := map[string]*int{"k": mvp}` drops the addr materialization
+			// and leaves the stored pointer nil.
 			for _, a := range e.Args {
 				markUses(a, addrs, true)
 			}

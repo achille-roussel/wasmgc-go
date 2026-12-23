@@ -954,14 +954,53 @@ func (g *gen) implementsForItab(V types.Type, iface *types.Interface) bool {
 	return true
 }
 
+// ensureArraySliceElems adds Elem and []Elem for every array type in B so
+// reflect.Value.Slice([N]T) can materialize []T without dynSlice empty slots.
+// Fixpoint on arrays only — does not run the *T/[]T/map constructor step, so
+// fmt binary size stays within budgets.
+func (g *gen) ensureArraySliceElems() {
+	add := func(t types.Type) {
+		k := TypeKey(t)
+		g.needTypeKey(k)
+		if tr := g.types[k]; tr != nil && tr.goType == nil {
+			tr.goType = t
+		}
+	}
+	for {
+		before := len(g.types)
+		var snap []types.Type
+		for _, tr := range g.types {
+			if tr.goType != nil {
+				snap = append(snap, tr.goType)
+			}
+		}
+		for _, t := range snap {
+			u, ok := types.Unalias(t).Underlying().(*types.Array)
+			if !ok {
+				continue
+			}
+			add(u.Elem())
+			add(types.NewSlice(u.Elem()))
+		}
+		if len(g.types) == before {
+			break
+		}
+	}
+}
+
 // closeUniverse extends the descriptor set with one constructor step:
 // *T, []T, and map[T]struct{} for every comparable T already in B.
 // See docs/design/05-unsafe-and-reflect.md (universe U = B ∪ …).
+//
+// After the constructor step, array Elems and []Elem are registered so
+// Slice([N][M]T) does not fall through to empty dynSlice slots.
 func (g *gen) closeUniverse() {
 	type pair struct {
 		key string
 		typ types.Type
 	}
+	empty := types.NewStruct(nil, nil)
+	// One constructor step over B (not a fixpoint).
 	var base []pair
 	for key, tr := range g.types {
 		if tr.goType == nil {
@@ -969,7 +1008,6 @@ func (g *gen) closeUniverse() {
 		}
 		base = append(base, pair{key: key, typ: tr.goType})
 	}
-	empty := types.NewStruct(nil, nil)
 	for _, p := range base {
 		t := p.typ
 		// Skip runtime layout aliases and other runtime package types: their
@@ -1008,6 +1046,7 @@ func (g *gen) closeUniverse() {
 			}
 		}
 	}
+	g.ensureArraySliceElems()
 }
 
 func (g *gen) attachGoType(t types.Type) {
@@ -1100,6 +1139,8 @@ func (g *gen) emitAll() error {
 			}
 			g.discoverExtraDeps(tr)
 		}
+		// Array elems found late still need []Elem for reflect.Slice.
+		g.ensureArraySliceElems()
 		if len(g.types) == before {
 			break
 		}

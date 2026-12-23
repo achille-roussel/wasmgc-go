@@ -118,6 +118,8 @@ func noteRoot(x any) int                    { return -1 }
 func setRoot(i int, x any)                  {}
 func setRoot2(i int, parent, kid any)       {}
 func clearRoot(i int)                       {}
+func rootBundleStart(i int, parent any, n int) {}
+func rootBundleAdd(i int, x any)            {}
 func noteGlobal(x any)                      {}
 func setGlobalRoot(id int, x any)           {}
 func clearGlobalRoot(id int)                {}

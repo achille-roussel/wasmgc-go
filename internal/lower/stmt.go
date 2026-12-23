@@ -372,17 +372,61 @@ func (fl *funcLower) stmt(s ast.Stmt) ([]ir.Stmt, error) {
 			}
 		}
 	}
-	stmts, err := fl.stmtInner(s)
+	// Caller's last use of a pointer as a call argument is dead after the
+	// args are copied; real GC uses the post-call live map. Clear those
+	// roots before the call so the callee's frame is authoritative
+	// (issue32477: main's h during g(h)). Addr-taken structs stay rooted
+	// through the call (issue27518b: g(&s)) and clear afterward.
+	preClear := stmtLastUseIsCall(s)
+	var stmts []ir.Stmt
+	if preClear {
+		stmts = append(stmts, fl.maybeClearRootsAfterStmtMode(s, clearRootsPtrs)...)
+	}
+	inner, err := fl.stmtInner(s)
 	if err != nil {
 		return nil, err
 	}
-	if clears := fl.maybeClearRootsAfterStmt(s); len(clears) > 0 {
-		stmts = append(stmts, clears...)
+	stmts = append(stmts, inner...)
+	if preClear {
+		stmts = append(stmts, fl.maybeClearRootsAfterStmtMode(s, clearRootsAddrTaken)...)
+	} else {
+		stmts = append(stmts, fl.maybeClearRootsAfterStmtMode(s, clearRootsAll)...)
 	}
 	if len(prefix) == 0 {
 		return stmts, nil
 	}
 	return append(prefix, stmts...), nil
+}
+
+func stmtLastUseIsCall(s ast.Stmt) bool {
+	switch s := s.(type) {
+	case *ast.ExprStmt:
+		_, ok := s.X.(*ast.CallExpr)
+		return ok
+	case *ast.AssignStmt:
+		for _, rhs := range s.Rhs {
+			if _, ok := rhs.(*ast.CallExpr); ok {
+				return true
+			}
+		}
+	case *ast.DeclStmt:
+		gd, ok := s.Decl.(*ast.GenDecl)
+		if !ok {
+			return false
+		}
+		for _, sp := range gd.Specs {
+			vs, ok := sp.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for _, v := range vs.Values {
+				if _, ok := v.(*ast.CallExpr); ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (fl *funcLower) stmtInner(s ast.Stmt) ([]ir.Stmt, error) {
@@ -475,7 +519,9 @@ func (fl *funcLower) declStmt(s *ast.DeclStmt) ([]ir.Stmt, error) {
 					return nil, err
 				}
 				out = append(out, stmts...)
+				fl.noteRootSrcGo(obj.Type(), fl.typeOf(vs.Values[i]))
 				out = append(out, fl.assignDeclValue(obj, v, ex)...)
+				fl.clearRootSrcGo()
 			} else if z, ok := fl.goZeroValue(obj.Type(), v.Typ); ok {
 				// Arrays / named structs: Wasm refnull default is null, but
 				// Go zero is an allocated empty value (e.g. var arr [32]byte).
@@ -585,7 +631,9 @@ func (fl *funcLower) multiAssignAppend(s *ast.AssignStmt, out []ir.Stmt) ([]ir.S
 			out = append(out, cst...)
 			ex = cloned
 		}
+		fl.noteRootSrcGo(dstGo, srcGo)
 		as, err := fl.commitParallelDest(preps[i], ex)
+		fl.clearRootSrcGo()
 		if err != nil {
 			return nil, err
 		}
@@ -917,7 +965,10 @@ func (fl *funcLower) assignStmt(s *ast.AssignStmt) ([]ir.Stmt, error) {
 			slots[i] = rhsSlot{expr: fl.useTemp(tmp), tmp: tmp}
 			continue
 		}
+		srcGo := fl.typeOf(s.Rhs[i])
+		fl.noteRootSrcGo(dstGo, srcGo)
 		as, err := fl.assignTo(s.Lhs[i], rhs)
+		fl.clearRootSrcGo()
 		if err != nil {
 			return nil, err
 		}
@@ -925,7 +976,19 @@ func (fl *funcLower) assignStmt(s *ast.AssignStmt) ([]ir.Stmt, error) {
 	}
 	if parallel {
 		for i := range slots {
+			dstGo := fl.typeOf(s.Lhs[i])
+			if dstGo == nil {
+				if id, ok := s.Lhs[i].(*ast.Ident); ok {
+					if obj := fl.info.Defs[id]; obj != nil {
+						dstGo = obj.Type()
+					} else if obj := fl.info.Uses[id]; obj != nil {
+						dstGo = obj.Type()
+					}
+				}
+			}
+			fl.noteRootSrcGo(dstGo, fl.typeOf(s.Rhs[i]))
 			as, err := fl.commitParallelDest(preps[i], slots[i].expr)
+			fl.clearRootSrcGo()
 			if err != nil {
 				return nil, err
 			}
@@ -1880,7 +1943,21 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 			if err != nil {
 				return nil, fl.errorf(lhs, "%v", err)
 			}
-			return append(stmts, setStmts...), nil
+			stmts = append(stmts, setStmts...)
+			// Addr-taken struct locals: refresh fin root after a pointer
+			// field write so setRoot2 sees the new kid (issue27518b: s.h=new).
+			if fl.pkg != nil && fl.pkg.needFinRoots && fl.addrTakenRoots != nil {
+				if id, ok := lhs.X.(*ast.Ident); ok {
+					obj := fl.info.Uses[id]
+					if obj == nil {
+						obj = fl.info.Defs[id]
+					}
+					if obj != nil && fl.addrTakenRoots[obj] {
+						stmts = append(stmts, fl.maybeSetRootAfterAssign(obj, nil)...)
+					}
+				}
+			}
+			return stmts, nil
 		}
 		fieldTy := sel.Type()
 		kind, _ := fatPtrKind(fieldTy)

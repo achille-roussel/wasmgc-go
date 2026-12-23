@@ -48,13 +48,16 @@ type finSlotEdge struct {
 
 // keepSet is rebuilt once per GC() drain so finRootsKeep is O(1) amortized
 // instead of O(n_roots) per finalizer (gcstring: 10k finals × 10k roots).
+// keepList mirrors keepSet for anyEq fallback when an iface key is not
+// reliably hashable (issue46725 pointer/slice ifaces).
 // slotKeepKids mirrors finSlotEdges whose globalSlots[slot] is live — checked
 // with anyEq because some iface keys (method-value receivers) are unreliable
 // as map keys under the late-linked map runtime (issue54343).
 var (
-	keepSet       map[any]bool
-	keepSetOn     bool
-	slotKeepKids  []any
+	keepSet      map[any]bool
+	keepList     []any
+	keepSetOn    bool
+	slotKeepKids []any
 )
 
 func finRootsActive() bool { return true }
@@ -130,6 +133,32 @@ func setRoot2(i int, parent, kid any) {
 
 func clearRoot(i int) {
 	setRoot(i, nil)
+}
+
+// rootBundleStart stores {parent} as a []any bundle in slot i; rootBundleAdd
+// appends container elements so markReachable keeps them without reflect
+// (issue46725: s[0] reachable only through an iface-held []*T).
+func rootBundleStart(i int, parent any, n int) {
+	b := make([]any, 1, 1+n)
+	b[0] = parent
+	setRoot(i, b)
+}
+
+func rootBundleAdd(i int, x any) {
+	if i < 0 || x == nil {
+		return
+	}
+	fi := frameIndex()
+	if fi < 0 {
+		return
+	}
+	fr := &rootFrames[fi]
+	if i >= len(fr.slots) {
+		return
+	}
+	if b, ok := fr.slots[i].([]any); ok {
+		fr.slots[i] = append(b, x)
+	}
 }
 
 func anyEq(a, b any) bool {
@@ -247,6 +276,10 @@ func finRootsBeginGC() {
 	}
 	n += len(globalSlots) + len(globalExtras) + len(finEdges) + len(finSlotEdges)
 	keepSet = make(map[any]bool, n)
+	keepList = keepList[:0]
+	if cap(keepList) < n {
+		keepList = make([]any, 0, n)
+	}
 	keepSetOn = true
 	for _, fr := range rootFrames {
 		for _, r := range fr.slots {
@@ -276,6 +309,7 @@ func finRootsBeginGC() {
 func finRootsEndGC() {
 	keepSetOn = false
 	keepSet = nil
+	keepList = nil
 	slotKeepKids = nil
 }
 
@@ -296,16 +330,29 @@ func keepSetPut(x any) {
 	if x == nil || keepSet == nil {
 		return
 	}
+	keepList = append(keepList, x)
 	defer func() { recover() }()
 	keepSet[x] = true
 }
 
-func keepSetHas(x any) (ok bool) {
+func keepSetHas(x any) bool {
 	if x == nil || keepSet == nil {
 		return false
 	}
-	defer func() { recover() }()
-	return keepSet[x]
+	hit := false
+	func() {
+		defer func() { recover() }()
+		hit = keepSet[x]
+	}()
+	if hit {
+		return true
+	}
+	for _, k := range keepList {
+		if anyEq(k, x) {
+			return true
+		}
+	}
+	return false
 }
 
 // finRootsKeep reports whether obj is reachable from active stack frames,
@@ -320,10 +367,7 @@ func finRootsKeep(obj any) bool {
 				return true
 			}
 		}
-		if keepSetHas(obj) {
-			return true
-		}
-		return false
+		return keepSetHas(obj)
 	}
 	// Slow path if called outside a GC drain (should be rare).
 	if rootedKeep(obj, 5) {

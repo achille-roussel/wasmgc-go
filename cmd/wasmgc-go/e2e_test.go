@@ -1022,6 +1022,49 @@ func TestM9ReflectDynE2E(t *testing.T) {
 	runM8(t, "m9_reflect_dyn", "9\nok\n", 0)
 }
 
+// TestReflectArraySliceE2E: reflect.Value.Slice/Slice3 on nested arrays,
+// named array elems, deep arrays, and structs with array fields.
+func TestReflectArraySliceE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	want := "" +
+		"ok aoa len 2\n" +
+		"ok aoa[0] len 2\n" +
+		"ok aoa[0][0] 3\n" +
+		"ok aoa writeback 99\n" +
+		"ok named len 2\n" +
+		"ok named[1] len 2\n" +
+		"ok named[1][1] 13\n" +
+		"ok deep len 1\n" +
+		"ok deep[0][1][0] 8\n" +
+		"ok structarr len 2\n" +
+		"ok structarr[1].A len 2\n" +
+		"ok structarr[1].A[0] 22\n" +
+		"ok slice3 len 1\n" +
+		"ok slice3 cap 2\n" +
+		"ok slice3[0][1] 2\n"
+	runM8(t, "reflect_array_slice", want, 0)
+}
+
+// TestPtrCompositeLitE2E: pointer used only inside a struct/array/map composite
+// literal must keep its address (escape analysis).
+func TestPtrCompositeLitE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM2(t, "ptr_composite_lit", "struct 42\narray 7\nmap 99\n", 16384)
+}
+
+// TestDeferNamedStructE2E: named-result struct zeros must peel outside try so
+// catch paths never local.get an uninitialized non-defaultable ref.
+func TestDeferNamedStructE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM2(t, "defer_named_struct", "1 ok\n", 16384)
+}
+
 // --- M9: encoding/json marshal/unmarshal (docs/design/06, 09) ---
 
 func TestM9JsonStructE2E(t *testing.T) {
@@ -1196,6 +1239,79 @@ func TestHTTPClientE2E(t *testing.T) {
 	}
 	url := startHTTPClientServer(t)
 	runM8Args(t, "http_client", httpClientWant, 0, []string{url})
+}
+
+// TestJSPITimeoutGoroutineE2E: goroutine blocked on HTTP body/JSPI with
+// context.WithTimeout must produce valid Wasm (no uninitialized non-defaultable
+// local) and complete with a context error rather than trap.
+func TestJSPITimeoutGoroutineE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	url := startSlowStreamServer(t)
+	runM8Args(t, "jspi_timeout_goroutine", "canceled\n", 0, []string{url})
+}
+
+func startSlowStreamServer(t *testing.T) string {
+	t.Helper()
+	node := "node"
+	for _, c := range jspiNodeCandidates() {
+		if c == "node" {
+			continue
+		}
+		if _, err := os.Stat(c); err == nil {
+			if err := exec.Command(c, "-e",
+				`try{new WebAssembly.Suspending(()=>{});process.exit(0)}catch(e){process.exit(1)}`).Run(); err == nil {
+				node = c
+				break
+			}
+		}
+	}
+	srvScript := `
+const http = require("http");
+const srv = http.createServer((req, res) => {
+  if (req.url === "/stream-slow") {
+    res.writeHead(200, {"Content-Type":"text/plain"});
+    res.write("aaaa");
+    setTimeout(() => {
+      res.write("bbbb");
+      setTimeout(() => res.end("cccc"), 200);
+    }, 200);
+    return;
+  }
+  res.end("ok");
+});
+srv.listen(0, "127.0.0.1", () => {
+  const { port } = srv.address();
+  process.stdout.write("http://127.0.0.1:" + port + "\n");
+});
+`
+	srvCmd := exec.Command(node, "-e", srvScript)
+	stdoutPipe, err := srvCmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCmd.Stderr = os.Stderr
+	if err := srvCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = srvCmd.Process.Kill()
+		_, _ = srvCmd.Process.Wait()
+	})
+	urlBuf := make([]byte, 256)
+	n, err := stdoutPipe.Read(urlBuf)
+	if err != nil {
+		t.Fatalf("read server url: %v", err)
+	}
+	url := strings.TrimSpace(string(urlBuf[:n]))
+	if !strings.HasPrefix(url, "http://") {
+		t.Fatalf("bad server url %q", url)
+	}
+	return url
 }
 
 func startHTTPClientServer(t *testing.T) string {

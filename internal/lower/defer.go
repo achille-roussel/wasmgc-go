@@ -1446,13 +1446,13 @@ func isDeferPeelableInit(rhs ir.Expr) bool {
 			ir.OpF32Const, ir.OpF64Const:
 			return true
 		case ir.OpStructNew:
-			// zero string: struct.new $go.string (empty bytes), 0, 0
-			if r, ok := e.Type.(*ir.Ref); ok && r.Named == "$go.string" {
-				return true
-			}
-			if r, ok := e.Type.(*ir.Ref); ok && (r.Named == "$go.complex64" || r.Named == "$go.complex128") {
-				return true
-			}
+			// All preamble struct.new zero-inits must stay outside try.
+			// Restricting this to $go.string/complex left named-result and
+			// sfld zeros after the first user-struct init inside try; catch
+			// paths that local.get non-defaultable refs then fail Wasm
+			// validation ("uninitialized non-defaultable local"), especially
+			// once HTTP body JSPI + context.WithTimeout pull in more defer.
+			return true
 		case ir.OpArrayNew, ir.OpArrayNewDefault:
 			return true
 		}
