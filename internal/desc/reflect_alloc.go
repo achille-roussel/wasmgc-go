@@ -900,28 +900,13 @@ func (g *gen) fillReflectSlice3() {
 							Args: []ir.Expr{
 								&ir.Name{Raw: srcName, Var: src},
 								&ir.Name{Raw: "i", Var: iv},
+								&ir.Name{Raw: "j", Var: jv},
 								&ir.Name{Raw: "k", Var: kv},
 							},
 						}},
-						&ir.If{
-							Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: outName, Var: out}}},
-							Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{nullA}}}},
-							Else: &ir.Seq{Stmts: []ir.Stmt{
-								&ir.ExprStmt{X: &ir.Instr{
-									Op: ir.OpStructSet, Type: sliceNN, Field: "len",
-									Args: []ir.Expr{
-										&ir.Name{Raw: outName, Var: out},
-										&ir.Instr{Op: ir.OpI32Sub, Args: []ir.Expr{
-											&ir.Name{Raw: "j", Var: jv},
-											&ir.Name{Raw: "i", Var: iv},
-										}},
-									},
-								}},
-								&ir.Return{Results: []ir.Expr{&ir.Instr{
-									Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{&ir.Name{Raw: outName, Var: out}},
-								}}},
-							}},
-						},
+						&ir.Return{Results: []ir.Expr{&ir.Instr{
+							Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{&ir.Name{Raw: outName, Var: out}},
+						}}},
 					}},
 				},
 			}},

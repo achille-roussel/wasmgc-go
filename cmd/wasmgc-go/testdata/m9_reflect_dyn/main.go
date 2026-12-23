@@ -199,12 +199,29 @@ func main() {
 	must(dm.Len() == 0 && !dm.MapIndex(reflect.ValueOf("z")).IsValid(), "dyn map delete")
 
 	// Compiled Slice shares backing storage with the original slice.
-	cs := []int{1, 2, 3, 4}
+	cs := []int{10, 20, 30, 40}
 	csv := reflect.ValueOf(cs)
 	csub := csv.Slice(1, 3)
 	must(csub.Len() == 2 && csub.Cap() == 3, "compiled slice bounds")
 	csub.Index(0).SetInt(9)
 	must(cs[1] == 9 && csub.Index(0).Int() == 9, "compiled slice share")
+
+	// Slice3 keeps Len=j-i and Cap=k-i while sharing the backing array.
+	s3 := csv.Slice3(1, 2, 2)
+	must(s3.Len() == 1 && s3.Cap() == 1 && s3.Index(0).Int() == 9, "slice3 tight")
+	s3b := csv.Slice3(0, 1, 2)
+	must(s3b.Len() == 1 && s3b.Cap() == 2 && s3b.Index(0).Int() == 10, "slice3 mid")
+	s3b.Index(0).SetInt(11)
+	must(cs[0] == 11, "slice3 share")
+
+	ca := [4]int{10, 20, 30, 40}
+	cav := reflect.ValueOf(&ca).Elem()
+	a3 := cav.Slice3(1, 2, 2)
+	must(a3.Len() == 1 && a3.Cap() == 1 && a3.Index(0).Int() == 20, "array slice3 tight")
+	a3b := cav.Slice3(0, 1, 2)
+	must(a3b.Len() == 1 && a3b.Cap() == 2 && a3b.Index(0).Int() == 10, "array slice3 mid")
+	a3b.Index(0).SetInt(12)
+	must(ca[0] == 12, "array slice3 share")
 
 	fmt.Println("ok")
 }
