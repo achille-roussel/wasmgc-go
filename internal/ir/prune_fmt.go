@@ -21,26 +21,55 @@ func PruneDeadFmtTypeCases(m *Module) {
 	// AssertItabs alone misses Stringer methods reached only via itab RefFunc
 	// (abi/idata Sprintf("%g")).
 	for name := range liveAnyItabGlobals(m) {
-		boxed[strings.TrimPrefix(name, p)] = true
+		key := strings.TrimPrefix(name, p)
+		if isFmtPrinterBoxedKey(key) {
+			continue
+		}
+		boxed[key] = true
 	}
 	// Concrete keys from live iface makes. Passing an interface to ...any
 	// keeps the original itab (error, reflect.Type, io.Writer, …).
 	for key := range liveItabTypeKeys(m) {
+		if isFmtPrinterBoxedKey(key) {
+			continue
+		}
 		boxed[key] = true
 	}
 	// Always keep string/bool arms — Println paths and nil formatting use them.
 	boxed["string"] = true
 	boxed["bool"] = true
+	// printReachable: concretes boxed at user call sites (main / non-fmt).
+	// reflect.Value.Interface and fmt internals keep int/[]uint8 any-itabs
+	// alive even for Println("hello"); those must not keep printArg's Int
+	// arms or printValue's Struct/Ptr walks.
+	printReachable := userPrintedAnyKeys(m)
+	for k := range printReachable {
+		if isFmtPrinterBoxedKey(k) || isPanicOnlyBoxedKey(k) {
+			delete(printReachable, k)
+		}
+	}
+	printReachable["string"] = true
+	printReachable["bool"] = true
 	// printValue walks struct fields and array/slice/map elems via reflect
 	// without boxing those constituents as any. Mark them so named Formatter
 	// types ([5]byteFormatter) and float/int arms stay live.
 	markBoxedStructFieldTypes(m, boxed)
+	markBoxedStructFieldTypes(m, printReachable)
+	for k := range printReachable {
+		boxed[k] = true
+	}
 
-	liveKinds := kindsFromBoxed(boxed)
+	liveKinds := kindsFromBoxed(m, printReachable)
 
 	for _, f := range m.Funcs {
 		switch f.Name {
-		case "fmt.(*pp).printArg", "fmt.(*pp).handleMethods":
+		case "fmt.(*pp).printArg":
+			// Type-switch arms follow user-printed concretes only.
+			if f.Body != nil {
+				pruneFmtRegion(f.Body, printReachable, map[string]string{}, nil)
+			}
+		case "fmt.(*pp).handleMethods":
+			// Stringer/error/Formatter asserts need the broader boxed set.
 			if f.Body != nil {
 				pruneFmtRegion(f.Body, boxed, map[string]string{}, nil)
 			}
@@ -49,6 +78,194 @@ func PruneDeadFmtTypeCases(m *Module) {
 				pruneFmtRegion(f.Body, boxed, map[string]string{}, liveKinds)
 			}
 		}
+	}
+}
+
+// userPrintedAnyKeys returns concrete keys from $go.itab.any.@.* globals
+// loaded in functions that call fmt.Print*/Sprint*/Fprint* (the call sites
+// that box ...any args). Scanning every non-fmt function also sees
+// errors.init / time.init / panic helpers boxing *error, time.Time, etc.,
+// which incorrectly kept printArg Int arms and printValue Struct walks on
+// fmt.Println("hello").
+func userPrintedAnyKeys(m *Module) map[string]bool {
+	out := map[string]bool{}
+	if m == nil {
+		return out
+	}
+	for _, f := range m.Funcs {
+		if f == nil || f.Body == nil {
+			continue
+		}
+		if isReflectOrFmtFunc(f.Name) {
+			continue
+		}
+		if !funcCallsFmtPrint(f) {
+			continue
+		}
+		collectAnyItabKeys(f.Body, out)
+	}
+	return out
+}
+
+func isReflectOrFmtFunc(name string) bool {
+	return strings.HasPrefix(name, "fmt.") ||
+		strings.HasPrefix(name, "reflect.") ||
+		strings.HasPrefix(name, "internal/reflectlite.")
+}
+
+func funcCallsFmtPrint(f *Func) bool {
+	found := false
+	var walk func(Region)
+	var walkStmt func(Stmt)
+	var walkExpr func(Expr)
+	walkExpr = func(e Expr) {
+		if found || e == nil {
+			return
+		}
+		in, ok := e.(*Instr)
+		if !ok {
+			return
+		}
+		if in.Op == OpCall && isFmtPrintFunc(in.Func) {
+			found = true
+			return
+		}
+		for _, a := range in.Args {
+			walkExpr(a)
+		}
+	}
+	walkStmt = func(s Stmt) {
+		if found || s == nil {
+			return
+		}
+		switch s := s.(type) {
+		case *ExprStmt:
+			walkExpr(s.X)
+		case *Assign:
+			walkExpr(s.Rhs)
+		case *Return:
+			for _, e := range s.Results {
+				walkExpr(e)
+			}
+		case Region:
+			walk(s)
+		}
+	}
+	walk = func(r Region) {
+		if found || r == nil {
+			return
+		}
+		switch r := r.(type) {
+		case *Seq:
+			for _, s := range r.Stmts {
+				walkStmt(s)
+			}
+		case *Block:
+			walk(r.Body)
+		case *Loop:
+			walk(r.Body)
+		case *If:
+			walkExpr(r.Cond)
+			walk(r.Then)
+			walk(r.Else)
+		case *Switch:
+			walkExpr(r.Tag)
+			for _, c := range r.Cases {
+				walk(c.Body)
+			}
+			walk(r.Default)
+		case *Try:
+			walk(r.Body)
+			walk(r.Handler)
+		case *Dispatch:
+			for _, arm := range r.Arms {
+				walk(arm)
+			}
+		}
+	}
+	walk(f.Body)
+	return found
+}
+
+func isFmtPrintFunc(name string) bool {
+	switch name {
+	case "fmt.Print", "fmt.Println", "fmt.Printf",
+		"fmt.Sprint", "fmt.Sprintln", "fmt.Sprintf",
+		"fmt.Fprint", "fmt.Fprintln", "fmt.Fprintf",
+		"fmt.Append", "fmt.Appendln", "fmt.Appendf",
+		"fmt.Errorf":
+		return true
+	}
+	return false
+}
+
+func collectAnyItabKeys(r Region, out map[string]bool) {
+	if r == nil {
+		return
+	}
+	switch r := r.(type) {
+	case *Seq:
+		for _, s := range r.Stmts {
+			collectAnyItabKeysStmt(s, out)
+		}
+	case *Block:
+		collectAnyItabKeys(r.Body, out)
+	case *Loop:
+		collectAnyItabKeys(r.Body, out)
+	case *If:
+		collectAnyItabKeysExpr(r.Cond, out)
+		collectAnyItabKeys(r.Then, out)
+		collectAnyItabKeys(r.Else, out)
+	case *Switch:
+		collectAnyItabKeysExpr(r.Tag, out)
+		for _, c := range r.Cases {
+			collectAnyItabKeys(c.Body, out)
+		}
+		collectAnyItabKeys(r.Default, out)
+	case *Try:
+		collectAnyItabKeys(r.Body, out)
+		collectAnyItabKeys(r.Handler, out)
+	case *Dispatch:
+		for _, arm := range r.Arms {
+			collectAnyItabKeys(arm, out)
+		}
+	}
+}
+
+func collectAnyItabKeysStmt(s Stmt, out map[string]bool) {
+	switch s := s.(type) {
+	case *ExprStmt:
+		collectAnyItabKeysExpr(s.X, out)
+	case *Assign:
+		collectAnyItabKeysExpr(s.Rhs, out)
+	case *Return:
+		for _, e := range s.Results {
+			collectAnyItabKeysExpr(e, out)
+		}
+	case *Br:
+		collectAnyItabKeysExpr(s.Cond, out)
+		for _, e := range s.Args {
+			collectAnyItabKeysExpr(e, out)
+		}
+	case Region:
+		collectAnyItabKeys(s, out)
+	}
+}
+
+func collectAnyItabKeysExpr(e Expr, out map[string]bool) {
+	if e == nil {
+		return
+	}
+	in, ok := e.(*Instr)
+	if !ok {
+		return
+	}
+	const p = "$go.itab.any.@."
+	if in.Op == OpGlobalGet && strings.HasPrefix(in.Global, p) {
+		out[strings.TrimPrefix(in.Global, p)] = true
+	}
+	for _, a := range in.Args {
+		collectAnyItabKeysExpr(a, out)
 	}
 }
 
@@ -403,16 +620,35 @@ func markFmtFieldType(m *Module, t Type, boxed map[string]bool, queue *[]string)
 	}
 }
 
-func kindsFromBoxed(boxed map[string]bool) map[int64]bool {
+// isFmtPrinterBoxedKey reports fmt printer/pool concretes that are not
+// Println arguments (see desc.isFmtPrinterConcrete).
+func isFmtPrinterBoxedKey(key string) bool {
+	switch strings.TrimPrefix(key, "*") {
+	case "fmt.pp", "fmt.fmt", "fmt.fmtFlags", "fmt.buffer":
+		return true
+	}
+	return false
+}
+
+// isPanicOnlyBoxedKey reports runtime panic values boxed as any by
+// throwPanic. They must not keep printValue's Struct/Ptr walks alive.
+func isPanicOnlyBoxedKey(key string) bool {
+	switch strings.TrimPrefix(key, "*") {
+	case "runtime.plainError", "runtime.errorString":
+		return true
+	}
+	return false
+}
+
+func kindsFromBoxed(m *Module, boxed map[string]bool) map[int64]bool {
+	// Only keep composite kinds when a matching concrete is boxed. Always
+	// keeping Ptr/Slice/Array/Struct forced printValue's full walks (and
+	// fmtPointer) into fmt.Println("hello").
 	live := map[int64]bool{
 		0:             true, // Invalid
 		kindBool:      true,
 		kindString:    true,
-		kindPtr:       true, // *T boxing / catch-all
-		kindSlice:     true,
-		kindArray:     true,
-		kindStruct:    true,
-		kindInterface: true,
+		kindInterface: true, // nil iface / formatting
 	}
 	hasFloat := boxed["float32"] || boxed["float64"] ||
 		boxed["*float32"] || boxed["*float64"]
@@ -423,8 +659,18 @@ func kindsFromBoxed(boxed map[string]bool) map[int64]bool {
 	hasFunc := false
 	hasInt := false
 	hasUint := false
+	hasPtr := false
+	hasSlice := false
+	hasArray := boxed["array"] // synthetic key from markFmtFieldType
+	hasStruct := false
 	for k := range boxed {
+		if isPanicOnlyBoxedKey(k) || isFmtPrinterBoxedKey(k) {
+			continue
+		}
 		base := strings.TrimPrefix(k, "*")
+		if strings.HasPrefix(k, "*") {
+			hasPtr = true
+		}
 		switch {
 		case strings.HasPrefix(base, "map["):
 			hasMap = true
@@ -432,10 +678,24 @@ func kindsFromBoxed(boxed map[string]bool) map[int64]bool {
 			hasChan = true
 		case strings.HasPrefix(base, "func"):
 			hasFunc = true
+		case strings.HasPrefix(base, "[]"):
+			hasSlice = true
+		case strings.HasPrefix(base, "["):
+			hasArray = true
+		case strings.HasPrefix(base, "struct{") || base == "struct{}":
+			hasStruct = true
 		case base == "int" || base == "int8" || base == "int16" || base == "int32" || base == "int64":
 			hasInt = true
 		case base == "uint" || base == "uint8" || base == "uint16" || base == "uint32" || base == "uint64" || base == "uintptr" || base == "byte" || base == "rune":
 			hasUint = true
+		default:
+			// Named struct types (main.T): confirm via $go.struct.* TypeDef
+			// so errorString / plainError do not keep the struct walk.
+			if m != nil {
+				if td := m.LookupType("$go.struct." + base); td != nil && td.Kind == TypeStruct {
+					hasStruct = true
+				}
+			}
 		}
 	}
 	// *int from iter.init counts as int present.
@@ -473,6 +733,18 @@ func kindsFromBoxed(boxed map[string]bool) map[int64]bool {
 		live[kindUint32] = true
 		live[kindUint64] = true
 		live[kindUintptr] = true
+	}
+	if hasPtr {
+		live[kindPtr] = true
+	}
+	if hasSlice {
+		live[kindSlice] = true
+	}
+	if hasArray {
+		live[kindArray] = true
+	}
+	if hasStruct {
+		live[kindStruct] = true
 	}
 	live[kindUnsafePtr] = boxed["unsafe.Pointer"]
 	return live

@@ -33,7 +33,7 @@ func TestMarkFmtFieldTypeComplexRef(t *testing.T) {
 	if !boxed["complex128"] || !boxed["complex64"] {
 		t.Fatalf("complex refs: %v", boxed)
 	}
-	live := kindsFromBoxed(boxed)
+	live := kindsFromBoxed(nil, boxed)
 	if !live[kindComplex64] || !live[kindComplex128] {
 		t.Fatalf("kindsFromBoxed missing complex: %v", live)
 	}
