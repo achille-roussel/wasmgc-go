@@ -2,11 +2,14 @@ package ir
 
 import "testing"
 
-func TestUserPrintedAnyKeysIgnoresInits(t *testing.T) {
+func TestUserPrintedAnyKeysIgnoresOtherPackageInits(t *testing.T) {
 	m := &Module{Funcs: []*Func{
 		{Name: "main.main", Body: &Seq{Stmts: []Stmt{
 			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.string"}},
 			&ExprStmt{X: &Instr{Op: OpCall, Func: "fmt.Println"}},
+		}}},
+		{Name: "main.init.0", Body: &Seq{Stmts: []Stmt{
+			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.float64"}},
 		}}},
 		{Name: "errors.init.0", Body: &Seq{Stmts: []Stmt{
 			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.*error"}},
@@ -14,18 +17,13 @@ func TestUserPrintedAnyKeysIgnoresInits(t *testing.T) {
 		{Name: "runtime.panicNil", Body: &Seq{Stmts: []Stmt{
 			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.runtime.plainError"}},
 		}}},
-		{Name: "time.init.0", Body: &Seq{Stmts: []Stmt{
-			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.time.Time"}},
-			&ExprStmt{X: &Instr{Op: OpCall, Func: "fmt.Sprintf"}}, // would count if we only checked calls
-		}}},
-	}}
-	// time.init calls Sprintf — still a fmt print site; exclude by not using that fixture.
-	m.Funcs[3].Body = &Seq{Stmts: []Stmt{
-		&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.time.Time"}},
 	}}
 	got := userPrintedAnyKeys(m)
-	if !got["string"] || len(got) != 1 {
-		t.Fatalf("want only string, got %v", got)
+	if !got["string"] || !got["float64"] {
+		t.Fatalf("want string+float64 from main package, got %v", got)
+	}
+	if got["*error"] || got["runtime.plainError"] {
+		t.Fatalf("other-package inits leaked: %v", got)
 	}
 }
 

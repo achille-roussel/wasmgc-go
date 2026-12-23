@@ -82,14 +82,32 @@ func PruneDeadFmtTypeCases(m *Module) {
 }
 
 // userPrintedAnyKeys returns concrete keys from $go.itab.any.@.* globals
-// loaded in functions that call fmt.Print*/Sprint*/Fprint* (the call sites
-// that box ...any args). Scanning every non-fmt function also sees
-// errors.init / time.init / panic helpers boxing *error, time.Time, etc.,
-// which incorrectly kept printArg Int arms and printValue Struct walks on
-// fmt.Println("hello").
+// loaded in packages that call fmt.Print*/Sprint*/Fprint*. Call sites box
+// ...any args, but tables like math.floatTests []any are filled in package
+// init — Sprint(tt.val) then passes an already-boxed any with no new itab
+// get. Scanning only Print callers misses those; scanning every non-fmt
+// func reintroduces errors.init / time.init / panic helpers. Restricting to
+// packages that call fmt print covers init tables without fmt.pp leakage.
 func userPrintedAnyKeys(m *Module) map[string]bool {
 	out := map[string]bool{}
 	if m == nil {
+		return out
+	}
+	pkgs := map[string]bool{}
+	for _, f := range m.Funcs {
+		if f == nil || f.Body == nil {
+			continue
+		}
+		if isReflectOrFmtFunc(f.Name) {
+			continue
+		}
+		if funcCallsFmtPrint(f) {
+			if p := packageOfFunc(f.Name); p != "" {
+				pkgs[p] = true
+			}
+		}
+	}
+	if len(pkgs) == 0 {
 		return out
 	}
 	for _, f := range m.Funcs {
@@ -99,12 +117,21 @@ func userPrintedAnyKeys(m *Module) map[string]bool {
 		if isReflectOrFmtFunc(f.Name) {
 			continue
 		}
-		if !funcCallsFmtPrint(f) {
+		if !pkgs[packageOfFunc(f.Name)] {
 			continue
 		}
 		collectAnyItabKeys(f.Body, out)
 	}
 	return out
+}
+
+// packageOfFunc returns the Go package path prefix of an IR func name
+// (math.TestFloatMinMax → math, fmt_test.TestSprintf → fmt_test).
+func packageOfFunc(name string) string {
+	if i := strings.IndexByte(name, '.'); i > 0 {
+		return name[:i]
+	}
+	return ""
 }
 
 func isReflectOrFmtFunc(name string) bool {
