@@ -1047,13 +1047,13 @@ func TestReflectArraySliceE2E(t *testing.T) {
 	runM8(t, "reflect_array_slice", want, 0)
 }
 
-// TestPtrCompositeLitE2E: pointer used only inside a struct/array composite
+// TestPtrCompositeLitE2E: pointer used only inside a struct/array/map composite
 // literal must keep its address (escape analysis).
 func TestPtrCompositeLitE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
 	}
-	runM2(t, "ptr_composite_lit", "struct 42\narray 7\n", 16384)
+	runM2(t, "ptr_composite_lit", "struct 42\narray 7\nmap 99\n", 16384)
 }
 
 // TestDeferNamedStructE2E: named-result struct zeros must peel outside try so

@@ -20,4 +20,13 @@ func main() {
 	} else {
 		println("array", *a[0])
 	}
+
+	z := 99
+	mvp := &z
+	m := map[string]*int{"k": mvp}
+	if m["k"] == nil {
+		println("BUG map: nil")
+	} else {
+		println("map", *m["k"])
+	}
 }
