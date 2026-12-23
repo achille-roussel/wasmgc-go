@@ -2,4 +2,5 @@
 TestCountMallocs — alloc-counting: testing.AllocsPerRun always 0 under host GC
 TestEmbeddedTZData — time/tzdata zipdata is not embedded in the wasmgc binary
 # Not compiled on GOOS=js: TestAusZoneAbbr, TestToEnglishName, TestUSPacificZoneAbbr,
-# TestEnvTZUsage, TestAndroidTzdata. TestReadFileLimit self-skips (no /dev/zero).
+# TestEnvTZUsage, TestAndroidTzdata. TestReadFileLimit reads /dev/zero through
+# runtime.readFile, which stops after 10 MiB + 1 byte so the test can see "too large".

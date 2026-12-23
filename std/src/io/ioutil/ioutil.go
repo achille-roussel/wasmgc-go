@@ -29,9 +29,21 @@ func WriteFile(filename string, data []byte, perm fs.FileMode) error {
 	return os.Write(filename, data, os.FileMode(perm))
 }
 
-// ReadDir is a stub: wasmgc os.File has no Readdir. Always returns PathError.
+// ReadDir reads the directory named by dirname and returns FileInfo values.
 func ReadDir(dirname string) ([]fs.FileInfo, error) {
-	return nil, &os.PathError{Op: "readdir", Path: dirname, Err: os.ErrInvalid}
+	ents, err := os.ReadDir(dirname)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]fs.FileInfo, 0, len(ents))
+	for i := 0; i < len(ents); i++ {
+		info, ierr := ents[i].Info()
+		if ierr != nil {
+			return out, ierr
+		}
+		out = append(out, info)
+	}
+	return out, nil
 }
 
 // NopCloser returns a ReadCloser with a no-op Close wrapping r.
@@ -42,14 +54,12 @@ func NopCloser(r io.Reader) io.ReadCloser {
 // Discard is an io.Writer on which all Write calls succeed without doing anything.
 var Discard io.Writer = io.Discard
 
-// TempFile is unsupported on wasmgc (no host temp FS).
+// TempFile creates a temporary file via os.CreateTemp.
 func TempFile(dir, pattern string) (*os.File, error) {
-	_, _ = dir, pattern
-	return nil, &os.PathError{Op: "createtemp", Path: dir, Err: os.ErrInvalid}
+	return os.CreateTemp(dir, pattern)
 }
 
-// TempDir is unsupported on wasmgc (no host temp FS).
+// TempDir creates a temporary directory via os.MkdirTemp.
 func TempDir(dir, pattern string) (string, error) {
-	_, _ = dir, pattern
-	return "", &os.PathError{Op: "mkdirtemp", Path: dir, Err: os.ErrInvalid}
+	return os.MkdirTemp(dir, pattern)
 }

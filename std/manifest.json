@@ -31,7 +31,7 @@
     },
     "syscall": {
       "tier": "rewrite",
-      "notes": "JS-shaped ENOSYS + stdio Write"
+      "notes": "stdio Write, env overlay, Getwd on Node; other filesystem syscalls stay ENOSYS"
     },
     "syscall/js": {
       "tier": "rewrite",
@@ -277,7 +277,7 @@
     },
     "os": {
       "tier": "rewrite",
-      "notes": "M9: Args from host getArgc/getArg; Write returns PathError/ENOSYS; stdio via syscall"
+      "notes": "Node host FS and process env; browsers keep an empty env and return ENOSYS for file I/O"
     },
     "os/exec": {
       "tier": "rewrite",

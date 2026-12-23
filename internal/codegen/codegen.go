@@ -143,6 +143,7 @@ type gen struct {
 	goexitTagDeclared bool
 	fillHostReadFile  bool
 	fillHostZoneYear  bool
+	fillHostFS        bool
 	hasEHStubs        bool
 	ehFill            map[string]bool
 	hasExit           bool
@@ -230,6 +231,9 @@ func (g *gen) scanNeeds() {
 						"runtime.getArg", "runtime.getEnvString", "runtime.getEnv",
 						"runtime.HostReadFile", "runtime.readFile",
 						"runtime.HostZoneYear", "runtime.zoneDump",
+						"runtime.HostHasFS", "runtime.HostOpen", "runtime.HostRead",
+						"runtime.HostWrite", "runtime.HostStdinRead", "runtime.HostEnvList",
+						"runtime.fsHas", "runtime.fsOpen", "runtime.envList",
 						"syscall.js.valueOfString", "syscall.js.valueToString",
 						"syscall.js.jsValue", "syscall.js.jsStringCopy":
 						g.needsMemory = true
@@ -271,6 +275,12 @@ func (g *gen) scanNeeds() {
 		"runtime.HostReadFile", "runtime.HostZoneYear",
 		"syscall.js.valueOfString", "syscall.js.valueToString",
 	} {
+		if f := g.m.LookupFunc(name); f != nil && emptyPrintBody(f) {
+			g.needsMemory = true
+			g.needsStringTypes = true
+		}
+	}
+	for _, name := range hostFSFillNames {
 		if f := g.m.LookupFunc(name); f != nil && emptyPrintBody(f) {
 			g.needsMemory = true
 			g.needsStringTypes = true

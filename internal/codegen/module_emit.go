@@ -56,6 +56,27 @@ var hostImportIR = []struct {
 	{"runtime.getEnv", "runtime.getEnv", false},
 	{"runtime.readFile", "runtime.readFile", false},
 	{"runtime.zoneDump", "runtime.zoneDump", false},
+	{"runtime.fsHas", "runtime.fsHas", false},
+	{"runtime.fsOpen", "runtime.fsOpen", false},
+	{"runtime.fsClose", "runtime.fsClose", false},
+	{"runtime.fsRead", "runtime.fsRead", false},
+	{"runtime.fsWrite", "runtime.fsWrite", false},
+	{"runtime.fsStat", "runtime.fsStat", false},
+	{"runtime.fsFstat", "runtime.fsFstat", false},
+	{"runtime.fsReadDir", "runtime.fsReadDir", false},
+	{"runtime.fsMkdir", "runtime.fsMkdir", false},
+	{"runtime.fsMkdirAll", "runtime.fsMkdirAll", false},
+	{"runtime.fsRemove", "runtime.fsRemove", false},
+	{"runtime.fsRemoveAll", "runtime.fsRemoveAll", false},
+	{"runtime.fsRename", "runtime.fsRename", false},
+	{"runtime.fsGetwd", "runtime.fsGetwd", false},
+	{"runtime.fsChdir", "runtime.fsChdir", false},
+	{"runtime.fsTempDir", "runtime.fsTempDir", false},
+	{"runtime.fsMkdtemp", "runtime.fsMkdtemp", false},
+	{"runtime.fsMktemp", "runtime.fsMktemp", false},
+	{"runtime.fsReadlink", "runtime.fsReadlink", false},
+	{"runtime.envList", "runtime.envList", false},
+	{"runtime.stdinReadHost", "runtime.stdinRead", false},
 	// syscall/js host imports (07); reachability-gated like clocks/args.
 	{"syscall.js.jsGet", "js.get", false},
 	{"syscall.js.jsSet", "js.set", false},
@@ -141,6 +162,11 @@ func (g *gen) needsHostImport(irName string) bool {
 	if irName == "runtime.zoneDump" {
 		gs := g.m.LookupFunc("runtime.HostZoneYear")
 		return gs != nil && emptyPrintBody(gs) && g.callsHost("runtime.HostZoneYear")
+	}
+	for _, fill := range hostFSFillNames {
+		if g.hostFSImportFor(fill) == irName && g.hostFSFill(fill) && g.callsHost(fill) {
+			return true
+		}
 	}
 	// js.value / js.stringCopy are called from string-bridge fills.
 	if irName == "syscall.js.jsValue" {
@@ -347,6 +373,69 @@ func (g *gen) emitFuncBodies() error {
 			continue
 		case f.Name == "runtime.HostZoneYear" && g.fillHostZoneYear:
 			g.wm.AddCode(g.bodyHostZoneYear())
+			continue
+		case f.Name == "runtime.HostHasFS" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostHasFS())
+			continue
+		case f.Name == "runtime.HostOpen" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostOpen())
+			continue
+		case f.Name == "runtime.HostClose" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostClose())
+			continue
+		case f.Name == "runtime.HostRead" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostRW(false))
+			continue
+		case f.Name == "runtime.HostWrite" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostRW(true))
+			continue
+		case f.Name == "runtime.HostStdinRead" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostStdinRead())
+			continue
+		case f.Name == "runtime.HostStat" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostQueryPath("runtime.fsStat", true))
+			continue
+		case f.Name == "runtime.HostReadDir" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostQueryPath("runtime.fsReadDir", false))
+			continue
+		case f.Name == "runtime.HostReadlink" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostQueryPath("runtime.fsReadlink", false))
+			continue
+		case f.Name == "runtime.HostFstat" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostQueryFD())
+			continue
+		case f.Name == "runtime.HostGetwd" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostQuery0("runtime.fsGetwd"))
+			continue
+		case f.Name == "runtime.HostTempDir" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostQuery0("runtime.fsTempDir"))
+			continue
+		case f.Name == "runtime.HostEnvList" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostQuery0("runtime.envList"))
+			continue
+		case f.Name == "runtime.HostMkdir" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostPathPerm("runtime.fsMkdir"))
+			continue
+		case f.Name == "runtime.HostMkdirAll" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostPathPerm("runtime.fsMkdirAll"))
+			continue
+		case f.Name == "runtime.HostRemove" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostPathErr("runtime.fsRemove"))
+			continue
+		case f.Name == "runtime.HostRemoveAll" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostPathErr("runtime.fsRemoveAll"))
+			continue
+		case f.Name == "runtime.HostChdir" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostPathErr("runtime.fsChdir"))
+			continue
+		case f.Name == "runtime.HostRename" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostRename())
+			continue
+		case f.Name == "runtime.HostMkdtemp" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostTwoPath("runtime.fsMkdtemp"))
+			continue
+		case f.Name == "runtime.HostMktemp" && g.hostFSFill(f.Name):
+			g.wm.AddCode(g.bodyHostMktemp())
 			continue
 		case f.Name == "syscall.js.valueOfString" && g.fillJSValueOfString:
 			g.wm.AddCode(g.bodyJSValueOfString())

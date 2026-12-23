@@ -2,7 +2,7 @@
 
 Audit of the packages this tree rewrites (`std/src`) and the overlays it applies on top of go1.27.4 (`std/overlay`). Compared against go1.27.4. Ranked by how likely a real program is to hit the gap, with silently wrong results first.
 
-This document is the inventory after real `runtime.Goexit`, IANA time zones, a browser host, and a `net/http` client that sends bodies and headers, reports status, and streams the response. Those are no longer gaps: `Goexit` unwinds the goroutine and runs defers, `time.Local` / `time.LoadLocation` resolve a real zone on Node and in the browser, and `Client.Do` talks to `fetch` with the request the caller built.
+This document is the inventory after real `runtime.Goexit`, IANA time zones, a browser host, a `net/http` client that sends bodies and headers, reports status, and streams the response, and `os` file I/O plus a process environment. Those are no longer gaps: `Goexit` unwinds the goroutine and runs defers, `time.Local` / `time.LoadLocation` resolve a real zone on Node and in the browser, `Client.Do` talks to `fetch` with the request the caller built, Node programs can open and mutate host files, and `Getenv` / `Setenv` / `Environ` see the process environment plus later mutations.
 
 ## How to read the ranking
 
@@ -12,21 +12,17 @@ This document is the inventory after real `runtime.Goexit`, IANA time zones, a b
 
 ## Top gaps
 
-1. **`os` cannot open files, even though `ReadFile` can.** `ReadFile` returns the host file's bytes. `Open`, `OpenFile` (except `/dev/null`), `Stat`, `Lstat`, `ReadDir`, `Create`, `WriteFile`, `Mkdir`, and `Remove` still fail (`ENOENT` or `ENOSYS`). `os.Open` reports "no such file" for every path, including files that exist. `Stdin.Read` and `syscall.Read` return `ENOSYS`. A program that stats or opens a config file concludes the file is absent; one that only calls `ReadFile` gets the real contents.
+1. **`reflect.StructOf`, `ChanOf`, `FuncOf`, and most of `MapOf` return placeholder types.** `StructOf` returns a struct type with no fields. `ChanOf` returns its element type. `ArrayOf` returns a nameless array type when that array is not already in the program. `MapOf` only builds `map[K]struct{}`. Code that builds a type at runtime and then reads fields or sends on the channel is silently operating on the wrong type. Missing relative to go1.27.4: `MakeChan`, `Select`, `NewAt`, `SliceAt`, `AppendSlice`, `Swapper`, `VisibleFields`.
 
-2. **`os.Setenv` / `runtime.Setenv` keep a single override.** A second `Setenv` replaces the previous key. `Getenv` of the first key then falls through to the host and can return the old value. `Unsetenv` and `Clearenv` are missing. `syscall.Getenv` always reports the key as absent, and `syscall.Environ` returns nil. `os.Environ` therefore does not see the process environment.
+2. **`unique.Make` does not intern.** Each call allocates a new handle, so `Make(a) == Make(b)` is false even when `a == b`.
 
-3. **`reflect.StructOf`, `ChanOf`, `FuncOf`, and most of `MapOf` return placeholder types.** `StructOf` returns a struct type with no fields. `ChanOf` returns its element type. `ArrayOf` returns a nameless array type when that array is not already in the program. `MapOf` only builds `map[K]struct{}`. Code that builds a type at runtime and then reads fields or sends on the channel is silently operating on the wrong type. Missing relative to go1.27.4: `MakeChan`, `Select`, `NewAt`, `SliceAt`, `AppendSlice`, `Swapper`, `VisibleFields`.
+3. **`context` cancellation causes are discarded.** `WithCancelCause`, `WithDeadlineCause`, and `WithTimeoutCause` ignore the cause. `Cause` returns `ctx.Err()` (`Canceled` or `DeadlineExceeded`), not the error the caller supplied.
 
-4. **`unique.Make` does not intern.** Each call allocates a new handle, so `Make(a) == Make(b)` is false even when `a == b`.
+4. **`sync.RWMutex` is a plain mutex.** Readers exclude each other. That is safe and slower, and it deadlocks a caller that takes `RLock` twice on one goroutine only if the mutex is not reentrant — the same as a writer lock. `sync.Cond` can wake spuriously (documented as allowed) and has no copy check.
 
-5. **`context` cancellation causes are discarded.** `WithCancelCause`, `WithDeadlineCause`, and `WithTimeoutCause` ignore the cause. `Cause` returns `ctx.Err()` (`Canceled` or `DeadlineExceeded`), not the error the caller supplied.
+5. **`runtime` observation APIs return zeros or constants.** `ReadMemStats` zeros the struct. `MemProfile` reports no samples. `AllocsPerRun` always returns 0. `GOROOT()` returns the environment variable, or "" when it is unset, and does not report a compiled-in root. `NumCPU` and `GOMAXPROCS` report 1. `Version` returns `wasmgc-go`. `SetFinalizer` as a direct call is a no-op (the compiler rewrites ordinary calls). These make profilers and environment checks silently conclude there is no heap and one CPU.
 
-6. **`sync.RWMutex` is a plain mutex.** Readers exclude each other. That is safe and slower, and it deadlocks a caller that takes `RLock` twice on one goroutine only if the mutex is not reentrant — the same as a writer lock. `sync.Cond` can wake spuriously (documented as allowed) and has no copy check.
-
-7. **`runtime` observation APIs return zeros or constants.** `ReadMemStats` zeros the struct. `MemProfile` reports no samples. `AllocsPerRun` always returns 0. `GOROOT()` returns the environment variable, or "" when it is unset, and does not report a compiled-in root. `NumCPU` and `GOMAXPROCS` report 1. `Version` returns `wasmgc-go`. `SetFinalizer` as a direct call is a no-op (the compiler rewrites ordinary calls). These make profilers and environment checks silently conclude there is no heap and one CPU.
-
-8. **`log` ignores date and file flags.** `Ldate`, `Ltime`, `Lshortfile`, and `Llongfile` never appear. `Output` ignores `calldepth`. Logs are the message only, including when the default `LstdFlags` are set.
+6. **`log` ignores date and file flags.** `Ldate`, `Ltime`, `Lshortfile`, and `Llongfile` never appear. `Output` ignores `calldepth`. Logs are the message only, including when the default `LstdFlags` are set.
 
 ## Behavioral inventory
 
@@ -45,16 +41,15 @@ Missing exported API: see the `net/http` and `net/http/httptest` lists below.
 
 ### os and os/exec
 
-Present: stdio files, `Args`, `Getenv`/`LookupEnv`/`Setenv`, `Getwd`, `Exit`, `ReadFile` (host contents), and failing stubs for `Open`, `OpenFile`, `Stat`, `Lstat`, `ReadDir`, `Readlink`, `Write`, `WriteFile`, `Remove`, `RemoveAll`.
+Present on Node: host file operations (`Open`, `Create`, `OpenFile`, `File.Read`/`Write`/`Seek`/`Stat`/`Close`/`ReadDir`, `Stat`, `Lstat`, `ReadDir`, `ReadFile`, `WriteFile`, `Mkdir`, `MkdirAll`, `Remove`, `RemoveAll`, `Rename`, `Getwd`, `Chdir`, `TempDir`, `MkdirTemp`, `CreateTemp`), `Stdin.Read`, and the environment (`Getenv`, `LookupEnv`, `Setenv`, `Unsetenv`, `Clearenv`, `Environ`). Errors are `*PathError` values that unwrap to `syscall.Errno`, so `errors.Is(err, ErrNotExist)` works.
+
+Browsers have no host filesystem. File operations return `ENOSYS`. `OpenFile("/dev/null")` still opens a discard sink. The browser environment starts empty; `Setenv` and the other mutators work on that store.
 
 Silent or incomplete:
 
-- `Open`, `Stat`, and directory APIs still report every real path as missing or unsupported. `ReadFile` is the exception and returns host bytes.
-- `File.Close` is a no-op.
-- `File.Readdir` / `Readdirnames` return `ENOSYS`.
-- `OpenFile("/dev/null")` succeeds and discards writes; other paths fail.
-- `Setenv` retains one key only.
-- `Getwd` goes to `syscall.Getwd`, which returns `ENOSYS`.
+- `syscall.Read` still returns `ENOSYS`. `os.Stdin.Read` is the stdin path.
+- Directory reads return the whole listing; a positive `n` on `File.Readdir` / `ReadDir` is ignored.
+- `Chmod`, `Chtimes`, `Symlink`, and `Link` are still missing.
 
 `os/exec` typechecks `Command` and then every `Run`/`Start`/`Output`/`CombinedOutput`/`LookPath` fails. `CommandContext` and `ExitError` are missing.
 
@@ -677,37 +672,14 @@ None.
 - `func NewTestServer`
 - `func NewUnstartedServer`
 
-### os missing 74 / upstream 119 / ours 46
+### os missing 45 / upstream 119 / ours 75
 
-74 missing:
+45 missing:
 
-- `const ModeAppend`
-- `const ModeCharDevice`
-- `const ModeDevice`
-- `const ModeDir`
-- `const ModeExclusive`
-- `const ModeIrregular`
-- `const ModeNamedPipe`
-- `const ModePerm`
-- `const ModeSetgid`
-- `const ModeSetuid`
-- `const ModeSocket`
-- `const ModeSticky`
-- `const ModeSymlink`
-- `const ModeTemporary`
-- `const ModeType`
-- `const O_SYNC`
-- `const SEEK_CUR`
-- `const SEEK_END`
-- `const SEEK_SET`
-- `func Chdir`
 - `func Chmod`
 - `func Chown`
 - `func Chtimes`
-- `func Clearenv`
 - `func CopyFS`
-- `func Create`
-- `func CreateTemp`
 - `func DirFS`
 - `func Executable`
 - `func Expand`
@@ -725,20 +697,14 @@ None.
 - `func IsTimeout`
 - `func Lchown`
 - `func Link`
-- `func Mkdir`
-- `func MkdirAll`
-- `func MkdirTemp`
 - `func NewSyscallError`
 - `func OpenInRoot`
 - `func OpenRoot`
 - `func Pipe`
-- `func Rename`
 - `func SameFile`
 - `func StartProcess`
 - `func Symlink`
-- `func TempDir`
 - `func Truncate`
-- `func Unsetenv`
 - `func UserCacheDir`
 - `func UserConfigDir`
 - `func UserHomeDir`
@@ -782,7 +748,7 @@ None.
 - `type SelectCase`
 - `type SelectDir`
 
-### runtime missing 21 / upstream 51 / ours 127
+### runtime missing 21 / upstream 51 / ours 153
 
 21 missing:
 
@@ -845,9 +811,9 @@ None.
 
 None.
 
-### syscall missing 288 / upstream 318 / ours 44
+### syscall missing 285 / upstream 318 / ours 49
 
-288 missing:
+285 missing:
 
 - `const AF_INET6`
 - `const AF_UNIX`
@@ -1066,7 +1032,6 @@ None.
 - `func Chdir`
 - `func Chmod`
 - `func Chown`
-- `func Clearenv`
 - `func CloseOnExec`
 - `func Connect`
 - `func Dup`
@@ -1105,7 +1070,6 @@ None.
 - `func SetNonblock`
 - `func SetReadDeadline`
 - `func SetWriteDeadline`
-- `func Setenv`
 - `func SetsockoptInt`
 - `func Shutdown`
 - `func Socket`
@@ -1119,7 +1083,6 @@ None.
 - `func Truncate`
 - `func Umask`
 - `func Unlink`
-- `func Unsetenv`
 - `func UtimesNano`
 - `func Wait4`
 - `type Conn`

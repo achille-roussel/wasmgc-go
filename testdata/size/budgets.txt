@@ -19,7 +19,10 @@ println	2048
 # stdlib20: NoteElemAddr / LookupSynthAddr for bug260 %p packing deltas use
 # slice tables + host refEq (not map[unsafe.Pointer]) so fmt hello does not
 # pull map hash runtime. Stay under prior ceilings.
-m8_fmt_hello	250000
+# os file I/O adds FileInfo types (fileStat, dirEntry) that the fmt
+# equality universe still registers, so hello and float grow by about
+# 1–1.5 KiB. Host FS fills stay out of stdout-only programs.
+m8_fmt_hello	251000
 m8_fmt_map	300000
-m8_fmt_float	301000
+m8_fmt_float	303000
 m8_fmt_quote	270000

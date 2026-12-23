@@ -2,10 +2,13 @@
 // Write on fd 1 and 2 via runtime.write (placeholder for std check).
 package syscall
 
-import "unsafe"
+import (
+	"runtime"
+	"unsafe"
+)
 
 const (
-	AF_INET  = 2
+	AF_INET     = 2
 	SOCK_STREAM = 1
 )
 
@@ -56,6 +59,8 @@ var (
 	EINTR   = Errno(0x4)
 	EISDIR  = Errno(0x15)
 	ENOTDIR = Errno(0x14)
+	EBADF   = Errno(0x9)
+	ESPIPE  = Errno(0x1d)
 )
 
 // writeHost copies p through the linear bridge and calls go.runtime.write.
@@ -79,11 +84,125 @@ func Open(path string, mode int, perm uint32) (fd int, err error) {
 
 func Close(fd int) error { return ENOSYS }
 
-func Getenv(key string) (value string, found bool) { return "", false }
+func Getenv(key string) (value string, found bool) {
+	return runtime.Getenv(key)
+}
 
-func Environ() []string { return nil }
+func Setenv(key, value string) error {
+	runtime.Setenv(key, value)
+	return nil
+}
 
-func Getwd() (string, error) { return "", ENOSYS }
+func Unsetenv(key string) error {
+	runtime.Unsetenv(key)
+	return nil
+}
+
+func Clearenv() { runtime.Clearenv() }
+
+func Environ() []string {
+	var raw []string
+	list, errno := runtime.HostEnvList()
+	if errno == 0 && list != "" {
+		start := 0
+		for i := 0; i <= len(list); i++ {
+			if i < len(list) && list[i] != '\n' {
+				continue
+			}
+			if i > start {
+				raw = append(raw, list[start:i])
+			}
+			start = i + 1
+		}
+	}
+	cleared := runtime.EnvCleared()
+	var out []string
+	if !cleared {
+		for i := 0; i < len(raw); i++ {
+			e := raw[i]
+			key := envKey(e)
+			if overlayHides(key) {
+				continue
+			}
+			if v, ok := overlayValue(key); ok {
+				out = append(out, key+"="+v)
+				continue
+			}
+			out = append(out, e)
+		}
+	}
+	n := runtime.EnvOverlayLen()
+	for i := 0; i < n; i++ {
+		key, val, set := runtime.EnvOverlay(i)
+		if !set {
+			continue
+		}
+		if envHas(out, key) {
+			continue
+		}
+		out = append(out, key+"="+val)
+	}
+	sortStrings(out)
+	return out
+}
+
+func envKey(e string) string {
+	for i := 0; i < len(e); i++ {
+		if e[i] == '=' {
+			return e[:i]
+		}
+	}
+	return e
+}
+
+func overlayHides(key string) bool {
+	n := runtime.EnvOverlayLen()
+	for i := 0; i < n; i++ {
+		k, _, set := runtime.EnvOverlay(i)
+		if k == key && !set {
+			return true
+		}
+	}
+	return false
+}
+
+func overlayValue(key string) (string, bool) {
+	n := runtime.EnvOverlayLen()
+	for i := 0; i < n; i++ {
+		k, v, set := runtime.EnvOverlay(i)
+		if k == key {
+			return v, set
+		}
+	}
+	return "", false
+}
+
+func envHas(env []string, key string) bool {
+	for i := 0; i < len(env); i++ {
+		if envKey(env[i]) == key {
+			return true
+		}
+	}
+	return false
+}
+
+func sortStrings(a []string) {
+	for i := 1; i < len(a); i++ {
+		j := i
+		for j > 0 && a[j] < a[j-1] {
+			a[j], a[j-1] = a[j-1], a[j]
+			j--
+		}
+	}
+}
+
+func Getwd() (string, error) {
+	dir, errno := runtime.HostGetwd()
+	if errno != 0 {
+		return "", Errno(errno)
+	}
+	return dir, nil
+}
 
 // Exit terminates the process. v1 panics with a marker the host may map to
 // process.exit; prefer returning from main when possible.
@@ -149,7 +268,7 @@ type Stat_t struct {
 
 func Stat(path string, st *Stat_t) error  { return ENOSYS }
 func Lstat(path string, st *Stat_t) error { return ENOSYS }
-func Fstat(fd int, st *Stat_t) error     { return ENOSYS }
+func Fstat(fd int, st *Stat_t) error      { return ENOSYS }
 
 func Fcntl(fd, cmd int, arg int) (int, error) { return 0, ENOSYS }
 

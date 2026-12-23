@@ -113,6 +113,69 @@ func goexitCalledFromLive(m *Module) bool {
 	if live["runtime.HostZoneYear"] {
 		mark("runtime.zoneDump")
 	}
+	if live["runtime.HostHasFS"] {
+		mark("runtime.fsHas")
+	}
+	if live["runtime.HostOpen"] {
+		mark("runtime.fsOpen")
+	}
+	if live["runtime.HostClose"] {
+		mark("runtime.fsClose")
+	}
+	if live["runtime.HostRead"] {
+		mark("runtime.fsRead")
+	}
+	if live["runtime.HostWrite"] {
+		mark("runtime.fsWrite")
+	}
+	if live["runtime.HostStat"] {
+		mark("runtime.fsStat")
+	}
+	if live["runtime.HostFstat"] {
+		mark("runtime.fsFstat")
+	}
+	if live["runtime.HostReadDir"] {
+		mark("runtime.fsReadDir")
+	}
+	if live["runtime.HostMkdir"] {
+		mark("runtime.fsMkdir")
+	}
+	if live["runtime.HostMkdirAll"] {
+		mark("runtime.fsMkdirAll")
+	}
+	if live["runtime.HostRemove"] {
+		mark("runtime.fsRemove")
+	}
+	if live["runtime.HostRemoveAll"] {
+		mark("runtime.fsRemoveAll")
+	}
+	if live["runtime.HostRename"] {
+		mark("runtime.fsRename")
+	}
+	if live["runtime.HostGetwd"] {
+		mark("runtime.fsGetwd")
+	}
+	if live["runtime.HostChdir"] {
+		mark("runtime.fsChdir")
+	}
+	if live["runtime.HostTempDir"] {
+		mark("runtime.fsTempDir")
+	}
+	if live["runtime.HostMkdtemp"] {
+		mark("runtime.fsMkdtemp")
+	}
+	if live["runtime.HostMktemp"] {
+		mark("runtime.fsMktemp")
+	}
+	if live["runtime.HostReadlink"] {
+		mark("runtime.fsReadlink")
+	}
+	if live["runtime.HostEnvList"] {
+		mark("runtime.envList")
+	}
+	if live["runtime.HostStdinRead"] {
+		mark("runtime.stdinReadHost")
+	}
 	if live["syscall.js.valueOfString"] {
 		mark("syscall.js.jsValue")
 	}
@@ -311,6 +374,69 @@ func PruneUnreachable(m *Module) {
 		}
 		if liveFn["runtime.HostZoneYear"] {
 			markFn("runtime.zoneDump")
+		}
+		if liveFn["runtime.HostHasFS"] {
+			markFn("runtime.fsHas")
+		}
+		if liveFn["runtime.HostOpen"] {
+			markFn("runtime.fsOpen")
+		}
+		if liveFn["runtime.HostClose"] {
+			markFn("runtime.fsClose")
+		}
+		if liveFn["runtime.HostRead"] {
+			markFn("runtime.fsRead")
+		}
+		if liveFn["runtime.HostWrite"] {
+			markFn("runtime.fsWrite")
+		}
+		if liveFn["runtime.HostStat"] {
+			markFn("runtime.fsStat")
+		}
+		if liveFn["runtime.HostFstat"] {
+			markFn("runtime.fsFstat")
+		}
+		if liveFn["runtime.HostReadDir"] {
+			markFn("runtime.fsReadDir")
+		}
+		if liveFn["runtime.HostMkdir"] {
+			markFn("runtime.fsMkdir")
+		}
+		if liveFn["runtime.HostMkdirAll"] {
+			markFn("runtime.fsMkdirAll")
+		}
+		if liveFn["runtime.HostRemove"] {
+			markFn("runtime.fsRemove")
+		}
+		if liveFn["runtime.HostRemoveAll"] {
+			markFn("runtime.fsRemoveAll")
+		}
+		if liveFn["runtime.HostRename"] {
+			markFn("runtime.fsRename")
+		}
+		if liveFn["runtime.HostGetwd"] {
+			markFn("runtime.fsGetwd")
+		}
+		if liveFn["runtime.HostChdir"] {
+			markFn("runtime.fsChdir")
+		}
+		if liveFn["runtime.HostTempDir"] {
+			markFn("runtime.fsTempDir")
+		}
+		if liveFn["runtime.HostMkdtemp"] {
+			markFn("runtime.fsMkdtemp")
+		}
+		if liveFn["runtime.HostMktemp"] {
+			markFn("runtime.fsMktemp")
+		}
+		if liveFn["runtime.HostReadlink"] {
+			markFn("runtime.fsReadlink")
+		}
+		if liveFn["runtime.HostEnvList"] {
+			markFn("runtime.envList")
+		}
+		if liveFn["runtime.HostStdinRead"] {
+			markFn("runtime.stdinReadHost")
 		}
 		// Codegen wraps goroutine entries and calls goexitDone after
 		// $go.goexit; that call is not in IR yet when DCE runs.

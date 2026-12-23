@@ -46,6 +46,8 @@ func scanArgCalls(mod *ir.Module) bool {
 		walkCalls(f.Body, func(name string) {
 			switch name {
 			case "runtime.GetArgc", "runtime.GetArg", "runtime.Getenv",
+				"runtime.Setenv", "runtime.Unsetenv", "runtime.Clearenv",
+				"runtime.EnvCleared", "runtime.EnvOverlayLen", "runtime.EnvOverlay",
 				"runtime.getArgc", "runtime.getArg", "runtime.getArgString",
 				"runtime.getEnv", "runtime.getEnvString",
 				"runtime.readFile", "runtime.HostReadFile",
