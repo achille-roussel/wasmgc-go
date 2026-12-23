@@ -44,7 +44,7 @@ var dynCacheInfo []*dynType
 
 func internDyn(d *dynType) *rtype {
 	for i, r := range dynCache {
-		if r != nil && dynCacheInfo[i] != nil && dynCacheInfo[i].str == d.str && dynCacheInfo[i].kind == d.kind {
+		if r != nil && dynTypeEqual(dynCacheInfo[i], d) {
 			return r
 		}
 	}
@@ -97,7 +97,7 @@ func fieldsMatch(t *rtype, fields []StructField) bool {
 	}
 	for i, f := range fields {
 		cf := t.Field(i)
-		if cf.Name != f.Name || cf.Anonymous != f.Anonymous || string(cf.Tag) != string(f.Tag) {
+		if cf.Name != f.Name || cf.PkgPath != f.PkgPath || cf.Anonymous != f.Anonymous || string(cf.Tag) != string(f.Tag) {
 			return false
 		}
 		if !typeEq(cf.Type, f.Type) {
@@ -319,6 +319,10 @@ func (v Value) dynStoreSlot(x Value) {
 	}
 	if !x.IsValid() {
 		p.slots[v.slot] = nil
+		return
+	}
+	if x.Kind() == Struct || x.Kind() == Array {
+		p.slots[v.slot] = cloneDynValue(x).Interface()
 		return
 	}
 	p.slots[v.slot] = x.Interface()
@@ -566,10 +570,27 @@ func dynSet(v Value, x Value) bool {
 		v.dynStoreSlot(x)
 		return true
 	}
+	if isDyn(v.typ) && (v.Kind() == Struct || v.Kind() == Array) {
+		// Copy into the destination container. New(T).Elem() keeps the
+		// original *dynVal in v.data; rewriting the pointer cell would
+		// leave Field/Index reading the old slots, and a shallow slot
+		// copy would alias nested structs and arrays with x.
+		dst := dynContainerOf(v)
+		src := dynContainerOf(x)
+		if dst != nil && src != nil {
+			copyDynAggregate(dst, src)
+			if v.baseTyp != nil && v.baseTyp.Kind() == Pointer && isDyn(v.baseTyp) && v.base != nil {
+				if p := (*dynPtr)(v.base); p != nil {
+					p.elem = dst
+				}
+			}
+		}
+		return true
+	}
 	if v.baseTyp != nil && v.baseTyp.Kind() == Pointer && isDyn(v.baseTyp) {
 		p := (*dynPtr)(v.base)
 		if p != nil {
-			if isDyn(v.typ) && (v.Kind() == Struct || v.Kind() == Array || v.Kind() == Slice) {
+			if isDyn(v.typ) && v.Kind() == Slice {
 				if dv := dynValOf(x); dv != nil {
 					p.elem = dv
 				} else {
@@ -581,32 +602,116 @@ func dynSet(v Value, x Value) bool {
 			return true
 		}
 	}
-	if isDyn(v.typ) {
-		if v.Kind() == Struct || v.Kind() == Array {
-			dst := dynValOf(v)
-			src := dynValOf(x)
-			if dst != nil && src != nil {
-				n := len(dst.slots)
-				if len(src.slots) < n {
-					n = len(src.slots)
-				}
-				for i := 0; i < n; i++ {
-					dst.slots[i] = src.slots[i]
-				}
-				if v.Kind() == Slice {
-					dst.n = src.n
-				}
-			}
+	if isDyn(v.typ) && v.Kind() == Slice {
+		if v.flag&flagField != 0 || v.flag&flagIndex != 0 {
+			v.dynStoreSlot(x)
 			return true
-		}
-		if v.Kind() == Slice {
-			if v.flag&flagField != 0 || v.flag&flagIndex != 0 {
-				v.dynStoreSlot(x)
-				return true
-			}
 		}
 	}
 	return false
+}
+
+// dynTypeEqual is the intern key. Printed type strings omit unexported
+// field PkgPath, so structs compare Name, PkgPath, Anonymous, Tag, and
+// exact field Type identity.
+func dynTypeEqual(a, b *dynType) bool {
+	if a == nil || b == nil || a.kind != b.kind {
+		return false
+	}
+	if a.kind == Struct {
+		if len(a.fields) != len(b.fields) {
+			return false
+		}
+		for i := range a.fields {
+			af, bf := a.fields[i], b.fields[i]
+			if af.Name != bf.Name || af.PkgPath != bf.PkgPath || af.Anonymous != bf.Anonymous || string(af.Tag) != string(bf.Tag) {
+				return false
+			}
+			if af.Type != bf.Type {
+				return false
+			}
+		}
+		return true
+	}
+	return a.str == b.str
+}
+
+func dynContainerOf(v Value) *dynVal {
+	if dv := dynValOf(v); dv != nil {
+		return dv
+	}
+	if v.baseTyp != nil && v.baseTyp.Kind() == Pointer && v.base != nil {
+		p := (*dynPtr)(v.base)
+		if p == nil || p.elem == nil {
+			return nil
+		}
+		if dv, ok := p.elem.(*dynVal); ok {
+			return dv
+		}
+		if b, ok := p.elem.(dynBox); ok {
+			return dynValOf(b.v)
+		}
+	}
+	return nil
+}
+
+func copyDynAggregate(dst, src *dynVal) {
+	if dst == nil || src == nil || dst == src {
+		return
+	}
+	n := len(dst.slots)
+	if len(src.slots) < n {
+		n = len(src.slots)
+	}
+	tmp := make([]any, n)
+	for i := 0; i < n; i++ {
+		tmp[i] = cloneDynAny(src.slots[i])
+	}
+	for i := 0; i < n; i++ {
+		dst.slots[i] = tmp[i]
+	}
+}
+
+func cloneDynAny(x any) any {
+	if x == nil {
+		return nil
+	}
+	if b, ok := x.(dynBox); ok {
+		return dynBox{t: b.t, v: cloneDynValue(b.v)}
+	}
+	if dv, ok := x.(*dynVal); ok {
+		return cloneDynVal(dv)
+	}
+	return x
+}
+
+func cloneDynValue(v Value) Value {
+	if !v.IsValid() {
+		return v
+	}
+	if v.Kind() != Struct && v.Kind() != Array {
+		return v
+	}
+	src := dynValOf(v)
+	if src == nil {
+		return v
+	}
+	cp := cloneDynVal(src)
+	if cp == nil {
+		return v
+	}
+	return Value{typ: cp.t, data: unsafe.Pointer(cp)}
+}
+
+func cloneDynVal(src *dynVal) *dynVal {
+	if src == nil {
+		return nil
+	}
+	dst := &dynVal{t: src.t, n: src.n, cap: src.cap, slots: make([]any, len(src.slots))}
+	for i, s := range src.slots {
+		dst.slots[i] = cloneDynAny(s)
+	}
+	return dst
 }
 
 func dynSetLen(v Value, n int) {

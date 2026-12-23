@@ -154,5 +154,57 @@ func main() {
 	outs := fn.Call([]reflect.Value{reflect.ValueOf(2), reflect.ValueOf(3)})
 	must(len(outs) == 1 && outs[0].Int() == 5, "makefunc call")
 
+	// Whole-value Set copies every slot and does not alias nested containers.
+	sc := reflect.New(nt).Elem()
+	sc.Set(nv)
+	must(sc.Field(0).Int() == 9, "struct set")
+	sc.Field(0).SetInt(1)
+	must(nv.Field(0).Int() == 9 && sc.Field(0).Int() == 1, "struct set alias")
+	acopy := reflect.New(dynArr).Elem()
+	acopy.Set(dav)
+	must(acopy.Index(1).Field(0).Int() == 9, "array set")
+	acopy.Index(1).Field(0).SetInt(2)
+	must(dav.Index(1).Field(0).Int() == 9 && acopy.Index(1).Field(0).Int() == 2, "array set alias")
+
+	outerT := reflect.StructOf([]reflect.StructField{{Name: "N", Type: nt}})
+	ov := reflect.New(outerT).Elem()
+	ov.Field(0).Set(nv)
+	oc := reflect.New(outerT).Elem()
+	oc.Set(ov)
+	must(oc.Field(0).Field(0).Int() == 9, "nested struct set")
+	oc.Field(0).Field(0).SetInt(4)
+	must(ov.Field(0).Field(0).Int() == 9 && oc.Field(0).Field(0).Int() == 4, "nested struct alias")
+
+	eqA := reflect.New(nt).Elem()
+	eqB := reflect.New(nt).Elem()
+	eqA.Field(0).SetInt(4)
+	eqB.Field(0).SetInt(4)
+	must(reflect.DeepEqual(eqA.Interface(), eqB.Interface()), "deepequal equal dyn struct")
+	eqB.Field(0).SetInt(5)
+	must(!reflect.DeepEqual(eqA.Interface(), eqB.Interface()), "deepequal different dyn struct")
+
+	// Unexported fields from different packages stay distinct types.
+	pa := reflect.StructOf([]reflect.StructField{{Name: "x", PkgPath: "example.com/a", Type: reflect.TypeOf(0)}})
+	pb := reflect.StructOf([]reflect.StructField{{Name: "x", PkgPath: "example.com/b", Type: reflect.TypeOf(0)}})
+	must(pa != pb, "pkgpath intern")
+	must(pa.Field(0).PkgPath == "example.com/a" && pb.Field(0).PkgPath == "example.com/b", "pkgpath field")
+	tagged := reflect.StructOf([]reflect.StructField{{Name: "x", PkgPath: "example.com/a", Type: reflect.TypeOf(0), Tag: `json:"x"`}})
+	must(tagged != pa, "tag intern")
+
+	// SetMapIndex with an invalid element deletes the key.
+	cm := reflect.ValueOf(map[string]int{"k": 1, "keep": 2})
+	cm.SetMapIndex(reflect.ValueOf("k"), reflect.Value{})
+	must(cm.Len() == 1 && !cm.MapIndex(reflect.ValueOf("k")).IsValid() && cm.MapIndex(reflect.ValueOf("keep")).Int() == 2, "compiled map delete")
+	dm.SetMapIndex(reflect.ValueOf("z"), reflect.Value{})
+	must(dm.Len() == 0 && !dm.MapIndex(reflect.ValueOf("z")).IsValid(), "dyn map delete")
+
+	// Compiled Slice shares backing storage with the original slice.
+	cs := []int{1, 2, 3, 4}
+	csv := reflect.ValueOf(cs)
+	csub := csv.Slice(1, 3)
+	must(csub.Len() == 2 && csub.Cap() == 3, "compiled slice bounds")
+	csub.Index(0).SetInt(9)
+	must(cs[1] == 9 && csub.Index(0).Int() == 9, "compiled slice share")
+
 	fmt.Println("ok")
 }

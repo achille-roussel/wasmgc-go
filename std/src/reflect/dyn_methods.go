@@ -759,6 +759,11 @@ func (v Value) slice3Dyn(i, j, k int) Value {
 	if isDyn(v.typ) || isDyn(asRtype(v.Type().Elem())) || isDyn(asRtype(st)) {
 		return dynSlice(v, st, i, j, k)
 	}
+	if v.typ != nil && v.typ.rt != nil {
+		if data := runtime.ReflectSlice3(v.typ.rt, v.dataWord(), i, j, k); data != nil || j == i {
+			return Value{typ: asRtype(st), data: data}
+		}
+	}
 	out := MakeSlice(st, j-i, k-i)
 	for n := 0; n < j-i; n++ {
 		out.Index(n).Set(v.Index(i + n))

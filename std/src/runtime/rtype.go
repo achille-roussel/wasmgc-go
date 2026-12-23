@@ -311,6 +311,15 @@ func ReflectMapAssign(data unsafe.Pointer, key, val any) {
 	mapAssign((*hmap)(data), key, val)
 }
 
+// ReflectMapDelete removes key from the map data word. A nil map is a no-op.
+func ReflectMapDelete(data unsafe.Pointer, key any) {
+	mapDelete((*hmap)(data), key)
+}
+
+// ReflectSlice3 returns s[i:j:k] sharing the backing array. t is the source
+// slice or array descriptor. Body-less: desc fills when Value.Slice is live.
+func ReflectSlice3(t *Rtype, data unsafe.Pointer, i, j, k int) unsafe.Pointer
+
 // ReflectMapAccess looks up key in the map data word.
 func ReflectMapAccess(data unsafe.Pointer, key any) (any, bool) {
 	if data == nil {

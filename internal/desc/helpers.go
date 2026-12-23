@@ -202,6 +202,7 @@ func (g *gen) fillReflectHelpers() error {
 	g.fillReflectImplements()
 	g.fillReflectNew()
 	g.fillReflectMakeSlice()
+	g.fillReflectSlice3()
 	g.fillReflectBytesFromArray()
 	g.fillReflectBytesFromSlice()
 	if err := g.fillReflectMethodHelpers(); err != nil {

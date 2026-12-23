@@ -1219,6 +1219,7 @@ func (v Value) OverflowComplex(x complex128) bool { return false }
 func (v Value) OverflowFloat(x float64) bool      { return false }
 func (v Value) OverflowInt(x int64) bool          { return false }
 func (v Value) OverflowUint(x uint64) bool        { return false }
+
 // Convert returns the value v converted to type t.
 // Panics if the conversion is not allowed. Enough for integer/unsigned
 // and same-type conversions used by GOROOT fixedbugs (issue19113).
@@ -1335,6 +1336,12 @@ func (v Value) Slice3(i, j, k int) Value {
 	st := SliceOf(v.Type().Elem())
 	if v.Kind() == Slice && v.IsNil() {
 		return Zero(st)
+	}
+	// Compiled slices and arrays share the backing array, matching gc.
+	if v.typ != nil && v.typ.rt != nil {
+		if data := runtime.ReflectSlice3(v.typ.rt, v.dataWord(), i, j, k); data != nil || j == i {
+			return Value{typ: asRtype(st), data: data}
+		}
 	}
 	out := MakeSlice(st, j-i, k-i)
 	for n := 0; n < j-i; n++ {
@@ -1481,7 +1488,7 @@ func (v Value) SetMapIndex(key, elem Value) {
 		panic("reflect: SetMapIndex of non-map type")
 	}
 	if !elem.IsValid() {
-		// delete — not required for json exit; no-op for now
+		runtime.ReflectMapDelete(v.dataWord(), mapIndexSnapshot(key))
 		return
 	}
 	runtime.ReflectMapAssign(v.dataWord(), mapIndexSnapshot(key), mapIndexSnapshot(elem))
@@ -1583,6 +1590,7 @@ func (v Value) Clear() {
 		runtime.ReflectMapClear(v.dataWord())
 	}
 }
+
 // IsZero reports whether v is the zero value for its type.
 // Panics if v is the zero Value (IsValid is false), matching upstream.
 func (v Value) IsZero() bool {
@@ -2478,9 +2486,9 @@ func (t *rtype) Comparable() bool {
 	}
 	return true
 }
-func (t *rtype) Size() uintptr     { return 0 }
-func (t *rtype) Align() int        { return 0 }
-func (t *rtype) FieldAlign() int   { return 0 }
+func (t *rtype) Size() uintptr   { return 0 }
+func (t *rtype) Align() int      { return 0 }
+func (t *rtype) FieldAlign() int { return 0 }
 func (t *rtype) NumMethod() int {
 	if t == nil || t.rt == nil {
 		return 0
