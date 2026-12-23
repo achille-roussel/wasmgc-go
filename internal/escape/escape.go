@@ -192,6 +192,13 @@ func markUses(e ir.Expr, addrs map[string]*addrInfo, escapeContext bool) {
 			for _, a := range e.Args {
 				markUses(a, addrs, true)
 			}
+		case ir.OpLiteral, ir.OpStructNew, ir.OpArrayNewFixed:
+			// Pointer fields copied into a composite literal must keep the
+			// OpAddr materialization (xp := &x; s := T{P: xp}). Treating the
+			// use as non-escaping drops xp=&x and leaves a null field.
+			for _, a := range e.Args {
+				markUses(a, addrs, true)
+			}
 		default:
 			for _, a := range e.Args {
 				markUses(a, addrs, escapeContext)

@@ -17,20 +17,20 @@ fixedbugs/issue19078.go — unsupported: unsafe
 fixedbugs/issue21221.go — unsupported: unsafe
 fixedbugs/issue24491a.go — unsupported: unsafe
 fixedbugs/issue24491b.go — unsupported: unsafe
-fixedbugs/issue27518b.go — SetFinalizer: path-sensitive defer/last-use stack maps out of scope for fake GC
+fixedbugs/issue27518b.go — by-design: SetFinalizer is a no-op under Wasm GC; fake GC cannot express path-sensitive defer/last-use stack maps the test requires
 fixedbugs/issue27695b.go — unsupported: unsafe
 fixedbugs/issue27695c.go — unsupported: unsafe
 fixedbugs/issue29362.go — unsupported: unsafe
 fixedbugs/issue29362b.go — unsupported: unsafe
 fixedbugs/issue30041.go — unsupported: unsafe
-fixedbugs/issue32477.go — SetFinalizer: path-sensitive defer/last-use stack maps out of scope for fake GC
+fixedbugs/issue32477.go — by-design: SetFinalizer is a no-op under Wasm GC; fake GC cannot express deferreturn vs entry live-map SEGV finalizer timing
 fixedbugs/issue34395.go — timeout/OOM: 100MiB static [N]byte data section
 fixedbugs/issue35027.go — unsupported: unsafe
 fixedbugs/issue35073a.go — unsupported: unsafe
 fixedbugs/issue40917.go — unsupported: unsafe
 fixedbugs/issue45045.go — unsupported: unsafe
 fixedbugs/issue4585.go — unsupported: unsafe (padding/blank-field hash via Pointer arithmetic)
-fixedbugs/issue46725.go — SetFinalizer: iface-held []*T element keep needs precise last-use roots (fake GC limit)
+fixedbugs/issue46725.go — by-design: SetFinalizer is a no-op under Wasm GC; iface-held []*T keep needs precise last-use roots the fake GC cannot provide
 fixedbugs/issue48536.go — unsupported: unsafe
 fixedbugs/issue52612.go — unsupported: unsafe
 fixedbugs/issue75365.go — unsupported: unsafe (StringHeader / uintptr view of string)
@@ -38,7 +38,7 @@ fixedbugs/issue80004.go — unsupported: unsafe
 fixedbugs/issue8004.go — unsupported: unsafe (SliceHeader via Pointer)
 heapsampling.go — timeout: heap sampling / MemProfile unavailable under host GC
 init1.go — output mismatch: MemStats / GC counters stay 0 under host GC
-maymorestack.go — needs -d=maymorestack hook (not implemented)
+maymorestack.go — by-design/N/A: needs gcflags -d=maymorestack hook and Go stack growth (morestack); Wasm GC has neither
 nilptr.go — unsupported: unsafe
 slicecap.go — unsupported: unsafe (uintptr of slice/string headers)
 strcopy.go — unsupported: unsafe (StringHeader Data compare)

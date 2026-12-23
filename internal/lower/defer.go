@@ -1193,10 +1193,32 @@ func (fl *funcLower) applyDeferPass(body *ir.Seq) (*ir.Seq, error) {
 		}
 		kept = append(kept, s)
 	}
+	// Cell materialization reads the plain local. Leading peel stops at the first
+	// non-peelable zero (e.g. struct value init), leaving later string zeros in
+	// the try body while cells are hoisted above them — invalid Wasm for
+	// non-defaultable locals (WithTimeout+JSPI). Pull peelable zeros of those
+	// cell origs out with the cells.
+	needed := cellAllocOrigs(hoisted)
+	var earlyZeros []ir.Stmt
+	if len(needed) > 0 {
+		var newKept []ir.Stmt
+		for _, s := range kept {
+			as, ok := s.(*ir.Assign)
+			if ok && len(as.Lhs) == 1 && as.Lhs[0].Var != nil && needed[as.Lhs[0].Var] &&
+				isDeferZeroInit(as.Rhs) {
+				earlyZeros = append(earlyZeros, s)
+				delete(needed, as.Lhs[0].Var)
+				continue
+			}
+			newKept = append(newKept, s)
+		}
+		kept = newKept
+	}
 	body = &ir.Seq{Stmts: kept, Pos: body.Pos}
 
 	// Initialize defers = null at entry. defersVar is VarDef'd via extraLocals.
-	init := append(peeled, hoisted...)
+	init := append(peeled, earlyZeros...)
+	init = append(init, hoisted...)
 	init = append(init, fl.assignVar(fl.defersVar, &ir.Instr{Op: ir.OpRefNull, Type: &ir.Ref{Null: true, Named: deferTypeName}}))
 	if fl.needsRecoverPrologue {
 		init = append(init, fl.recoverPrologue()...)
@@ -1434,6 +1456,48 @@ func isCellAllocAssign(as *ir.Assign) bool {
 	}
 	r, ok := in.Type.(*ir.Ref)
 	return ok && strings.HasPrefix(r.Named, "$go.cell.")
+}
+
+// cellAllocOrigs collects plain locals used as the sole arg of hoisted
+// $go.cell.* struct.new (the value spilled into the cell).
+func cellAllocOrigs(hoisted []ir.Stmt) map[*ir.Var]bool {
+	needed := map[*ir.Var]bool{}
+	for _, s := range hoisted {
+		as, ok := s.(*ir.Assign)
+		if !ok {
+			continue
+		}
+		in, ok := as.Rhs.(*ir.Instr)
+		if !ok || in.Op != ir.OpStructNew || len(in.Args) != 1 {
+			continue
+		}
+		n, ok := in.Args[0].(*ir.Name)
+		if !ok || n.Var == nil {
+			continue
+		}
+		needed[n.Var] = true
+	}
+	return needed
+}
+
+// isDeferZeroInit reports a peelable assign that is the Go zero value — safe
+// to hoist before cell materialization. Non-empty string lits are peelable for
+// the leading-init peel but must not be moved (they are real assignments).
+func isDeferZeroInit(rhs ir.Expr) bool {
+	if !isDeferPeelableInit(rhs) {
+		return false
+	}
+	switch e := rhs.(type) {
+	case *ir.Instr:
+		if e.Op == ir.OpStringLit {
+			return e.Str == ""
+		}
+	case *ir.Const:
+		if e.Op == ir.OpStringLit {
+			return e.Str == ""
+		}
+	}
+	return true
 }
 
 func isDeferPeelableInit(rhs ir.Expr) bool {

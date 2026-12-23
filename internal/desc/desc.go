@@ -1437,6 +1437,36 @@ func (g *gen) typeGlobalStub(tr *typeRec) *ir.Global {
 }
 
 // discoverExtraDeps registers type keys that extras will need, without emitting.
+// needClosedConstructors registers *T, []T, and map[T]struct{} for t when
+// comparable — the same one-step closeUniverse constructors, but for a single
+// type discovered after the initial closeUniverse pass.
+func (g *gen) needClosedConstructors(t types.Type) {
+	if t == nil {
+		return
+	}
+	ptr := types.NewPointer(t)
+	pk := TypeKey(ptr)
+	g.needTypeKey(pk)
+	if tr := g.types[pk]; tr != nil && tr.goType == nil {
+		tr.goType = ptr
+	}
+	sl := types.NewSlice(t)
+	sk := TypeKey(sl)
+	g.needTypeKey(sk)
+	if tr := g.types[sk]; tr != nil && tr.goType == nil {
+		tr.goType = sl
+	}
+	if types.Comparable(t) {
+		empty := types.NewStruct(nil, nil)
+		m := types.NewMap(t, empty)
+		mk := TypeKey(m)
+		g.needTypeKey(mk)
+		if tr := g.types[mk]; tr != nil && tr.goType == nil {
+			tr.goType = m
+		}
+	}
+}
+
 func (g *gen) discoverExtraDeps(tr *typeRec) {
 	if tr.goType == nil {
 		return
@@ -1462,6 +1492,13 @@ func (g *gen) discoverExtraDeps(tr *typeRec) {
 			g.needTypeKey(ek)
 			if t := g.types[ek]; t != nil && t.goType == nil {
 				t.goType = et
+			}
+			// Array elems often miss the one-shot closeUniverse pass (they gain
+			// goType only here). Ensure SliceOf(elem)/PointerTo(elem) exist so
+			// reflect.Value.Slice on [N][M]T does not fall back to an empty dyn
+			// container. Do not re-run full closeUniverse — that would nest *T forever.
+			if tr.kind == KindArray && et != nil {
+				g.needClosedConstructors(et)
 			}
 		}
 	case KindMap:
