@@ -387,13 +387,9 @@ func (g *gen) fillReflectTypeName() {
 	if g.mod.LookupFunc(name) == nil || !emptyBody(g.mod.LookupFunc(name)) {
 		return
 	}
-	typeTy := &ir.Ref{Null: true, Named: "$go.type"}
-	strTy := &ir.Ref{Named: "$go.string"}
-	t := &ir.Var{Name: "t", Typ: typeTy}
-	id := &ir.Var{Name: "id", Typ: ir.TypeI32}
-
-	// Descriptor .name is always null (global init cannot embed string data).
-	// Dispatch on type id → String()-style name so %T / unhashable panics work.
+	// Descriptor .name stays null (array.new_data is illegal in global
+	// const exprs). Pack id→name records into one data blob and scan it
+	// so hello does not pay a per-type if-chain (~8 KiB of wasm).
 	type idName struct {
 		id   int32
 		name string
@@ -403,14 +399,11 @@ func (g *gen) fillReflectTypeName() {
 		if tr == nil || !tr.descOK || tr.id < 0 {
 			continue
 		}
-		// Named pkg.Type display names for fmt %#v / reflect.Type.String and
-		// unhashable map-key panics (recover2). Also func types for
-		// TypeOf(fn).String() (issue48645a: "func(func(int) bool)").
 		n := typeDisplayName(tr)
 		if n == "" {
 			continue
 		}
-		// Include named types, funcs, and chans (fmt %#v "(chan int)(0x…)").
+		// Named pkg.Type, funcs, and chans (fmt %#v / Type.String / recover2).
 		if !namedDisplay(n) && !strings.HasPrefix(n, "func(") && n != "func()" &&
 			!strings.HasPrefix(n, "chan ") && n != "chan" && !strings.HasPrefix(n, "<-chan ") && !strings.HasPrefix(n, "chan<- ") {
 			continue
@@ -424,22 +417,85 @@ func (g *gen) fillReflectTypeName() {
 			}
 		}
 	}
-	cases := make([]ir.Stmt, 0, len(entries)+1)
-	for _, e := range entries {
-		e := e
-		cases = append(cases, &ir.If{
-			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
-				&ir.Name{Raw: "id", Var: id},
-				&ir.Const{Op: ir.OpI32Const, I64: int64(e.id)},
-			}},
-			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{g.stringConstExpr(e.name)}}}},
-			Else: &ir.Seq{},
-		})
+	packed := make([]idNameRec, len(entries))
+	for i, e := range entries {
+		packed[i] = idNameRec{id: e.id, name: e.name}
 	}
-	cases = append(cases, &ir.Return{Results: []ir.Expr{g.stringConstExpr("")}})
+	g.installTypeNameTable(packed)
+	g.emitTypeNameLoad32()
+
+	typeTy := &ir.Ref{Null: true, Named: "$go.type"}
+	strTy := &ir.Ref{Named: "$go.string"}
+	bytesTy := &ir.Ref{Named: "$go.bytes"}
+	t := &ir.Var{Name: "t", Typ: typeTy}
+	id := &ir.Var{Name: "id", Typ: ir.TypeI32}
+	blob := &ir.Var{Name: "blob", Typ: bytesTy}
+	off := &ir.Var{Name: "off", Typ: ir.TypeI32}
+	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
+	rid := &ir.Var{Name: "rid", Typ: ir.TypeI32}
+	rlen := &ir.Var{Name: "rlen", Typ: ir.TypeI32}
+
+	load := func(at ir.Expr) ir.Expr {
+		return &ir.Instr{Op: ir.OpCall, Func: typeNameLoad32, Args: []ir.Expr{
+			&ir.Name{Raw: "blob", Var: blob},
+			at,
+		}}
+	}
+
+	loopBody := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.Br{Label: "$tn.break", Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{
+			&ir.Name{Raw: "i", Var: idx},
+			&ir.Name{Raw: "n", Var: n},
+		}}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "rid", Var: rid}}, Rhs: load(&ir.Name{Raw: "off", Var: off})},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "rlen", Var: rlen}}, Rhs: load(&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+			&ir.Name{Raw: "off", Var: off},
+			&ir.Const{Op: ir.OpI32Const, I64: 4},
+		}})},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+				&ir.Name{Raw: "rid", Var: rid},
+				&ir.Name{Raw: "id", Var: id},
+			}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+				&ir.Instr{
+					Op:   ir.OpStructNew,
+					Type: strTy,
+					Args: []ir.Expr{
+						&ir.Name{Raw: "blob", Var: blob},
+						&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+							&ir.Name{Raw: "off", Var: off},
+							&ir.Const{Op: ir.OpI32Const, I64: 8},
+						}},
+						&ir.Name{Raw: "rlen", Var: rlen},
+					},
+				},
+			}}}},
+			Else: &ir.Seq{},
+		},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "off", Var: off}}, Rhs: &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+			&ir.Name{Raw: "off", Var: off},
+			&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+				&ir.Const{Op: ir.OpI32Const, I64: 8},
+				&ir.Name{Raw: "rlen", Var: rlen},
+			}},
+		}}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "i", Var: idx}}, Rhs: &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+			&ir.Name{Raw: "i", Var: idx},
+			&ir.Const{Op: ir.OpI32Const, I64: 1},
+		}}},
+		&ir.Br{Label: "$tn.loop"},
+	}}
 
 	body := &ir.Seq{Stmts: []ir.Stmt{
 		&ir.VarDef{Var: id},
+		&ir.VarDef{Var: blob},
+		&ir.VarDef{Var: off},
+		&ir.VarDef{Var: idx},
+		&ir.VarDef{Var: n},
+		&ir.VarDef{Var: rid},
+		&ir.VarDef{Var: rlen},
 		&ir.If{
 			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}}},
 			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}}}},
@@ -448,7 +504,16 @@ func (g *gen) fillReflectTypeName() {
 					Op: ir.OpStructGet, Type: &ir.Ref{Named: "$go.type"}, Field: "id",
 					Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}},
 				}},
-				&ir.Seq{Stmts: cases},
+				&ir.Assign{Lhs: []ir.Dest{{Name: "blob", Var: blob}}, Rhs: &ir.Instr{
+					Op: ir.OpArrayNewData, Type: bytesTy, Data: typeNameTable,
+				}},
+				&ir.Assign{Lhs: []ir.Dest{{Name: "n", Var: n}}, Rhs: load(&ir.Const{Op: ir.OpI32Const, I64: 0})},
+				&ir.Assign{Lhs: []ir.Dest{{Name: "off", Var: off}}, Rhs: &ir.Const{Op: ir.OpI32Const, I64: 4}},
+				&ir.Assign{Lhs: []ir.Dest{{Name: "i", Var: idx}}, Rhs: &ir.Const{Op: ir.OpI32Const, I64: 0}},
+				&ir.Block{Name: "$tn.break", Body: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.Loop{Name: "$tn.loop", Body: loopBody},
+				}}},
+				&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}},
 			}},
 		},
 		&ir.Unreachable{},
@@ -1954,40 +2019,93 @@ func (g *gen) fillReflectImplements() {
 		}
 	}
 
-	checks := make([]ir.Stmt, 0, len(pairs)+len(emptyUIDs)+1)
-	// Empty interface: NumMethod()==0 → true for every non-nil t.
-	for _, eid := range emptyUIDs {
-		eid := eid
-		checks = append(checks, &ir.If{
+	packed := make([]implPair, len(pairs))
+	for i, p := range pairs {
+		packed[i] = implPair{tid: p.tid, uid: p.uid}
+	}
+	g.installImplementsTable(emptyUIDs, packed)
+	g.emitTypeNameLoad32()
+
+	bytesTy := &ir.Ref{Named: "$go.bytes"}
+	blob := &ir.Var{Name: "blob", Typ: bytesTy}
+	off := &ir.Var{Name: "off", Typ: ir.TypeI32}
+	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
+	nEmpty := &ir.Var{Name: "nEmpty", Typ: ir.TypeI32}
+	rid := &ir.Var{Name: "rid", Typ: ir.TypeI32}
+	ruid := &ir.Var{Name: "ruid", Typ: ir.TypeI32}
+
+	load := func(at ir.Expr) ir.Expr {
+		return &ir.Instr{Op: ir.OpCall, Func: typeNameLoad32, Args: []ir.Expr{
+			&ir.Name{Raw: "blob", Var: blob},
+			at,
+		}}
+	}
+
+	emptyLoop := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.Br{Label: "$im.empty.break", Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{
+			&ir.Name{Raw: "i", Var: idx},
+			&ir.Name{Raw: "nEmpty", Var: nEmpty},
+		}}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "rid", Var: rid}}, Rhs: load(&ir.Name{Raw: "off", Var: off})},
+		&ir.If{
 			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+				&ir.Name{Raw: "rid", Var: rid},
 				&ir.Name{Raw: "uid", Var: uid},
-				&ir.Const{Op: ir.OpI32Const, I64: int64(eid)},
 			}},
 			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{trueC}}}},
 			Else: &ir.Seq{},
-		})
-	}
-	for _, p := range pairs {
-		p := p
-		checks = append(checks, &ir.If{
+		},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "off", Var: off}}, Rhs: &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+			&ir.Name{Raw: "off", Var: off},
+			&ir.Const{Op: ir.OpI32Const, I64: 4},
+		}}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "i", Var: idx}}, Rhs: &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+			&ir.Name{Raw: "i", Var: idx},
+			&ir.Const{Op: ir.OpI32Const, I64: 1},
+		}}},
+		&ir.Br{Label: "$im.empty.loop"},
+	}}
+	pairLoop := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.Br{Label: "$im.pair.break", Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{
+			&ir.Name{Raw: "i", Var: idx},
+			&ir.Name{Raw: "n", Var: n},
+		}}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "rid", Var: rid}}, Rhs: load(&ir.Name{Raw: "off", Var: off})},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "ruid", Var: ruid}}, Rhs: load(&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+			&ir.Name{Raw: "off", Var: off},
+			&ir.Const{Op: ir.OpI32Const, I64: 4},
+		}})},
+		&ir.If{
 			Cond: &ir.Instr{Op: ir.OpI32And, Args: []ir.Expr{
 				&ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+					&ir.Name{Raw: "rid", Var: rid},
 					&ir.Name{Raw: "tid", Var: tid},
-					&ir.Const{Op: ir.OpI32Const, I64: int64(p.tid)},
 				}},
 				&ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+					&ir.Name{Raw: "ruid", Var: ruid},
 					&ir.Name{Raw: "uid", Var: uid},
-					&ir.Const{Op: ir.OpI32Const, I64: int64(p.uid)},
 				}},
 			}},
 			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{trueC}}}},
 			Else: &ir.Seq{},
-		})
-	}
-	checks = append(checks, &ir.Return{Results: []ir.Expr{falseC}})
+		},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "off", Var: off}}, Rhs: &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+			&ir.Name{Raw: "off", Var: off},
+			&ir.Const{Op: ir.OpI32Const, I64: 8},
+		}}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "i", Var: idx}}, Rhs: &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+			&ir.Name{Raw: "i", Var: idx},
+			&ir.Const{Op: ir.OpI32Const, I64: 1},
+		}}},
+		&ir.Br{Label: "$im.pair.loop"},
+	}}
 
 	body := &ir.Seq{Stmts: []ir.Stmt{
 		&ir.VarDef{Var: tid}, &ir.VarDef{Var: uid},
+		&ir.VarDef{Var: blob}, &ir.VarDef{Var: off},
+		&ir.VarDef{Var: idx}, &ir.VarDef{Var: n},
+		&ir.VarDef{Var: nEmpty}, &ir.VarDef{Var: rid}, &ir.VarDef{Var: ruid},
 		&ir.If{
 			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}}},
 			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{falseC}}}},
@@ -2004,7 +2122,21 @@ func (g *gen) fillReflectImplements() {
 							Op: ir.OpStructGet, Type: &ir.Ref{Named: "$go.type"}, Field: "id",
 							Args: []ir.Expr{&ir.Name{Raw: "u", Var: u}},
 						}},
-						&ir.Seq{Stmts: checks},
+						&ir.Assign{Lhs: []ir.Dest{{Name: "blob", Var: blob}}, Rhs: &ir.Instr{
+							Op: ir.OpArrayNewData, Type: bytesTy, Data: implementsTable,
+						}},
+						&ir.Assign{Lhs: []ir.Dest{{Name: "n", Var: n}}, Rhs: load(&ir.Const{Op: ir.OpI32Const, I64: 0})},
+						&ir.Assign{Lhs: []ir.Dest{{Name: "nEmpty", Var: nEmpty}}, Rhs: load(&ir.Const{Op: ir.OpI32Const, I64: 4})},
+						&ir.Assign{Lhs: []ir.Dest{{Name: "off", Var: off}}, Rhs: &ir.Const{Op: ir.OpI32Const, I64: 8}},
+						&ir.Assign{Lhs: []ir.Dest{{Name: "i", Var: idx}}, Rhs: &ir.Const{Op: ir.OpI32Const, I64: 0}},
+						&ir.Block{Name: "$im.empty.break", Body: &ir.Seq{Stmts: []ir.Stmt{
+							&ir.Loop{Name: "$im.empty.loop", Body: emptyLoop},
+						}}},
+						&ir.Assign{Lhs: []ir.Dest{{Name: "i", Var: idx}}, Rhs: &ir.Const{Op: ir.OpI32Const, I64: 0}},
+						&ir.Block{Name: "$im.pair.break", Body: &ir.Seq{Stmts: []ir.Stmt{
+							&ir.Loop{Name: "$im.pair.loop", Body: pairLoop},
+						}}},
+						&ir.Return{Results: []ir.Expr{falseC}},
 					}},
 				},
 			}},

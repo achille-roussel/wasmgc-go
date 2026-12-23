@@ -257,13 +257,35 @@ func stripGoexitStmt(s Stmt) Stmt {
 // would keep. Used by PruneDeadFmtTypeCases so dead Scan/time itabs do not
 // count as boxed, while Stringer methods kept only via itab RefFunc still do.
 func liveAnyItabGlobals(m *Module) map[string]bool {
-	_, liveGl := reachableFromExports(m)
+	_, liveGl := reachableWalk(m, fmtSwitchFuncs)
 	out := map[string]bool{}
 	const p = "$go.itab.any.@."
 	for name := range liveGl {
 		if strings.HasPrefix(name, p) {
 			out[name] = true
 		}
+	}
+	return out
+}
+
+// liveItabTypeKeys returns concrete type keys from every live itab loaded
+// outside fmt type-switch compares. Passing an interface to ...any keeps the
+// original itab (Println(fmt.Errorf(...)) stays an error itab; Printf("%v",
+// reflect.TypeOf(0)) stays a reflect.Type itab). Those concretes must count
+// as boxed so handleMethods keeps Stringer/error/Formatter assert arms.
+func liveItabTypeKeys(m *Module) map[string]bool {
+	_, liveGl := reachableWalk(m, fmtSwitchFuncs)
+	out := map[string]bool{}
+	for name := range liveGl {
+		if !strings.HasPrefix(name, "$go.itab.") {
+			continue
+		}
+		rest := strings.TrimPrefix(name, "$go.itab.")
+		i := strings.Index(rest, ".@.")
+		if i < 0 {
+			continue
+		}
+		out[rest[i+3:]] = true
 	}
 	return out
 }
@@ -313,6 +335,20 @@ func PruneUnreachable(m *Module) {
 }
 
 func reachableFromExports(m *Module) (liveFn, liveGl map[string]bool) {
+	return reachableWalk(m, nil)
+}
+
+// fmtSwitchFuncs are fmt printers whose type-switch arms global.get itabs
+// only to compare dynamic types. Counting those loads as liveness kept
+// every error/Stringer itab — and strconv.Quote via ParseError.Error —
+// alive in fmt.Println("hello").
+var fmtSwitchFuncs = map[string]bool{
+	"fmt.(*pp).printArg":      true,
+	"fmt.(*pp).handleMethods": true,
+	"fmt.(*pp).printValue":    true,
+}
+
+func reachableWalk(m *Module, skipItabFrom map[string]bool) (liveFn, liveGl map[string]bool) {
 	liveFn = map[string]bool{}
 	liveGl = map[string]bool{}
 	if m == nil || len(m.Funcs) == 0 {
@@ -373,7 +409,16 @@ func reachableFromExports(m *Module) (liveFn, liveGl map[string]bool) {
 			if f == nil || f.Body == nil {
 				continue
 			}
-			collectRefsRegion(f.Body, markFn, markGl)
+			markG := markGl
+			if skipItabFrom[name] {
+				markG = func(g string) {
+					if strings.HasPrefix(g, "$go.itab.") {
+						return
+					}
+					markGl(g)
+				}
+			}
+			collectRefsRegion(f.Body, markFn, markG)
 		}
 		for len(glQ) > 0 {
 			name := glQ[0]

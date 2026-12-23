@@ -765,6 +765,15 @@ func TestM8FmtStructE2E(t *testing.T) {
 	runM8(t, "m8_fmt_struct", "{3}\n", 0)
 }
 
+// TestFmtErrorPrintlnE2E: Println(fmt.Errorf(...)) must call Error, not print
+// the wrapError struct. The error iface is boxed as-is into []any.
+func TestFmtErrorPrintlnE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_error_println")
+}
+
 // TestFmtComplexNestedE2E: complex fields/elems must keep fmtComplex after
 // Interface kind-arm prune (printValue Kind 15/16 + printArg type arms).
 func TestFmtComplexNestedE2E(t *testing.T) {
@@ -772,6 +781,24 @@ func TestFmtComplexNestedE2E(t *testing.T) {
 		t.Fatal("expected real lowerer")
 	}
 	runM8Host(t, "fmt_complex_nested")
+}
+
+// TestFmtReflectTypeE2E: passing reflect.Type to fmt keeps the Type itab
+// (not an any-itab). handleMethods must still call String.
+func TestFmtReflectTypeE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_reflect_type")
+}
+
+// TestFmtArrayFormatterE2E: array elements reach Formatter through
+// printValue/Interface without a static box of the element type.
+func TestFmtArrayFormatterE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_array_formatter")
 }
 
 // TestReflectImplementsIfaceE2E: iface→iface and Implements(any) must stay
