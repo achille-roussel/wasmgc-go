@@ -202,49 +202,48 @@ func (g *gen) bodyGetEnvString() wasm.Code {
 	return wasm.CodeFrom(locals, enc)
 }
 
-// HostZoneDump(name): copy the zone name into linear memory, query/copy via
-// zoneDump, and build a Go string. Empty name means the host local zone.
-// Returns (string, i32 bool). Same linear-memory ABI as getEnvString.
+// HostZoneYear(name, year): copy the zone name into linear memory, query/copy
+// via zoneDump(name, year, ...), and build a Go string. Empty name means the
+// host local zone. Returns (string, i32 bool).
 //
-// Params: 0=key. Locals: 1=data, 2=off, 3=keyLen, 4=i, 5=n, 6=j, 7=arr
-func (g *gen) bodyHostZoneDump() wasm.Code {
+// Params: 0=name, 1=year. Locals: 2=data, 3=off, 4=nameLen, 5=i, 6=n, 7=j, 8=arr
+func (g *gen) bodyHostZoneYear() wasm.Code {
 	strIdx := g.types.ByName["$go.string"]
 	bytesIdx := g.types.ByName["$go.bytes"]
-	getEnv := g.funcs["runtime.zoneDump"]
+	zoneDump := g.funcs["runtime.zoneDump"]
 	enc := wasm.NewEncoder()
 
 	const (
-		locKey    = 0
-		locData   = 1
-		locOff    = 2
-		locKeyLen = 3
-		locI      = 4
-		locN      = 5
-		locJ      = 6
-		locArr    = 7
+		locName    = 0
+		locYear    = 1
+		locData    = 2
+		locOff     = 3
+		locNameLen = 4
+		locI       = 5
+		locN       = 6
+		locJ       = 7
+		locArr     = 8
 	)
 
 	strRef := wasm.Ref(wasm.TypeIndexHeap(strIdx))
 	bytesRef := wasm.Ref(wasm.TypeIndexHeap(bytesIdx))
 
-	// data/off/len from key string
-	enc.LocalGet(locKey)
+	enc.LocalGet(locName)
 	enc.StructGet(strIdx, 0)
 	enc.LocalSet(locData)
-	enc.LocalGet(locKey)
+	enc.LocalGet(locName)
 	enc.StructGet(strIdx, 1)
 	enc.LocalSet(locOff)
-	enc.LocalGet(locKey)
+	enc.LocalGet(locName)
 	enc.StructGet(strIdx, 2)
-	enc.LocalSet(locKeyLen)
+	enc.LocalSet(locNameLen)
 
-	// Grow memory for key
 	enc.Block(wasm.BlockEmpty())
 	enc.Loop(wasm.BlockEmpty())
 	enc.MemorySize()
 	enc.I32Const(65536)
 	enc.I32Mul()
-	enc.LocalGet(locKeyLen)
+	enc.LocalGet(locNameLen)
 	enc.I32GeU()
 	enc.BrIf(1)
 	enc.I32Const(1)
@@ -254,13 +253,12 @@ func (g *gen) bodyHostZoneDump() wasm.Code {
 	enc.End()
 	enc.End()
 
-	// Copy key bytes to linear memory at 0
 	enc.I32Const(0)
 	enc.LocalSet(locI)
 	enc.Block(wasm.BlockEmpty())
 	enc.Loop(wasm.BlockEmpty())
 	enc.LocalGet(locI)
-	enc.LocalGet(locKeyLen)
+	enc.LocalGet(locNameLen)
 	enc.I32GeU()
 	enc.BrIf(1)
 	enc.LocalGet(locI)
@@ -278,15 +276,15 @@ func (g *gen) bodyHostZoneDump() wasm.Code {
 	enc.End()
 	enc.End()
 
-	// n = zoneDump(0, keyLen, 0, 0) — length query
+	// n = zoneDump(0, nameLen, year, 0, 0)
 	enc.I32Const(0)
-	enc.LocalGet(locKeyLen)
+	enc.LocalGet(locNameLen)
+	enc.LocalGet(locYear)
 	enc.I32Const(0)
 	enc.I32Const(0)
-	enc.Call(getEnv)
+	enc.Call(zoneDump)
 	enc.LocalSet(locN)
 
-	// n < 0 → ("", false)
 	enc.LocalGet(locN)
 	enc.I32Const(0)
 	enc.I32LtS()
@@ -300,7 +298,6 @@ func (g *gen) bodyHostZoneDump() wasm.Code {
 	enc.Return()
 	enc.End()
 
-	// n == 0 → ("", true) — present empty value
 	enc.LocalGet(locN)
 	enc.I32Eqz()
 	enc.If(wasm.BlockEmpty())
@@ -313,7 +310,6 @@ func (g *gen) bodyHostZoneDump() wasm.Code {
 	enc.Return()
 	enc.End()
 
-	// Grow for value (overwrite key buffer at 0)
 	enc.Block(wasm.BlockEmpty())
 	enc.Loop(wasm.BlockEmpty())
 	enc.MemorySize()
@@ -329,13 +325,12 @@ func (g *gen) bodyHostZoneDump() wasm.Code {
 	enc.End()
 	enc.End()
 
-	// Re-copy key then write value at 0 (key still needed for lookup)
 	enc.I32Const(0)
 	enc.LocalSet(locI)
 	enc.Block(wasm.BlockEmpty())
 	enc.Loop(wasm.BlockEmpty())
 	enc.LocalGet(locI)
-	enc.LocalGet(locKeyLen)
+	enc.LocalGet(locNameLen)
 	enc.I32GeU()
 	enc.BrIf(1)
 	enc.LocalGet(locI)
@@ -353,12 +348,13 @@ func (g *gen) bodyHostZoneDump() wasm.Code {
 	enc.End()
 	enc.End()
 
-	// zoneDump(0, keyLen, 0, n) — value overwrites key buffer
+	// zoneDump(0, nameLen, year, 0, n)
 	enc.I32Const(0)
-	enc.LocalGet(locKeyLen)
+	enc.LocalGet(locNameLen)
+	enc.LocalGet(locYear)
 	enc.I32Const(0)
 	enc.LocalGet(locN)
-	enc.Call(getEnv)
+	enc.Call(zoneDump)
 	enc.Drop()
 
 	enc.LocalGet(locN)
@@ -394,7 +390,7 @@ func (g *gen) bodyHostZoneDump() wasm.Code {
 
 	locals := []wasm.Local{
 		{Count: 1, Type: bytesRef},   // data
-		{Count: 5, Type: wasm.I32()}, // off, keyLen, i, n, j
+		{Count: 5, Type: wasm.I32()}, // off, nameLen, i, n, j
 		{Count: 1, Type: bytesRef},   // arr
 	}
 	_ = strRef

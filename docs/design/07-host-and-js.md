@@ -57,7 +57,7 @@ All of them are in the module `go`. Names are stable. Types are Wasm types; `i32
 | `runtime.clearTimer` | no | `(id i32)` | clear that timeout. |
 | `runtime.getArgc` / `getArg` / `getEnv` | no | linear-memory copies | `os.Args` and `os.Environ`. The browser uses `globalThis.goArgs` and an empty environment unless the page passes `programArgs` or `env`. |
 | `runtime.readFile` | no | `(pathPtr i32, pathLen i32, outPtr i32, max i32) -> i32` | Node reads the host file. The browser returns -1. `max=0` queries the length. |
-| `runtime.zoneDump` | no | `(namePtr i32, nameLen i32, outPtr i32, max i32) -> i32` | Transition table from `Intl` for a zone name, or for the local zone when the name is empty. Used when zone files and `time/tzdata` are absent. |
+| `runtime.zoneDump` | no | `(namePtr i32, nameLen i32, year i32, outPtr i32, max i32) -> i32` | One UTC year's transitions from `Intl` for a zone name, or for the local zone when the name is empty. Years are probed on demand (not a multi-century scan). Used when zone files and `time/tzdata` are absent. |
 | `js.get` `js.set` `js.call` `js.new` `js.value` | no, except `js.call` which is suspending when the JS result is a Promise the Go side chooses to await | `externref` in and out | `syscall/js`, below. |
 
 `scheduleTimer` takes the delay as two `i32` limbs so the import stays inside the types JS can pass without a BigInt conversion at every call. The runtime splits the `i64`. This is a concession to the JS API, not to the Wasm ABI: inside the module the duration is `i64`.

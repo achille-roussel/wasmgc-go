@@ -114,7 +114,7 @@ These are the packages the bootstrap plan compiles unchanged, once the rewrites 
 | strings | `strings`, `internal/bytealg` (generic), `unicode` |
 | bytes | `bytes` |
 | JSON | `encoding/json`, `encoding/json/v2`, `encoding/json/jsontext`. The v1 API in this pin is backed by v2 ([Go 1.27 release notes](https://go.dev/doc/go1.27)). The reflect uses that implies are the closure in `05`. |
-| time | `time`, once `runtime.walltime` and timers exist. Zones: host TZif files when the host can read them; otherwise embedded data if the program imports `time/tzdata`; otherwise the host `Intl` zone. Abbreviations from `Intl` can differ from Go. A known zone is not replaced with UTC. |
+| time | `time`, once `runtime.walltime` and timers exist. Zones: host TZif files when the host can read them; otherwise embedded data if the program imports `time/tzdata`; otherwise the host `Intl` zone, loaded one UTC year at a time. Abbreviations from `Intl` can differ from Go. A known zone is not replaced with UTC. An invalid `TZ` falls back to UTC. |
 | math used by strconv and json | `math`, generic paths |
 
 `encoding/binary` is an overlay only for the native-endian file selection under wasmgc; the rest vendors. It uses `reflect`, not an in-memory overlay, on this pin. A test file casts a pointer at an integer; tests are not the library.

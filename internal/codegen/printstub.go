@@ -59,8 +59,8 @@ func (g *gen) ensurePrintStubs() error {
 	if f := g.m.LookupFunc("runtime.HostReadFile"); f != nil && emptyPrintBody(f) {
 		g.fillHostReadFile = true
 	}
-	if f := g.m.LookupFunc("runtime.HostZoneDump"); f != nil && emptyPrintBody(f) {
-		g.fillHostZoneDump = true
+	if f := g.m.LookupFunc("runtime.HostZoneYear"); f != nil && emptyPrintBody(f) {
+		g.fillHostZoneYear = true
 	}
 	if f := g.m.LookupFunc("syscall.js.valueOfString"); f != nil && emptyPrintBody(f) {
 		g.fillJSValueOfString = true
@@ -69,7 +69,7 @@ func (g *gen) ensurePrintStubs() error {
 		g.fillJSValueToString = true
 	}
 	if !needString && !needInt && !needNL && !g.fillWriteHost && !g.fillGetArgString &&
-		!g.fillGetEnvString && !g.fillHostReadFile && !g.fillHostZoneDump && !g.fillJSValueOfString && !g.fillJSValueToString {
+		!g.fillGetEnvString && !g.fillHostReadFile && !g.fillHostZoneYear && !g.fillJSValueOfString && !g.fillJSValueToString {
 		return nil
 	}
 	if g.fillGetArgString && !g.hasMemory {
@@ -90,11 +90,11 @@ func (g *gen) ensurePrintStubs() error {
 	if g.fillHostReadFile && !g.hostImported["runtime.readFile"] {
 		return fmt.Errorf("codegen: hostReadFile requires go.runtime.readFile import")
 	}
-	if g.fillHostZoneDump && !g.hasMemory {
-		return fmt.Errorf("codegen: hostZoneDump requires linear memory")
+	if g.fillHostZoneYear && !g.hasMemory {
+		return fmt.Errorf("codegen: hostZoneYear requires linear memory")
 	}
-	if g.fillHostZoneDump && !g.hostImported["runtime.zoneDump"] {
-		return fmt.Errorf("codegen: hostZoneDump requires go.runtime.zoneDump import")
+	if g.fillHostZoneYear && !g.hostImported["runtime.zoneDump"] {
+		return fmt.Errorf("codegen: hostZoneYear requires go.runtime.zoneDump import")
 	}
 	if g.fillJSValueOfString && !g.hasMemory {
 		return fmt.Errorf("codegen: valueOfString requires linear memory")

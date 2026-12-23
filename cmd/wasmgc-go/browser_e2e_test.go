@@ -106,6 +106,17 @@ func TestBrowserE2E(t *testing.T) {
 		})
 	}
 
+	t.Run("host_tz_span", func(t *testing.T) {
+		got := runBrowserProgram(t, chrome, exe, goroot, "time_host_tz", "Europe/Paris", []string{"check"})
+		if got.Code != 0 {
+			t.Fatalf("host_tz exit %d stderr=%q stdout=%q", got.Code, got.Stderr, got.Stdout)
+		}
+		host := hostProgramOutput(t, "time_host_tz", []string{"check"}, "")
+		if got.Stdout != host {
+			t.Fatalf("browser Intl vs host\nbrowser:\n%s\nhost:\n%s", got.Stdout, host)
+		}
+	})
+
 	t.Run("tzdata", func(t *testing.T) {
 		got := runBrowserProgram(t, chrome, exe, goroot, "time_tzdata", "Europe/Paris", nil)
 		if got.Code != 0 {
@@ -281,9 +292,14 @@ try {
 
 func hostZoneOutput(t *testing.T, tz string) string {
 	t.Helper()
+	return hostProgramOutput(t, "time_zones", nil, tz)
+}
+
+func hostProgramOutput(t *testing.T, name string, args []string, tz string) string {
+	t.Helper()
 	dir := t.TempDir()
 	for _, n := range []string{"main.go", "go.mod"} {
-		data, err := os.ReadFile(filepath.Join("testdata", "time_zones", n))
+		data, err := os.ReadFile(filepath.Join("testdata", name, n))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -297,8 +313,11 @@ func hostZoneOutput(t *testing.T, tz string) string {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("host build: %v\n%s", err, out)
 	}
-	run := exec.Command(bin)
-	run.Env = append(os.Environ(), "TZ="+tz)
+	run := exec.Command(bin, args...)
+	run.Env = os.Environ()
+	if tz != "" {
+		run.Env = append(run.Env, "TZ="+tz)
+	}
 	out, err := run.CombinedOutput()
 	if err != nil {
 		t.Fatalf("host run: %v\n%s", err, out)

@@ -139,7 +139,7 @@ function writeHost(fd, bytes, opts) {
   else console.log(text);
 }
 
-const zoneDumpCache = new Map();
+const zoneYearCache = new Map(); // key: tz + ":" + year → text
 
 function parseGMTOffset(text) {
   const m = /GMT(?:([+-])(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?)?/.exec(text);
@@ -149,10 +149,29 @@ function parseGMTOffset(text) {
   return sign * ((+m[2]) * 3600 + (+(m[3] || 0)) * 60 + (+(m[4] || 0)));
 }
 
-// zoneDumpText builds a transition table from Intl for hosts without zone files.
+function zoneFormatters(tz) {
+  return {
+    off: new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "longOffset" }),
+    abbr: new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "short" }),
+    long: new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "long" }),
+    resolved: null,
+  };
+}
+
+function partName(fmt, ms) {
+  const parts = fmt.formatToParts(new Date(ms));
+  for (const p of parts) {
+    if (p.type === "timeZoneName") return p.value;
+  }
+  return "";
+}
+
+// zoneYearText builds one UTC year's transitions from Intl.
 // Empty name means the runtime local zone. Abbreviations are the host's short
 // names and can differ from Go's TZif abbreviations; offsets are seconds east of UTC.
-function zoneDumpText(name) {
+// IsDST uses long names (Daylight/Summer) and whether the year has a returning
+// offset toggle (not a one-way permanent shift like Europe/Istanbul 2016).
+function zoneYearText(name, year) {
   let tz = name;
   if (!tz) {
     try {
@@ -162,79 +181,136 @@ function zoneDumpText(name) {
     }
   }
   if (!tz) return null;
-  if (zoneDumpCache.has(tz)) return zoneDumpCache.get(tz);
+  year |= 0;
+  const cacheKey = tz + ":" + year;
+  if (zoneYearCache.has(cacheKey)) return zoneYearCache.get(cacheKey);
 
-  let offFmt;
-  let abbrFmt;
+  let fmts;
   try {
-    offFmt = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "longOffset" });
-    abbrFmt = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "short" });
+    fmts = zoneFormatters(tz);
   } catch {
     return null;
   }
-  const resolved = offFmt.resolvedOptions().timeZone || tz;
+  const resolved = fmts.off.resolvedOptions().timeZone || tz;
+  fmts.resolved = resolved;
 
   function offsetAt(ms) {
-    return parseGMTOffset(offFmt.format(new Date(ms)));
-  }
-  function abbrAt(ms) {
-    const parts = abbrFmt.formatToParts(new Date(ms));
-    for (const p of parts) {
-      if (p.type === "timeZoneName") return p.value;
-    }
-    return "";
+    return parseGMTOffset(fmts.off.format(new Date(ms)));
   }
 
-  // Six-hour samples from 1800 through 2100, then a binary search to the second.
-  // Daily samples miss a transition that reverses inside the same day.
-  const start = Date.UTC(1800, 0, 1);
-  const end = Date.UTC(2100, 0, 1);
-  const step = 6 * 3600 * 1000;
-  const samples = [];
-  for (let ms = start; ms <= end; ms += step) {
+  // Coarse probe across the year (and a day past the end), then binary-search
+  // any change in offset or in the long-name DST hint. Same-offset name changes
+  // matter for Europe/Istanbul 2016 (EEST → Türkiye Standard Time at +03).
+  const start = Date.UTC(year, 0, 1);
+  const end = Date.UTC(year + 1, 0, 2);
+  const step = 12 * 3600 * 1000;
+
+  function longDST(ms) {
+    return /daylight|summer/i.test(partName(fmts.long, ms));
+  }
+  function sampleAt(ms) {
     const off = offsetAt(ms);
     if (off == null) return null;
-    samples.push({ ms, off });
+    return { ms, off, summer: longDST(ms) };
   }
 
-  const transitions = [];
-  function pushTransition(ms, off) {
-    const year = new Date(ms).getUTCFullYear();
-    let min = off;
-    let max = off;
-    // DST is the larger offset of that UTC year when the year has two offsets.
-    for (let t = Date.UTC(year, 0, 1); t < Date.UTC(year + 1, 0, 1); t += 6 * 3600 * 1000) {
-      const o = offsetAt(t);
-      if (o == null) continue;
-      if (o < min) min = o;
-      if (o > max) max = o;
-    }
-    const dst = min !== max && off === max ? 1 : 0;
-    const abbr = abbrAt(ms).replace(/\s+/g, "_") || "UTC";
-    const unix = Math.floor(ms / 1000);
-    transitions.push(`${unix} ${off} ${dst} ${abbr}`);
+  const samples = [];
+  for (let ms = start; ms <= end; ms += step) {
+    const s = sampleAt(ms);
+    if (!s) return null;
+    samples.push(s);
+  }
+  if (samples.length === 0) return null;
+
+  function changed(a, b) {
+    return a.off !== b.off || a.summer !== b.summer;
   }
 
-  pushTransition(samples[0].ms, samples[0].off);
+  const points = [samples[0]];
   for (let i = 1; i < samples.length; i++) {
-    if (samples[i].off === samples[i - 1].off) continue;
+    if (!changed(samples[i - 1], samples[i])) continue;
     let lo = samples[i - 1].ms;
     let hi = samples[i].ms;
-    const before = samples[i - 1].off;
+    const before = samples[i - 1];
     while (hi - lo > 1000) {
       const mid = lo + Math.floor((hi - lo) / 2000) * 1000;
-      const off = offsetAt(mid);
-      if (off === before) lo = mid;
+      const s = sampleAt(mid);
+      if (!s) return null;
+      if (!changed(before, s)) lo = mid;
       else hi = mid;
     }
-    const off = offsetAt(hi);
-    if (off == null) return null;
-    pushTransition(hi, off);
+    const s = sampleAt(hi);
+    if (!s) return null;
+    points.push(s);
+  }
+
+  // Compress consecutive identical (off, summer) states.
+  const segs = [];
+  for (const p of points) {
+    if (segs.length === 0 || segs[segs.length - 1].off !== p.off || segs[segs.length - 1].summer !== p.summer) {
+      segs.push(p);
+    }
+  }
+
+  // Returning offset toggle (A→B→A). A one-way permanent shift does not return.
+  const offSeq = [];
+  for (const s of segs) {
+    if (offSeq.length === 0 || offSeq[offSeq.length - 1] !== s.off) offSeq.push(s.off);
+  }
+  let toggles = false;
+  for (let i = 0; i < offSeq.length; i++) {
+    for (let j = i + 2; j < offSeq.length; j++) {
+      if (offSeq[j] === offSeq[i]) toggles = true;
+    }
+  }
+  let maxOff = segs[0].off;
+  for (const s of segs) {
+    if (s.off > maxOff) maxOff = s.off;
+  }
+
+  function isDST(ms, off, summer) {
+    if (summer) return true;
+    const long = partName(fmts.long, ms);
+    const hasStandard = /standard/i.test(long);
+    // Returning toggle: larger offset is DST even when named "Standard"
+    // (Europe/Dublin summer is "Irish Standard Time").
+    if (toggles && off === maxOff) return true;
+    if (hasStandard) return false;
+    if (toggles) return off === maxOff;
+    return false;
+  }
+
+  const yearStart = Math.floor(Date.UTC(year, 0, 1) / 1000);
+  const yearEnd = Math.floor(Date.UTC(year + 1, 0, 1) / 1000);
+  const transitions = [];
+  for (const s of segs) {
+    const unix = Math.floor(s.ms / 1000);
+    if (unix > yearEnd) continue;
+    if (transitions.length === 0 && unix > yearStart) {
+      const abbr0 = (partName(fmts.abbr, start) || "UTC").replace(/\s+/g, "_");
+      const dst0 = isDST(start, segs[0].off, segs[0].summer) ? 1 : 0;
+      transitions.push(`${yearStart} ${segs[0].off} ${dst0} ${abbr0}`);
+    }
+    if (unix < yearStart && transitions.length > 0) continue;
+    const when = unix < yearStart ? yearStart : unix;
+    if (transitions.length > 0) {
+      const prev = transitions[transitions.length - 1].split(" ");
+      if (+prev[0] === when) continue;
+    }
+    const abbr = (partName(fmts.abbr, s.ms) || "UTC").replace(/\s+/g, "_");
+    const dst = isDST(s.ms, s.off, s.summer) ? 1 : 0;
+    transitions.push(`${when} ${s.off} ${dst} ${abbr}`);
+  }
+  if (transitions.length === 0) {
+    const abbr = (partName(fmts.abbr, start) || "UTC").replace(/\s+/g, "_");
+    const off = segs[0].off;
+    const dst = isDST(start, off, segs[0].summer) ? 1 : 0;
+    transitions.push(`${yearStart} ${off} ${dst} ${abbr}`);
   }
 
   const text = resolved + "\n" + transitions.join("\n") + "\n";
-  zoneDumpCache.set(tz, text);
-  if (resolved !== tz) zoneDumpCache.set(resolved, text);
+  zoneYearCache.set(cacheKey, text);
+  if (resolved !== tz) zoneYearCache.set(resolved + ":" + year, text);
   return text;
 }
 
@@ -533,13 +609,13 @@ function buildImports(module, opts) {
         };
         break;
       case "runtime.zoneDump":
-        // zoneDump(namePtr, nameLen, outPtr, max) → byte length, or -1.
-        // max=0 queries length. Empty name dumps the local zone.
-        fn = (namePtr, nameLen, outPtr, max) => {
+        // zoneDump(namePtr, nameLen, year, outPtr, max) → byte length, or -1.
+        // max=0 queries length. Empty name dumps the local zone for that UTC year.
+        fn = (namePtr, nameLen, year, outPtr, max) => {
           const mem = getMemory();
           const nameBytes = new Uint8Array(mem.buffer, namePtr >>> 0, nameLen >>> 0);
           const name = new TextDecoder().decode(nameBytes);
-          const text = zoneDumpText(name);
+          const text = zoneYearText(name, year);
           if (text == null) return -1;
           return copyOut(mem, new TextEncoder().encode(text), outPtr, max);
         };
@@ -867,5 +943,6 @@ export {
   main,
   runInstance,
   runWasm,
+  zoneYearText,
   SUSPENDING_IMPORTS,
 };

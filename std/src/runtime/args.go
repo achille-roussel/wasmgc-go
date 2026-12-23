@@ -22,12 +22,13 @@ func getEnvString(key string) (string, bool)
 func readFile(pathPtr, pathLen, outPtr, max int32) int32
 func HostReadFile(path string) ([]byte, bool)
 
-// zoneDump copies an Intl transition table into linear memory. max=0 queries
-// length; returns -1 when the host cannot resolve the zone. Empty name means
-// the local zone. HostZoneDump is filled by codegen and linked only when time
-// zone loading needs a host with no zone files.
-func zoneDump(namePtr, nameLen, outPtr, max int32) int32
-func HostZoneDump(name string) (string, bool)
+// zoneDump copies one UTC year's Intl transitions into linear memory.
+// year is the UTC year to probe. max=0 queries length; returns -1 when the
+// host cannot resolve the zone. Empty name means the local zone.
+// HostZoneYear is filled by codegen and linked only when time zone loading
+// needs a host with no zone files.
+func zoneDump(namePtr, nameLen, year, outPtr, max int32) int32
+func HostZoneYear(name string, year int32) (string, bool)
 
 // GetArgc returns the number of process arguments from the host.
 func GetArgc() int { return int(getArgc()) }

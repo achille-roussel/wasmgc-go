@@ -1,6 +1,15 @@
 // Host zone tables for environments without TZif files (the browser).
-// Offsets and transitions come from the host. Abbreviations are the host's
-// short names and may differ from Go's zoneinfo abbreviations.
+// Offsets and transitions come from the host, one UTC year at a time.
+// Abbreviations are the host's short names and may differ from Go's
+// zoneinfo abbreviations.
+//
+// IsDST is derived from Intl long names plus whether the year has a returning
+// offset toggle. That matches host Go for zones such as Europe/Paris,
+// America/New_York, and Europe/Istanbul. Europe/Dublin's summer period is
+// named "Irish Standard Time" in Intl; the returning-toggle rule still yields
+// the same IsDST as Go for common years, but IANA's historical negative-DST
+// bit is not exposed by Intl — import time/tzdata when exact IANA DST bits
+// are required.
 
 package time
 
@@ -29,29 +38,144 @@ func loadEmbeddedTZData(name string) (*Location, error) {
 	return LoadLocationFromTZData(name, data)
 }
 
+// hostZonesOnly reports whether LoadLocation should skip files and tzdata
+// and use only the host Intl table. Set WASMGC_HOST_TZ to any non-empty
+// value (used by tests that exercise the Intl fallback on Node).
+func hostZonesOnly() bool {
+	v, ok := runtime.Getenv("WASMGC_HOST_TZ")
+	return ok && v != ""
+}
+
 func loadHostLocation(name string) (*Location, bool) {
-	dump, ok := runtime.HostZoneDump(name)
+	sec, _ := runtime.Walltime()
+	year := unixUTCYear(sec)
+	dump, ok := runtime.HostZoneYear(name, int32(year))
 	if !ok || dump == "" {
 		return nil, false
 	}
-	loc, err := parseHostZoneDump(name, dump)
-	if err != nil {
+	locName, rows, err := parseHostZoneYear(dump)
+	if err != nil || locName == "" {
 		return nil, false
 	}
-	return loc, true
+	if name != "" {
+		locName = name
+	}
+	l := &Location{
+		name:     locName,
+		hostName: locName,
+	}
+	if err := l.mergeHostYear(year, rows); err != nil {
+		return nil, false
+	}
+	return l, true
 }
 
-func parseHostZoneDump(want, dump string) (*Location, error) {
+func (l *Location) hostYearLoaded(year int) bool {
+	for _, y := range l.hostYears {
+		if y == year {
+			return true
+		}
+		if y > year {
+			return false
+		}
+	}
+	return false
+}
+
+func (l *Location) markHostYear(year int) {
+	i := 0
+	for i < len(l.hostYears) && l.hostYears[i] < year {
+		i++
+	}
+	if i < len(l.hostYears) && l.hostYears[i] == year {
+		return
+	}
+	l.hostYears = append(l.hostYears, 0)
+	copy(l.hostYears[i+1:], l.hostYears[i:])
+	l.hostYears[i] = year
+}
+
+func (l *Location) ensureHostYear(year int) {
+	if l.hostName == "" {
+		return
+	}
+	loaded := false
+	// Load adjacent years so a lookup near Jan 1 / Dec 31 has both sides.
+	for _, y := range []int{year - 1, year, year + 1} {
+		if l.hostYearLoaded(y) {
+			continue
+		}
+		dump, ok := runtime.HostZoneYear(l.hostName, int32(y))
+		if !ok || dump == "" {
+			l.markHostYear(y) // avoid retrying a miss
+			continue
+		}
+		_, rows, err := parseHostZoneYear(dump)
+		if err != nil {
+			l.markHostYear(y)
+			continue
+		}
+		if err := l.mergeHostYear(y, rows); err != nil {
+			l.markHostYear(y)
+			continue
+		}
+		loaded = true
+	}
+	if loaded {
+		// Drop a stale cache entry that may span a newly loaded year.
+		l.cacheStart = 0
+		l.cacheEnd = 0
+		l.cacheZone = nil
+	}
+}
+
+type hostZoneRow struct {
+	when   int64
+	offset int
+	dst    bool
+	abbr   string
+}
+
+func (l *Location) mergeHostYear(year int, rows []hostZoneRow) error {
+	if l.hostYearLoaded(year) {
+		return nil
+	}
+	for _, row := range rows {
+		idx := findZone(l.zone, row.abbr, row.offset, row.dst)
+		if idx < 0 {
+			if len(l.zone) >= 256 {
+				return errors.New("time: too many host zone transitions")
+			}
+			l.zone = append(l.zone, zone{name: row.abbr, offset: row.offset, isDST: row.dst})
+			idx = len(l.zone) - 1
+		}
+		// Insert transition sorted by when; skip duplicates.
+		when := row.when
+		i := 0
+		for i < len(l.tx) && l.tx[i].when < when {
+			i++
+		}
+		if i < len(l.tx) && l.tx[i].when == when {
+			l.tx[i].index = uint8(idx)
+			continue
+		}
+		l.tx = append(l.tx, zoneTrans{})
+		copy(l.tx[i+1:], l.tx[i:])
+		l.tx[i] = zoneTrans{when: when, index: uint8(idx)}
+	}
+	if len(l.zone) == 0 {
+		return errBadData
+	}
+	l.markHostYear(year)
+	return nil
+}
+
+func parseHostZoneYear(dump string) (locName string, rows []hostZoneRow, err error) {
 	line, rest, ok := cutLine(dump)
 	if !ok || line == "" {
-		return nil, errBadData
+		return "", nil, errBadData
 	}
-	locName := want
-	if locName == "" {
-		locName = line
-	}
-	var zones []zone
-	var tx []zoneTrans
+	locName = line
 	for rest != "" {
 		var row string
 		row, rest, _ = cutLine(rest)
@@ -60,35 +184,40 @@ func parseHostZoneDump(want, dump string) (*Location, error) {
 		}
 		when, offset, dst, abbr, ok := parseHostTransition(row)
 		if !ok {
-			return nil, errBadData
+			return "", nil, errBadData
 		}
-		idx := findZone(zones, abbr, offset, dst)
-		if idx < 0 {
-			if len(zones) >= 256 {
-				return nil, errors.New("time: too many host zone transitions")
-			}
-			zones = append(zones, zone{name: abbr, offset: offset, isDST: dst})
-			idx = len(zones) - 1
-		}
-		tx = append(tx, zoneTrans{when: when, index: uint8(idx)})
+		rows = append(rows, hostZoneRow{when: when, offset: offset, dst: dst, abbr: abbr})
 	}
-	if len(zones) == 0 || len(tx) == 0 {
-		return nil, errBadData
+	if len(rows) == 0 {
+		return "", nil, errBadData
 	}
-	l := &Location{name: locName, zone: zones, tx: tx}
-	sec, _ := runtime.Walltime()
-	for i := range tx {
-		if tx[i].when <= sec && (i+1 == len(tx) || sec < tx[i+1].when) {
-			l.cacheStart = tx[i].when
-			l.cacheEnd = omega
-			l.cacheZone = &l.zone[tx[i].index]
-			if i+1 < len(tx) {
-				l.cacheEnd = tx[i+1].when
-			}
-			break
-		}
+	return locName, rows, nil
+}
+
+func unixUTCYear(sec int64) int {
+	// Civil year from Unix seconds without depending on Location.
+	// Use a fixed UTC breakdown: days since 1970-01-01.
+	const day = int64(86400)
+	days := sec / day
+	if sec%day < 0 {
+		days--
 	}
-	return l, nil
+	// CivilFromDays (proleptic Gregorian), same approach as time/abs.
+	z := days + 719468
+	era := z / 146097
+	if z < 0 {
+		era = (z - 146096) / 146097
+	}
+	doe := z - era*146097
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365
+	y := int(yoe) + int(era)*400
+	doy := doe - (365*yoe + yoe/4 - yoe/100)
+	mp := (5*doy + 2) / 153
+	month := mp + 3
+	if month > 12 {
+		y++
+	}
+	return y
 }
 
 func cutLine(s string) (line, rest string, ok bool) {

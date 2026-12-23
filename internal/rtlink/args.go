@@ -10,7 +10,7 @@ import (
 )
 
 // EnsureArgs links runtime/args.go when the module calls GetArgc / GetArg /
-// Getenv / getArgString / getEnvString / HostReadFile / HostZoneDump. PackageHigh skips
+// Getenv / getArgString / getEnvString / HostReadFile / HostZoneYear. PackageHigh skips
 // GOROOT runtime, so os.init's import "runtime" does not lower these otherwise.
 func EnsureArgs(mod *ir.Module, rewriteDir string) error {
 	if mod == nil {
@@ -49,7 +49,7 @@ func scanArgCalls(mod *ir.Module) bool {
 				"runtime.getArgc", "runtime.getArg", "runtime.getArgString",
 				"runtime.getEnv", "runtime.getEnvString",
 				"runtime.readFile", "runtime.HostReadFile",
-				"runtime.zoneDump", "runtime.HostZoneDump":
+				"runtime.zoneDump", "runtime.HostZoneYear":
 				need = true
 			}
 		})
