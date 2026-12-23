@@ -85,6 +85,18 @@ func TestBrowserE2E(t *testing.T) {
 			t.Fatalf("http.Get: %+v", got)
 		}
 	})
+	t.Run("http_header", func(t *testing.T) {
+		got := runBrowserProgram(t, chrome, exe, goroot, "http_header", "", nil)
+		if got.Code != 0 || got.Stdout != httpHeaderWant {
+			t.Fatalf("http header/httptest: %+v", got)
+		}
+	})
+	t.Run("http_client", func(t *testing.T) {
+		got := runBrowserProgram(t, chrome, exe, goroot, "http_client", "", []string{"HTTP_BASE"})
+		if got.Code != 0 || got.Stdout != httpClientWant {
+			t.Fatalf("http client: %+v\nwant:\n%s", got, httpClientWant)
+		}
+	})
 
 	for _, tz := range []string{"Europe/Paris", "Asia/Taipei"} {
 		tz := tz
@@ -190,6 +202,31 @@ func runBrowserProgram(t *testing.T, chrome, exe, goroot, name, tz string, args 
 	mux.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "browser-http-ok")
 	})
+	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("X-Echo", r.Header.Get("Content-Type"))
+		w.Header().Set("X-Method", r.Method)
+		w.Header().Set("X-Token", r.Header.Get("X-Token"))
+		w.Header().Set("X-Multi", r.Header.Get("X-Multi"))
+		_, _ = w.Write([]byte(r.Method + " " + string(body)))
+	})
+	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", "12")
+		_, _ = w.Write([]byte("hello-"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(20 * time.Millisecond)
+		_, _ = w.Write([]byte("stream"))
+	})
+	mux.HandleFunc("/hang", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	})
 	mux.HandleFunc("/result", func(w http.ResponseWriter, r *http.Request) {
 		var res browserResult
 		if err := json.NewDecoder(r.Body).Decode(&res); err != nil {
@@ -207,6 +244,9 @@ func runBrowserProgram(t *testing.T, chrome, exe, goroot, name, tz string, args 
 		for i, a := range progArgs {
 			if a == "HTTP_URL" {
 				progArgs[i] = httpURL + "hello"
+			}
+			if a == "HTTP_BASE" {
+				progArgs[i] = strings.TrimRight(httpURL, "/")
 			}
 		}
 		argJSON, _ := json.Marshal(progArgs)

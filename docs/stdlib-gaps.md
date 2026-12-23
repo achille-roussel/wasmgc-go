@@ -2,7 +2,7 @@
 
 Audit of the packages this tree rewrites (`std/src`) and the overlays it applies on top of go1.27.4 (`std/overlay`). Compared against go1.27.4. Ranked by how likely a real program is to hit the gap, with silently wrong results first.
 
-This document is the inventory after real `runtime.Goexit`, IANA time zones, and a browser host. Those are no longer gaps: `Goexit` unwinds the goroutine and runs defers, and `time.Local` / `time.LoadLocation` resolve a real zone on Node and in the browser.
+This document is the inventory after real `runtime.Goexit`, IANA time zones, a browser host, and a `net/http` client that sends bodies and headers, reports status, and streams the response. Those are no longer gaps: `Goexit` unwinds the goroutine and runs defers, `time.Local` / `time.LoadLocation` resolve a real zone on Node and in the browser, and `Client.Do` talks to `fetch` with the request the caller built.
 
 ## How to read the ranking
 
@@ -12,43 +12,36 @@ This document is the inventory after real `runtime.Goexit`, IANA time zones, and
 
 ## Top gaps
 
-1. **`net/http` client drops the request and misreports the response.** `Post` and `Do` reject a non-nil body with `ErrUnsupported`. `Do` forwards only `Content-Type`. Other request headers are ignored. The response `Status` string is left empty, response headers are left empty, and the body is buffered with `text()` rather than streamed. `Get` does not fill `Header` or `Status` either. A program that posts JSON, sends `Authorization`, or inspects response headers gets a result that looks like a completed request and is not the request it sent.
+1. **`os` cannot open files, even though `ReadFile` can.** `ReadFile` returns the host file's bytes. `Open`, `OpenFile` (except `/dev/null`), `Stat`, `Lstat`, `ReadDir`, `Create`, `WriteFile`, `Mkdir`, and `Remove` still fail (`ENOENT` or `ENOSYS`). `os.Open` reports "no such file" for every path, including files that exist. `Stdin.Read` and `syscall.Read` return `ENOSYS`. A program that stats or opens a config file concludes the file is absent; one that only calls `ReadFile` gets the real contents.
 
-2. **`net/http.Header` is not the standard header map.** It is a small slice with case-sensitive `Get`/`Set` only. `Add`, `Del`, `Values`, `Clone`, and canonical MIME keys are missing. `ResponseWriter.Header` returns `Header` by value, so a handler that calls `w.Header().Set` can lose the write. `httptest` servers ignore the request method, headers, and body, and always invoke the handler as `GET`.
+2. **`os.Setenv` / `runtime.Setenv` keep a single override.** A second `Setenv` replaces the previous key. `Getenv` of the first key then falls through to the host and can return the old value. `Unsetenv` and `Clearenv` are missing. `syscall.Getenv` always reports the key as absent, and `syscall.Environ` returns nil. `os.Environ` therefore does not see the process environment.
 
-3. **`os` cannot open files, even though `ReadFile` can.** `ReadFile` returns the host file's bytes. `Open`, `OpenFile` (except `/dev/null`), `Stat`, `Lstat`, `ReadDir`, `Create`, `WriteFile`, `Mkdir`, and `Remove` still fail (`ENOENT` or `ENOSYS`). `os.Open` reports "no such file" for every path, including files that exist. `Stdin.Read` and `syscall.Read` return `ENOSYS`. A program that stats or opens a config file concludes the file is absent; one that only calls `ReadFile` gets the real contents.
+3. **`reflect.StructOf`, `ChanOf`, `FuncOf`, and most of `MapOf` return placeholder types.** `StructOf` returns a struct type with no fields. `ChanOf` returns its element type. `ArrayOf` returns a nameless array type when that array is not already in the program. `MapOf` only builds `map[K]struct{}`. Code that builds a type at runtime and then reads fields or sends on the channel is silently operating on the wrong type. Missing relative to go1.27.4: `MakeChan`, `Select`, `NewAt`, `SliceAt`, `AppendSlice`, `Swapper`, `VisibleFields`.
 
-4. **`os.Setenv` / `runtime.Setenv` keep a single override.** A second `Setenv` replaces the previous key. `Getenv` of the first key then falls through to the host and can return the old value. `Unsetenv` and `Clearenv` are missing. `syscall.Getenv` always reports the key as absent, and `syscall.Environ` returns nil. `os.Environ` therefore does not see the process environment.
+4. **`unique.Make` does not intern.** Each call allocates a new handle, so `Make(a) == Make(b)` is false even when `a == b`.
 
-5. **`reflect.StructOf`, `ChanOf`, `FuncOf`, and most of `MapOf` return placeholder types.** `StructOf` returns a struct type with no fields. `ChanOf` returns its element type. `ArrayOf` returns a nameless array type when that array is not already in the program. `MapOf` only builds `map[K]struct{}`. Code that builds a type at runtime and then reads fields or sends on the channel is silently operating on the wrong type. Missing relative to go1.27.4: `MakeChan`, `Select`, `NewAt`, `SliceAt`, `AppendSlice`, `Swapper`, `VisibleFields`.
+5. **`context` cancellation causes are discarded.** `WithCancelCause`, `WithDeadlineCause`, and `WithTimeoutCause` ignore the cause. `Cause` returns `ctx.Err()` (`Canceled` or `DeadlineExceeded`), not the error the caller supplied.
 
-6. **`unique.Make` does not intern.** Each call allocates a new handle, so `Make(a) == Make(b)` is false even when `a == b`.
+6. **`sync.RWMutex` is a plain mutex.** Readers exclude each other. That is safe and slower, and it deadlocks a caller that takes `RLock` twice on one goroutine only if the mutex is not reentrant — the same as a writer lock. `sync.Cond` can wake spuriously (documented as allowed) and has no copy check.
 
-7. **`context` cancellation causes are discarded.** `WithCancelCause`, `WithDeadlineCause`, and `WithTimeoutCause` ignore the cause. `Cause` returns `ctx.Err()` (`Canceled` or `DeadlineExceeded`), not the error the caller supplied.
+7. **`runtime` observation APIs return zeros or constants.** `ReadMemStats` zeros the struct. `MemProfile` reports no samples. `AllocsPerRun` always returns 0. `GOROOT()` returns the environment variable, or "" when it is unset, and does not report a compiled-in root. `NumCPU` and `GOMAXPROCS` report 1. `Version` returns `wasmgc-go`. `SetFinalizer` as a direct call is a no-op (the compiler rewrites ordinary calls). These make profilers and environment checks silently conclude there is no heap and one CPU.
 
-8. **`sync.RWMutex` is a plain mutex.** Readers exclude each other. That is safe and slower, and it deadlocks a caller that takes `RLock` twice on one goroutine only if the mutex is not reentrant — the same as a writer lock. `sync.Cond` can wake spuriously (documented as allowed) and has no copy check.
-
-9. **`runtime` observation APIs return zeros or constants.** `ReadMemStats` zeros the struct. `MemProfile` reports no samples. `AllocsPerRun` always returns 0. `GOROOT()` returns the environment variable, or "" when it is unset, and does not report a compiled-in root. `NumCPU` and `GOMAXPROCS` report 1. `Version` returns `wasmgc-go`. `SetFinalizer` as a direct call is a no-op (the compiler rewrites ordinary calls). These make profilers and environment checks silently conclude there is no heap and one CPU.
-
-10. **`log` ignores date and file flags.** `Ldate`, `Ltime`, `Lshortfile`, and `Llongfile` never appear. `Output` ignores `calldepth`. Logs are the message only, including when the default `LstdFlags` are set.
+8. **`log` ignores date and file flags.** `Ldate`, `Ltime`, `Lshortfile`, and `Llongfile` never appear. `Output` ignores `calldepth`. Logs are the message only, including when the default `LstdFlags` are set.
 
 ## Behavioral inventory
 
 ### net/http and net/http/httptest
 
-Present client surface: `Get`, `Head`, `Post`, `Do`, `Request`, `Response`, `Header.Get`/`Set`, `MaxBytesReader`, `ListenAndServe` (always `ErrUnsupported`), and an in-process `httptest.NewServer` that `Get` can reach.
+Present client surface: `Get`, `Head`, `Post`, `PostForm`, `Do`, `Client` (`Timeout`), `NewRequest` / `NewRequestWithContext`, `Request`, `Response` (`Status`, `StatusCode`, `Proto`, `Header`, streamed `Body`), `Header` as `map[string][]string` with canonical keys, `MaxBytesReader`, `ListenAndServe` (always `ErrUnsupported`), and in-process `httptest` (`NewServer`, `NewRequest`, `ResponseRecorder`). Request `Context` cancellation and `Client.Timeout` abort the `fetch` through `AbortController`. Response bodies are read from the `ReadableStream`; `Close` cancels the reader.
 
 Silent or incomplete:
 
-- Request bodies on `Post` and `Do` are rejected.
-- Request headers other than `Content-Type` are not sent.
-- Response status text and headers are not populated.
-- Response bodies are fully buffered as a string. There is no streaming read from `fetch`.
-- `Header` does not implement the `http.Header` map API.
-- `httptest.NewServer` matches the exact URL string and serves every request as `GET` with an empty body.
-- No `Client`, `Transport`, cookie jar, proxy, redirect policy, or server (`ServeMux`, `ListenAndServeTLS`).
+- `Response.Proto` is always `HTTP/1.1`. The Fetch API does not expose the negotiated HTTP version.
+- Request bodies are read fully before `fetch`. The response is streamed; the request is not.
+- `fetch` drops forbidden request headers (`Host`, `Content-Length`, `Cookie`, and the rest of the Fetch forbidden list).
+- No `Transport`, cookie jar, proxy, redirect policy, or server (`ServeMux`, `ListenAndServeTLS`). `ListenAndServe` returns `ErrUnsupported`.
 
-Missing exported API: see the `net/http` and `net/http/httptest` lists below. `NewRequest` is among the missing names; callers cannot build a request with the standard constructor.
+Missing exported API: see the `net/http` and `net/http/httptest` lists below.
 
 ### os and os/exec
 
@@ -524,19 +517,13 @@ None.
 - `var IPv6unspecified`
 - `var IPv6zero`
 
-### net/http missing 173 / upstream 188 / ours 20
+### net/http missing 146 / upstream 188 / ours 49
 
-173 missing:
+146 missing:
 
 - `const DefaultMaxHeaderBytes`
 - `const DefaultMaxHeaderValueCount`
 - `const DefaultMaxIdleConnsPerHost`
-- `const MethodConnect`
-- `const MethodDelete`
-- `const MethodOptions`
-- `const MethodPatch`
-- `const MethodPut`
-- `const MethodTrace`
 - `const SameSiteDefaultMode`
 - `const SameSiteLaxMode`
 - `const SameSiteNoneMode`
@@ -548,39 +535,28 @@ None.
 - `const StateNew`
 - `const StatusAccepted`
 - `const StatusAlreadyReported`
-- `const StatusBadGateway`
-- `const StatusBadRequest`
 - `const StatusConflict`
 - `const StatusContinue`
-- `const StatusCreated`
 - `const StatusEarlyHints`
 - `const StatusExpectationFailed`
 - `const StatusFailedDependency`
-- `const StatusForbidden`
-- `const StatusFound`
 - `const StatusGatewayTimeout`
 - `const StatusGone`
 - `const StatusHTTPVersionNotSupported`
 - `const StatusIMUsed`
 - `const StatusInsufficientStorage`
-- `const StatusInternalServerError`
 - `const StatusLengthRequired`
 - `const StatusLocked`
 - `const StatusLoopDetected`
-- `const StatusMethodNotAllowed`
 - `const StatusMisdirectedRequest`
-- `const StatusMovedPermanently`
 - `const StatusMultiStatus`
 - `const StatusMultipleChoices`
 - `const StatusNetworkAuthenticationRequired`
-- `const StatusNoContent`
 - `const StatusNonAuthoritativeInfo`
 - `const StatusNotAcceptable`
 - `const StatusNotExtended`
-- `const StatusNotFound`
 - `const StatusNotImplemented`
 - `const StatusNotModified`
-- `const StatusOK`
 - `const StatusPartialContent`
 - `const StatusPaymentRequired`
 - `const StatusPermanentRedirect`
@@ -595,13 +571,11 @@ None.
 - `const StatusRequestedRangeNotSatisfiable`
 - `const StatusResetContent`
 - `const StatusSeeOther`
-- `const StatusServiceUnavailable`
 - `const StatusSwitchingProtocols`
 - `const StatusTeapot`
 - `const StatusTemporaryRedirect`
 - `const StatusTooEarly`
 - `const StatusTooManyRequests`
-- `const StatusUnauthorized`
 - `const StatusUnavailableForLegalReasons`
 - `const StatusUnprocessableEntity`
 - `const StatusUnsupportedMediaType`
@@ -611,7 +585,6 @@ None.
 - `const TimeFormat`
 - `const TrailerPrefix`
 - `func AllowQuerySemicolons`
-- `func CanonicalHeaderKey`
 - `func DetectContentType`
 - `func Error`
 - `func FS`
@@ -624,8 +597,6 @@ None.
 - `func NewCrossOriginProtection`
 - `func NewFileTransport`
 - `func NewFileTransportFS`
-- `func NewRequest`
-- `func NewRequestWithContext`
 - `func NewResponseController`
 - `func NewServeMux`
 - `func NotFound`
@@ -634,7 +605,6 @@ None.
 - `func ParseHTTPVersion`
 - `func ParseSetCookie`
 - `func ParseTime`
-- `func PostForm`
 - `func ProxyFromEnvironment`
 - `func ProxyURL`
 - `func ReadRequest`
@@ -647,10 +617,8 @@ None.
 - `func ServeFileFS`
 - `func ServeTLS`
 - `func SetCookie`
-- `func StatusText`
 - `func StripPrefix`
 - `func TimeoutHandler`
-- `type Client`
 - `type ClientConn`
 - `type CloseNotifier`
 - `type ConnState`
@@ -673,12 +641,10 @@ None.
 - `type ServeMux`
 - `type Server`
 - `type Transport`
-- `var DefaultClient`
 - `var DefaultServeMux`
 - `var DefaultTransport`
 - `var ErrAbortHandler`
 - `var ErrBodyNotAllowed`
-- `var ErrBodyReadAfterClose`
 - `var ErrContentLength`
 - `var ErrHandlerTimeout`
 - `var ErrHeaderTooLong`
@@ -702,12 +668,11 @@ None.
 - `var NoBody`
 - `var ServerContextKey`
 
-### net/http/httptest missing 5 / upstream 10 / ours 5
+### net/http/httptest missing 4 / upstream 10 / ours 6
 
-5 missing:
+4 missing:
 
 - `const DefaultRemoteAddr`
-- `func NewRequestWithContext`
 - `func NewTLSServer`
 - `func NewTestServer`
 - `func NewUnstartedServer`

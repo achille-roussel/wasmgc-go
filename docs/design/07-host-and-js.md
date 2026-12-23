@@ -102,7 +102,7 @@ func Global() Value
 
 `Call` is not suspending by default: the glue calls the function and, if the result is a `Promise`, returns it as an `externref` the Go code can hold. `js.Await(v Value) (Value, error)` is the suspending operation. It wraps `Promise.resolve(v)` and parks until it settles. A rejection becomes the `error`. This split is deliberate. wasm3 could not represent `js.Value` in the import ABI at all (`docs/wasm3-study/03-stdlib-and-unsafe.md`), because the import checker wanted numbers. `externref` is the representation that makes `Get` and `Call` one import each.
 
-`js.CopyBytesToGo` and `CopyBytesToJS` copy between a `[]byte` and a JS `Uint8Array` through the linear bridge. They are the bulk path. `func` values passed to JS are `//go:wasmexport` wrappers or a single imported `js.makeFunc` that registers a closure id; the host calls back through the export `_jsCallback(id i32)`, which the glue invokes as its own promising turn when no activation is running, and queues when one is. The callback does not preempt. That is the same single-activation rule as the mutex (`04`).
+`js.CopyBytesToGo` and `CopyBytesToJS` copy between a `[]byte` and a JS `Uint8Array` (indexed access until a bulk linear helper exists). The HTTP client uses them for request bodies and for each `ReadableStream` chunk. `func` values passed to JS are `//go:wasmexport` wrappers or a single imported `js.makeFunc` that registers a closure id; the host calls back through the export `_jsCallback(id i32)`, which the glue invokes as its own promising turn when no activation is running, and queues when one is. The callback does not preempt. That is the same single-activation rule as the mutex (`04`).
 
 ## Browser and Node differences
 
@@ -114,7 +114,7 @@ Node `main()` and `wasmgc-go run` still call `process.exit`. The browser does no
 
 `wasmgc-go build -target browser` writes a module that imports the copied `wasmgc.js` and calls `runWasm` on the sibling wasm file.
 
-`fetch` for the HTTP client is `globalThis.fetch` in both. Node 26 has it.
+`fetch` for the HTTP client is `globalThis.fetch` in both. Node 26 has it. The client streams `response.body` with `getReader().read()` over JSPI and cancels with `AbortController` when the request context or `Client.Timeout` fires.
 
 ## Hand-written Wasm and host imports
 
