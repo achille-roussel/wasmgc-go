@@ -129,7 +129,7 @@ The order is the bootstrap plan's library axis. Each row is usable when the row 
 2. **`errors`.** Needs `internal/reflectlite`.
 3. **`strconv` and `unicode/utf8`.** Pure once `bytealg` generics link. `math` is a dependency of `strconv` for `FormatFloat`. UTF-8 validation stays scalar until the SIMD milestone in `11-simd.md`.
 4. **`strings`, `bytes`, `sort`, `slices`.** `slices` needs its overlay. `strings.Builder` needs `NoEscape`. `bytes` / `strings` call `bytealg`; they inherit the scalar generics until `11` says otherwise.
-5. **`sync`.** Overlay on `Cond` and `Pool`. `Mutex` is the runtime's mutex, exposed by `sync` as the usual API. `sync.Once`, `WaitGroup`, `Mutex` are the ones `fmt` and tests touch.
+5. **`sync`.** Overlay on `Cond` and `Pool`. `Mutex` is the runtime's mutex, exposed by `sync` as the usual API. `RWMutex` allows concurrent readers with writer priority. `sync.Once`, `WaitGroup`, `Mutex` are the ones `fmt` and tests touch.
 6. **`reflect`, then `fmt`.** `fmt` has no `unsafe` of its own. It does not work until `reflect.Type` and `Value` can describe a struct, walk its fields, and print a map. That is the long pole.
 7. **`encoding/json`.** After `fmt` and `reflect`, including `SliceOf` and `MapOf` of the closed universe. Marshal and unmarshal of a struct, a `map[string]int`, and a `map[int]string` (the non-string key path).
 8. **`time`.** `Now`, `Since`, `Sleep`, `NewTimer`, `Tick`. Unbuffered timer channels.

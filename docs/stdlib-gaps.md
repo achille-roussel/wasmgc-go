@@ -2,7 +2,7 @@
 
 Audit of the packages this tree rewrites (`std/src`) and the overlays it applies on top of go1.27.4 (`std/overlay`). Compared against go1.27.4. Ranked by how likely a real program is to hit the gap, with silently wrong results first.
 
-This document is the inventory after real `runtime.Goexit`, IANA time zones, a browser host, a `net/http` client that sends bodies and headers, reports status, and streams the response, and `os` file I/O plus a process environment. Those are no longer gaps: `Goexit` unwinds the goroutine and runs defers, `time.Local` / `time.LoadLocation` resolve a real zone on Node and in the browser, `Client.Do` talks to `fetch` with the request the caller built, Node programs can open and mutate host files, and `Getenv` / `Setenv` / `Environ` see the process environment plus later mutations.
+This document is the inventory after real `runtime.Goexit`, IANA time zones, a browser host, a `net/http` client that sends bodies and headers, reports status, and streams the response, `os` file I/O plus a process environment, `unique.Make` interning, context cancellation causes with timer cleanup, and a real `sync.RWMutex`. Those are no longer gaps.
 
 ## How to read the ranking
 
@@ -14,15 +14,11 @@ This document is the inventory after real `runtime.Goexit`, IANA time zones, a b
 
 1. **`reflect.StructOf`, `ChanOf`, `FuncOf`, and most of `MapOf` return placeholder types.** `StructOf` returns a struct type with no fields. `ChanOf` returns its element type. `ArrayOf` returns a nameless array type when that array is not already in the program. `MapOf` only builds `map[K]struct{}`. Code that builds a type at runtime and then reads fields or sends on the channel is silently operating on the wrong type. Missing relative to go1.27.4: `MakeChan`, `Select`, `NewAt`, `SliceAt`, `AppendSlice`, `Swapper`, `VisibleFields`.
 
-2. **`unique.Make` does not intern.** Each call allocates a new handle, so `Make(a) == Make(b)` is false even when `a == b`.
+2. **`runtime` observation APIs return zeros or constants.** `ReadMemStats` zeros the struct. `MemProfile` reports no samples. `AllocsPerRun` always returns 0. `GOROOT()` returns the environment variable, or "" when it is unset, and does not report a compiled-in root. `NumCPU` and `GOMAXPROCS` report 1. `Version` returns `wasmgc-go`. `SetFinalizer` as a direct call is a no-op (the compiler rewrites ordinary calls). These make profilers and environment checks silently conclude there is no heap and one CPU.
 
-3. **`context` cancellation causes are discarded.** `WithCancelCause`, `WithDeadlineCause`, and `WithTimeoutCause` ignore the cause. `Cause` returns `ctx.Err()` (`Canceled` or `DeadlineExceeded`), not the error the caller supplied.
+3. **`log` ignores date and file flags.** `Ldate`, `Ltime`, `Lshortfile`, and `Llongfile` never appear. `Output` ignores `calldepth`. Logs are the message only, including when the default `LstdFlags` are set.
 
-4. **`sync.RWMutex` is a plain mutex.** Readers exclude each other. That is safe and slower, and it deadlocks a caller that takes `RLock` twice on one goroutine only if the mutex is not reentrant — the same as a writer lock. `sync.Cond` can wake spuriously (documented as allowed) and has no copy check.
-
-5. **`runtime` observation APIs return zeros or constants.** `ReadMemStats` zeros the struct. `MemProfile` reports no samples. `AllocsPerRun` always returns 0. `GOROOT()` returns the environment variable, or "" when it is unset, and does not report a compiled-in root. `NumCPU` and `GOMAXPROCS` report 1. `Version` returns `wasmgc-go`. `SetFinalizer` as a direct call is a no-op (the compiler rewrites ordinary calls). These make profilers and environment checks silently conclude there is no heap and one CPU.
-
-6. **`log` ignores date and file flags.** `Ldate`, `Ltime`, `Lshortfile`, and `Llongfile` never appear. `Output` ignores `calldepth`. Logs are the message only, including when the default `LstdFlags` are set.
+4. **`sync.Cond` can wake spuriously** (documented as allowed) and has no copy check. Overlay `sync.Pool` keeps a single local slot plus a victim list rather than per-P caches.
 
 ## Behavioral inventory
 
@@ -76,9 +72,9 @@ Still stubbed or constant:
 
 ### sync and context
 
-`sync` exports the go1.27.4 type names (`Mutex`, `RWMutex`, `WaitGroup`, `Once`, `Cond`, `Pool`, `Map`). `RWMutex` serializes readers on one mutex. `Cond.Wait` uses the runtime semaphore and may wake spuriously. Overlay `sync.Pool` keeps a single local slot plus a victim list rather than per-P caches. Overlay `sync.Cond` drops the copy check.
+`sync` exports the go1.27.4 type names (`Mutex`, `RWMutex`, `WaitGroup`, `Once`, `Cond`, `Pool`, `Map`). `RWMutex` allows concurrent readers, excludes writers, and blocks new readers while a writer waits. `TryLock`, `TryRLock`, and `RLocker` match upstream. Unlock of an unlocked `RWMutex` panics. `Cond.Wait` uses the runtime semaphore and may wake spuriously. Overlay `sync.Pool` keeps a single local slot plus a victim list rather than per-P caches. Overlay `sync.Cond` drops the copy check.
 
-`context` exports the go1.27.4 names, including `AfterFunc` and `WithoutCancel`. Cause-taking constructors ignore the cause, and `Cause` reports `Err()` instead.
+`context` exports the go1.27.4 names, including `AfterFunc` and `WithoutCancel`. `WithCancelCause`, `WithDeadlineCause`, and `WithTimeoutCause` record a cause that `Cause` returns (including through `WithValue` wrappers and parent cancellation). Canceling a deadline/timeout context stops the host timer. `AfterFunc`'s stop function closes its waiter so the goroutine does not stay blocked on `Done`.
 
 ### time
 
@@ -94,7 +90,7 @@ Still stubbed or constant:
 - **log:** writes the message and optional prefix. Date, time, and file flags are ignored. Package-level `Output` is missing.
 - **math/rand/v2:** global generator is a fixed PCG seed `(1, 2)`, so every process sees the same sequence. `IntN` uses a remainder and is biased. Most distribution helpers are missing. Methods `Float32`/`Float64` exist on `*Rand` but the package-level functions of those names are missing.
 - **net:** `Pipe` and a dotted-IPv4 `ParseIP` only. IPv6 and hostnames parse as failure. `IP.String` returns `"?"` for non-IPv4. No dial, listen, or DNS.
-- **unique:** `Make` does not intern.
+- **unique:** `Make` interns per type; equal comparable values share a `Handle`.
 - **syscall/js:** `Func.Release` is a no-op. `FuncOf` callbacks are invoked with empty `this` and `args`.
 - **internal/testenv:** `GOROOT` returns `runtime.GOROOT()`. `SkipFlakyNet` does not skip.
 - **unicode/utf8:** this rewrite exports only a small subset; most utf8 entry points are missing from `std/src` (the compiler build may still satisfy some programs from the materialized GOROOT — a program compiled only against this rewrite does not see them).

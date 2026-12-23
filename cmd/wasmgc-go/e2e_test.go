@@ -941,6 +941,27 @@ func TestOsStdinE2E(t *testing.T) {
 	runOsProgram(t, "os_stdin", "piped-stdin-ok\n", nil, []byte("piped-stdin-ok\n"))
 }
 
+func TestUniqueMakeE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runOsProgram(t, "unique_make", "ok\n", nil, nil)
+}
+
+func TestContextCauseE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runOsProgram(t, "context_cause", "ok\n", nil, nil)
+}
+
+func TestRWMutexE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runOsProgram(t, "rwmutex", "ok\n", nil, nil)
+}
+
 // runOsProgram builds and runs a testdata program with optional extra env and stdin.
 func runOsProgram(t *testing.T, name, wantStdout string, extraEnv []string, stdin []byte) {
 	t.Helper()
