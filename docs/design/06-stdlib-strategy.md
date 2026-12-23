@@ -88,7 +88,7 @@ Seeded from a scan of `go1.27.4` `src`, excluding `cmd`, `runtime`, and `interna
 |---|---|
 | `math/rand/v2` | Minimal `IntN` / `New` / `NewPCG` stub for `sort` / `slices` tests. |
 | `internal/testenv` | Thin `Builder` / `OptimizationOff` / `MustHaveExec` stubs; avoids `os/exec` and `SysProcAttr`. |
-| `time` | Still a **rewrite**: `Now` / `Since` / `Sub` via `runtime.Walltime`, `Sleep` via `TimeSleep`. `Format` / `Parse` / `AppendFormat` are a thin subset (Kitchen, DateOnly, TimeOnly, RFC3339/RFC3339Nano always Z; other layouts fall back to Unix-nano decimal) — not a full upstream layout engine. |
+| `time` | Rewrite. `Now` / `Since` / `Sub` via `runtime.Walltime`, `Sleep` via timers. `LoadLocation` reads host TZif, then `time/tzdata` if imported, then the host `Intl` table. `time/tzdata` is a rewrite that registers the embedded zip; it does not use `go:linkname`. |
 
 Upstream `strings.Builder` on this pin used `abi.NoEscape`; the overlay above is what the materializer installs.
 
@@ -114,7 +114,7 @@ These are the packages the bootstrap plan compiles unchanged, once the rewrites 
 | strings | `strings`, `internal/bytealg` (generic), `unicode` |
 | bytes | `bytes` |
 | JSON | `encoding/json`, `encoding/json/v2`, `encoding/json/jsontext`. The v1 API in this pin is backed by v2 ([Go 1.27 release notes](https://go.dev/doc/go1.27)). The reflect uses that implies are the closure in `05`. |
-| time | `time`, once `runtime.walltime` and timers exist. Zone data: UTC unless the program imports `time/tzdata`. No `syscall/js` timezone lookup in v1. |
+| time | `time`, once `runtime.walltime` and timers exist. Zones: host TZif files when the host can read them; otherwise embedded data if the program imports `time/tzdata`; otherwise the host `Intl` zone, loaded one UTC year at a time. Abbreviations from `Intl` can differ from Go. A known zone is not replaced with UTC. An invalid `TZ` falls back to UTC. |
 | math used by strconv and json | `math`, generic paths |
 
 `encoding/binary` is an overlay only for the native-endian file selection under wasmgc; the rest vendors. It uses `reflect`, not an in-memory overlay, on this pin. A test file casts a pointer at an integer; tests are not the library.
@@ -133,7 +133,7 @@ The order is the bootstrap plan's library axis. Each row is usable when the row 
 6. **`reflect`, then `fmt`.** `fmt` has no `unsafe` of its own. It does not work until `reflect.Type` and `Value` can describe a struct, walk its fields, and print a map. That is the long pole.
 7. **`encoding/json`.** After `fmt` and `reflect`, including `SliceOf` and `MapOf` of the closed universe. Marshal and unmarshal of a struct, a `map[string]int`, and a `map[int]string` (the non-string key path).
 8. **`time`.** `Now`, `Since`, `Sleep`, `NewTimer`, `Tick`. Unbuffered timer channels.
-9. **`os`.** `Stdout`, `Stderr`, `Stdin`, `Args`, `Environ`, `Exit`. File operations return an error that wraps `syscall.ENOSYS`. `os.Args` comes from the host. `os/file_unix.go` is not compiled: its tag is `unix || (js && wasm)`, and `wasm` is not our arch, so the `SetFinalizer` that closes a collected `*File` is not in the binary. v1 opens no host file. A later implementation that does must `Close` in `Close`. `SetFinalizer` would not run (`04-runtime-and-abi.md`). `os/exec.go` is built (no tag) and its `AddCleanup` on a process handle is a no-op; `os/exec` stays out of v1, and a leaked `Process` would keep the handle.
+9. **`os`.** `Stdout`, `Stderr`, `Stdin`, `Args`, `Environ`, `Exit`, and `ReadFile` (host bytes on Node; the browser has no filesystem, so `ReadFile` fails there). `Open`, `Stat`, and the other file operations still fail. `os.Args` comes from the host. `os/file_unix.go` is not compiled: its tag is `unix || (js && wasm)`, and `wasm` is not our arch, so the `SetFinalizer` that closes a collected `*File` is not in the binary. `os/exec` stays out of v1.
 10. **`net/http` client via `fetch`.** Not the upstream dialer. A small `net/http` transport overlay uses `syscall/js` to call `fetch` and read the body. `ListenAndServe` is out of v1. Upstream `net/http` is large and pulls `net`, which pulls sockets. The v1 HTTP client is an overlay package path `net/http` that implements `Get`, `Head`, `Post`, and `Do` for `http` and `https` URLs and returns `ErrUnsupported` for anything that needs a dial. The rest of `net` stays out until that overlay is honest about what it does not do. When `net` is vendored, `net/fd_fake.go` (tag `js || wasip1`) is part of the build and its `SetFinalizer(fd, (*netFD).Close)` does nothing. A connection that is not `Close`d leaks the host resource. The overlay or the vendored `net` must `Close` on the explicit path and must not grow a finalizer to compensate.
 
 `crypto`, `net` for real sockets, `os/exec`, and `database/sql` are past v1. They are not rejected forever. They wait on a package-by-package checker run, not on a new ABI.

@@ -4,10 +4,20 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/achille-roussel/wasmgc-go/internal/jsglue"
 )
+
+func TestNoStaticNodeImport(t *testing.T) {
+	if strings.Contains(jsglue.Source, `from "node:`) || strings.Contains(jsglue.Source, `from 'node:`) {
+		t.Fatal("wasmgc.js has a static node: import; browsers cannot load it")
+	}
+	if !strings.Contains(jsglue.Source, `import("node:fs")`) {
+		t.Fatal("wasmgc.js should load node:fs dynamically")
+	}
+}
 
 func TestMatchesLib(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)

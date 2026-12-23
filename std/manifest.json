@@ -123,7 +123,11 @@
     },
     "time": {
       "tier": "rewrite",
-      "notes": "M9: Now/Since/Sub via runtime.Walltime; Sleep via TimeSleep; vendor later"
+      "notes": "IANA zones from host files, else time/tzdata, else host Intl; Sleep via TimeSleep"
+    },
+    "time/tzdata": {
+      "tier": "rewrite",
+      "notes": "Embedded zoneinfo.zip registered with time.RegisterEmbeddedTZData"
     },
     "sort": {
       "tier": "vendor"

@@ -55,6 +55,7 @@ var hostImportIR = []struct {
 	{"runtime.getArg", "runtime.getArg", false},
 	{"runtime.getEnv", "runtime.getEnv", false},
 	{"runtime.readFile", "runtime.readFile", false},
+	{"runtime.zoneDump", "runtime.zoneDump", false},
 	// syscall/js host imports (07); reachability-gated like clocks/args.
 	{"syscall.js.jsGet", "js.get", false},
 	{"syscall.js.jsSet", "js.set", false},
@@ -136,6 +137,10 @@ func (g *gen) needsHostImport(irName string) bool {
 	if irName == "runtime.readFile" {
 		gs := g.m.LookupFunc("runtime.HostReadFile")
 		return gs != nil && emptyPrintBody(gs) && g.callsHost("runtime.HostReadFile")
+	}
+	if irName == "runtime.zoneDump" {
+		gs := g.m.LookupFunc("runtime.HostZoneYear")
+		return gs != nil && emptyPrintBody(gs) && g.callsHost("runtime.HostZoneYear")
 	}
 	// js.value / js.stringCopy are called from string-bridge fills.
 	if irName == "syscall.js.jsValue" {
@@ -340,6 +345,9 @@ func (g *gen) emitFuncBodies() error {
 		case f.Name == "runtime.HostReadFile" && g.fillHostReadFile:
 			g.wm.AddCode(g.bodyHostReadFile())
 			continue
+		case f.Name == "runtime.HostZoneYear" && g.fillHostZoneYear:
+			g.wm.AddCode(g.bodyHostZoneYear())
+			continue
 		case f.Name == "syscall.js.valueOfString" && g.fillJSValueOfString:
 			g.wm.AddCode(g.bodyJSValueOfString())
 			continue
@@ -453,7 +461,6 @@ func (g *gen) emitFunc(f *ir.Func) (wasm.Code, error) {
 	}
 	return wasm.CodeFrom(fe.locals, fe.enc), nil
 }
-
 
 func (g *gen) addDeclarativeRefFuncs() {
 	seen := map[uint32]bool{}

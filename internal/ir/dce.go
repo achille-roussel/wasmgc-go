@@ -110,6 +110,9 @@ func goexitCalledFromLive(m *Module) bool {
 	if live["runtime.HostReadFile"] {
 		mark("runtime.readFile")
 	}
+	if live["runtime.HostZoneYear"] {
+		mark("runtime.zoneDump")
+	}
 	if live["syscall.js.valueOfString"] {
 		mark("syscall.js.jsValue")
 	}
@@ -305,6 +308,9 @@ func PruneUnreachable(m *Module) {
 		}
 		if liveFn["runtime.HostReadFile"] {
 			markFn("runtime.readFile")
+		}
+		if liveFn["runtime.HostZoneYear"] {
+			markFn("runtime.zoneDump")
 		}
 		// Codegen wraps goroutine entries and calls goexitDone after
 		// $go.goexit; that call is not in IR yet when DCE runs.

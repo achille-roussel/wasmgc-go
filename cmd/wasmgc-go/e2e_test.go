@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1196,6 +1197,41 @@ func TestTimeZonesE2E(t *testing.T) {
 	}
 }
 
+// TestHostIntlZonesE2E forces the Intl fallback (WASMGC_HOST_TZ) and compares
+// offsets and IsDST to host Go across 1970–2110, including Istanbul 2016.
+func TestHostIntlZonesE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runHostTZMode(t, "check", "", true)
+}
+
+// TestInvalidTZFallbackE2E: an unrecognized TZ falls back to UTC without panic.
+func TestInvalidTZFallbackE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	got := runWasmTZProgram(t, "time_host_tz", []string{"invalid_tz"}, "Invalid/Zone", false)
+	if !strings.Contains(got, "LocalName UTC") {
+		t.Fatalf("want LocalName UTC, got %q", got)
+	}
+	if !strings.Contains(got, "Local UTC 0 dst=false") {
+		t.Fatalf("want UTC local instant, got %q", got)
+	}
+}
+
+// TestHostZoneLatencyE2E: a cold Intl year lookup must finish well under 50ms.
+func TestHostZoneLatencyE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	got := runWasmTZProgram(t, "time_host_tz", []string{"latency"}, "", true)
+	if !strings.Contains(got, "OK\n") || strings.Contains(got, "SLOW") {
+		t.Fatalf("latency check failed: %q", got)
+	}
+	t.Log(strings.TrimSpace(got))
+}
+
 // runHostMatch builds a stdlib program and requires combined output and exit
 // status to match the host Go binary under the same TZ (empty TZ leaves the host zone).
 func runHostMatch(t *testing.T, name, tz string) {
@@ -1266,4 +1302,134 @@ func runHostMatch(t *testing.T, name, tz string) {
 		t.Fatalf("mismatch vs host go\nwasm exit %d output=%q\nhost exit %d output=%q",
 			ec, wasmAll, hostEC, hostAll)
 	}
+}
+
+func runHostTZMode(t *testing.T, mode, tz string, forceHost bool) {
+	t.Helper()
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	dir := t.TempDir()
+	srcDir := filepath.Join("testdata", "time_host_tz")
+	for _, n := range []string{"main.go", "go.mod"} {
+		data, err := os.ReadFile(filepath.Join(srcDir, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, n), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hostEnv := os.Environ()
+	if tz != "" {
+		hostEnv = append(hostEnv, "TZ="+tz)
+	}
+	hostBin := filepath.Join(dir, "host.bin")
+	buildHost := exec.Command("go", "build", "-o", hostBin, ".")
+	buildHost.Dir = dir
+	if out, err := buildHost.CombinedOutput(); err != nil {
+		t.Fatalf("host go build: %v\n%s", err, out)
+	}
+	hostArgs := []string{}
+	if mode != "" && mode != "check" {
+		hostArgs = append(hostArgs, mode)
+	} else if mode == "check" {
+		hostArgs = append(hostArgs, "check")
+	}
+	host := exec.Command(hostBin, hostArgs...)
+	host.Dir = dir
+	host.Env = hostEnv
+	hostOut, err := host.CombinedOutput()
+	if err != nil {
+		t.Fatalf("host run: %v\n%s", err, hostOut)
+	}
+
+	wasmOut := runWasmTZProgram(t, "time_host_tz", hostArgs, tz, forceHost)
+	if err := compareHostTZSpan(string(hostOut), wasmOut); err != nil {
+		t.Fatalf("Intl host-tz mismatch: %v\nwasm:\n%s\nhost:\n%s", err, wasmOut, hostOut)
+	}
+}
+
+func TestCompareHostTZSpanDublin(t *testing.T) {
+	host := "Europe/Dublin 2016-01-15T12:00:00Z 0 dst=true\nEurope/Paris 2016-07-15T12:00:00Z 7200 dst=true\n"
+	got := "Europe/Dublin 2016-01-15T12:00:00Z 0 dst=false\nEurope/Paris 2016-07-15T12:00:00Z 7200 dst=true\n"
+	if err := compareHostTZSpan(host, got); err != nil {
+		t.Fatalf("Dublin IsDST may differ: %v", err)
+	}
+	bad := "Europe/Dublin 2016-01-15T12:00:00Z 3600 dst=false\nEurope/Paris 2016-07-15T12:00:00Z 7200 dst=true\n"
+	if err := compareHostTZSpan(host, bad); err == nil {
+		t.Fatal("want offset mismatch for Dublin")
+	}
+}
+
+// compareHostTZSpan compares time_host_tz "check" output. Offsets must match
+// for every zone. IsDST must match except Europe/Dublin, where Intl cannot
+// expose IANA's negative-DST bit (see docs/stdlib-gaps.md).
+func compareHostTZSpan(host, got string) error {
+	hostLines := strings.Split(strings.TrimSpace(host), "\n")
+	gotLines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(hostLines) != len(gotLines) {
+		return fmt.Errorf("line count host %d got %d", len(hostLines), len(gotLines))
+	}
+	for i := range hostLines {
+		hf := strings.Fields(hostLines[i])
+		gf := strings.Fields(gotLines[i])
+		// zone instant offset dst=...
+		if len(hf) < 4 || len(gf) < 4 {
+			return fmt.Errorf("line %d: host %q got %q", i, hostLines[i], gotLines[i])
+		}
+		if hf[0] != gf[0] || hf[1] != gf[1] || hf[2] != gf[2] {
+			return fmt.Errorf("line %d: host %q got %q", i, hostLines[i], gotLines[i])
+		}
+		if hf[0] == "Europe/Dublin" {
+			continue
+		}
+		if hf[3] != gf[3] {
+			return fmt.Errorf("line %d IsDST: host %q got %q", i, hostLines[i], gotLines[i])
+		}
+	}
+	return nil
+}
+
+func runWasmTZProgram(t *testing.T, name string, args []string, tz string, forceHost bool) string {
+	t.Helper()
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	dir := t.TempDir()
+	srcDir := filepath.Join("testdata", name)
+	for _, n := range []string{"main.go", "go.mod"} {
+		data, err := os.ReadFile(filepath.Join(srcDir, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, n), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exe := buildDriver(t)
+	goroot := materializeGOROOT(t, exe)
+	cmdArgs := []string{"run", "-goroot", goroot, "."}
+	if len(args) > 0 {
+		cmdArgs = append(cmdArgs, "--")
+		cmdArgs = append(cmdArgs, args...)
+	}
+	cmd := exec.Command(exe, cmdArgs...)
+	cmd.Dir = dir
+	env := append([]string{}, os.Environ()...)
+	env = append(env, "PATH="+jspiNodePATH())
+	if tz != "" {
+		env = append(env, "TZ="+tz)
+	}
+	if forceHost {
+		env = append(env, "WASMGC_HOST_TZ=1")
+	}
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("wasm run: %v\nstdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
+	return stdout.String() + stderr.String()
 }

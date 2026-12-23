@@ -202,6 +202,201 @@ func (g *gen) bodyGetEnvString() wasm.Code {
 	return wasm.CodeFrom(locals, enc)
 }
 
+// HostZoneYear(name, year): copy the zone name into linear memory, query/copy
+// via zoneDump(name, year, ...), and build a Go string. Empty name means the
+// host local zone. Returns (string, i32 bool).
+//
+// Params: 0=name, 1=year. Locals: 2=data, 3=off, 4=nameLen, 5=i, 6=n, 7=j, 8=arr
+func (g *gen) bodyHostZoneYear() wasm.Code {
+	strIdx := g.types.ByName["$go.string"]
+	bytesIdx := g.types.ByName["$go.bytes"]
+	zoneDump := g.funcs["runtime.zoneDump"]
+	enc := wasm.NewEncoder()
+
+	const (
+		locName    = 0
+		locYear    = 1
+		locData    = 2
+		locOff     = 3
+		locNameLen = 4
+		locI       = 5
+		locN       = 6
+		locJ       = 7
+		locArr     = 8
+	)
+
+	strRef := wasm.Ref(wasm.TypeIndexHeap(strIdx))
+	bytesRef := wasm.Ref(wasm.TypeIndexHeap(bytesIdx))
+
+	enc.LocalGet(locName)
+	enc.StructGet(strIdx, 0)
+	enc.LocalSet(locData)
+	enc.LocalGet(locName)
+	enc.StructGet(strIdx, 1)
+	enc.LocalSet(locOff)
+	enc.LocalGet(locName)
+	enc.StructGet(strIdx, 2)
+	enc.LocalSet(locNameLen)
+
+	enc.Block(wasm.BlockEmpty())
+	enc.Loop(wasm.BlockEmpty())
+	enc.MemorySize()
+	enc.I32Const(65536)
+	enc.I32Mul()
+	enc.LocalGet(locNameLen)
+	enc.I32GeU()
+	enc.BrIf(1)
+	enc.I32Const(1)
+	enc.MemoryGrow()
+	enc.Drop()
+	enc.Br(0)
+	enc.End()
+	enc.End()
+
+	enc.I32Const(0)
+	enc.LocalSet(locI)
+	enc.Block(wasm.BlockEmpty())
+	enc.Loop(wasm.BlockEmpty())
+	enc.LocalGet(locI)
+	enc.LocalGet(locNameLen)
+	enc.I32GeU()
+	enc.BrIf(1)
+	enc.LocalGet(locI)
+	enc.LocalGet(locData)
+	enc.LocalGet(locOff)
+	enc.LocalGet(locI)
+	enc.I32Add()
+	enc.ArrayGetU(bytesIdx)
+	enc.I32Store8(0, 0)
+	enc.LocalGet(locI)
+	enc.I32Const(1)
+	enc.I32Add()
+	enc.LocalSet(locI)
+	enc.Br(0)
+	enc.End()
+	enc.End()
+
+	// n = zoneDump(0, nameLen, year, 0, 0)
+	enc.I32Const(0)
+	enc.LocalGet(locNameLen)
+	enc.LocalGet(locYear)
+	enc.I32Const(0)
+	enc.I32Const(0)
+	enc.Call(zoneDump)
+	enc.LocalSet(locN)
+
+	enc.LocalGet(locN)
+	enc.I32Const(0)
+	enc.I32LtS()
+	enc.If(wasm.BlockEmpty())
+	enc.I32Const(0)
+	enc.ArrayNewDefault(bytesIdx)
+	enc.I32Const(0)
+	enc.I32Const(0)
+	enc.StructNew(strIdx)
+	enc.I32Const(0)
+	enc.Return()
+	enc.End()
+
+	enc.LocalGet(locN)
+	enc.I32Eqz()
+	enc.If(wasm.BlockEmpty())
+	enc.I32Const(0)
+	enc.ArrayNewDefault(bytesIdx)
+	enc.I32Const(0)
+	enc.I32Const(0)
+	enc.StructNew(strIdx)
+	enc.I32Const(1)
+	enc.Return()
+	enc.End()
+
+	enc.Block(wasm.BlockEmpty())
+	enc.Loop(wasm.BlockEmpty())
+	enc.MemorySize()
+	enc.I32Const(65536)
+	enc.I32Mul()
+	enc.LocalGet(locN)
+	enc.I32GeU()
+	enc.BrIf(1)
+	enc.I32Const(1)
+	enc.MemoryGrow()
+	enc.Drop()
+	enc.Br(0)
+	enc.End()
+	enc.End()
+
+	enc.I32Const(0)
+	enc.LocalSet(locI)
+	enc.Block(wasm.BlockEmpty())
+	enc.Loop(wasm.BlockEmpty())
+	enc.LocalGet(locI)
+	enc.LocalGet(locNameLen)
+	enc.I32GeU()
+	enc.BrIf(1)
+	enc.LocalGet(locI)
+	enc.LocalGet(locData)
+	enc.LocalGet(locOff)
+	enc.LocalGet(locI)
+	enc.I32Add()
+	enc.ArrayGetU(bytesIdx)
+	enc.I32Store8(0, 0)
+	enc.LocalGet(locI)
+	enc.I32Const(1)
+	enc.I32Add()
+	enc.LocalSet(locI)
+	enc.Br(0)
+	enc.End()
+	enc.End()
+
+	// zoneDump(0, nameLen, year, 0, n)
+	enc.I32Const(0)
+	enc.LocalGet(locNameLen)
+	enc.LocalGet(locYear)
+	enc.I32Const(0)
+	enc.LocalGet(locN)
+	enc.Call(zoneDump)
+	enc.Drop()
+
+	enc.LocalGet(locN)
+	enc.ArrayNewDefault(bytesIdx)
+	enc.LocalSet(locArr)
+
+	enc.I32Const(0)
+	enc.LocalSet(locJ)
+	enc.Block(wasm.BlockEmpty())
+	enc.Loop(wasm.BlockEmpty())
+	enc.LocalGet(locJ)
+	enc.LocalGet(locN)
+	enc.I32GeU()
+	enc.BrIf(1)
+	enc.LocalGet(locArr)
+	enc.LocalGet(locJ)
+	enc.LocalGet(locJ)
+	enc.I32Load8U(0, 0)
+	enc.ArraySet(bytesIdx)
+	enc.LocalGet(locJ)
+	enc.I32Const(1)
+	enc.I32Add()
+	enc.LocalSet(locJ)
+	enc.Br(0)
+	enc.End()
+	enc.End()
+
+	enc.LocalGet(locArr)
+	enc.I32Const(0)
+	enc.LocalGet(locN)
+	enc.StructNew(strIdx)
+	enc.I32Const(1)
+
+	locals := []wasm.Local{
+		{Count: 1, Type: bytesRef},   // data
+		{Count: 5, Type: wasm.I32()}, // off, nameLen, i, n, j
+		{Count: 1, Type: bytesRef},   // arr
+	}
+	_ = strRef
+	return wasm.CodeFrom(locals, enc)
+}
+
 // HostReadFile(path): copy path into linear memory, query/copy via readFile,
 // build a []byte and found flag. Missing files return (nil, false).
 //

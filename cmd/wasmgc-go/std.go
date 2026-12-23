@@ -27,6 +27,8 @@ func cmdStd(args []string) int {
 		return cmdStdMaterialize(args[1:])
 	case "inventory":
 		return cmdStdInventory(args[1:])
+	case "gaps":
+		return cmdStdGaps(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "wasmgc-go std: unknown subcommand %q\n", args[0])
 		return 2
@@ -137,6 +139,25 @@ func cmdStdCheck(args []string) int {
 	if fail > 0 {
 		return 1
 	}
+	return 0
+}
+
+func cmdStdGaps(args []string) int {
+	fs := flag.NewFlagSet("std gaps", flag.ExitOnError)
+	goos := fs.String("goos", "js", "upstream GOOS for the file set")
+	goarch := fs.String("goarch", "wasm", "upstream GOARCH for the file set")
+	_ = fs.Parse(args)
+	p, err := modulePaths()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	rep, err := stdlib.Gaps(p, *goos, *goarch)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Print(stdlib.FormatGaps(rep))
 	return 0
 }
 

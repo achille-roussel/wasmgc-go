@@ -25,6 +25,13 @@ type Location struct {
 	cacheStart int64
 	cacheEnd   int64
 	cacheZone  *zone
+
+	// hostName is the IANA name for an Intl-backed location. When non-empty,
+	// years are loaded on demand through runtime.HostZoneYear.
+	// hostYears lists UTC years already probed (a slice, not a map: fmt hello
+	// already links time via os, and a map field would pull the map runtime).
+	hostName  string
+	hostYears []int
 }
 
 type zone struct {
@@ -82,6 +89,9 @@ func FixedZone(name string, offset int) *Location {
 
 func (l *Location) lookup(sec int64) (name string, offset int, start, end int64, isDST bool) {
 	l = l.get()
+	if l.hostName != "" {
+		l.ensureHostYear(unixUTCYear(sec))
+	}
 
 	if len(l.zone) == 0 {
 		return "UTC", 0, alpha, omega, false
@@ -203,26 +213,38 @@ func LoadLocation(name string) (*Location, error) {
 	if containsDotDot(name) || name[0] == '/' || name[0] == '\\' {
 		return nil, errLocation
 	}
-	zoneinfoOnce.Do(func() {
-		env, _ := runtime.Getenv("ZONEINFO")
-		zoneinfo = &env
-	})
 	var firstErr error
-	if zoneinfo != nil && *zoneinfo != "" {
-		if zoneData, err := loadTzinfoFromDirOrZip(*zoneinfo, name); err == nil {
-			if z, err := LoadLocationFromTZData(name, zoneData); err == nil {
-				return z, nil
-			} else {
+	if !hostZonesOnly() {
+		zoneinfoOnce.Do(func() {
+			env, _ := runtime.Getenv("ZONEINFO")
+			zoneinfo = &env
+		})
+		if zoneinfo != nil && *zoneinfo != "" {
+			if zoneData, err := loadTzinfoFromDirOrZip(*zoneinfo, name); err == nil {
+				if z, err := LoadLocationFromTZData(name, zoneData); err == nil {
+					return z, nil
+				} else {
+					firstErr = err
+				}
+			} else if err != errNoZoneFile {
 				firstErr = err
 			}
-		} else if err != errNoZoneFile {
+		}
+		if z, err := loadLocation(name, platformZoneSources); err == nil {
+			return z, nil
+		} else if firstErr == nil {
+			firstErr = err
+		}
+		if z, err := loadEmbeddedTZData(name); err == nil {
+			return z, nil
+		} else if firstErr == nil && err != errNoZoneFile {
 			firstErr = err
 		}
 	}
-	if z, err := loadLocation(name, platformZoneSources); err == nil {
+	// No zone file and no embedded tzdata: ask the host (Intl in the browser).
+	// A known IANA name must not fall through to UTC.
+	if z, ok := loadHostLocation(name); ok {
 		return z, nil
-	} else if firstErr == nil {
-		firstErr = err
 	}
 	if firstErr != nil {
 		return nil, firstErr
@@ -246,10 +268,25 @@ func initLocal() {
 	tz, ok := runtime.Getenv("TZ")
 	switch {
 	case !ok:
+		if hostZonesOnly() {
+			if z, ok := loadHostLocation(""); ok {
+				localLoc = *z
+				return
+			}
+			break
+		}
 		z, err := loadLocation("localtime", []string{"/etc"})
 		if err == nil {
 			localLoc = *z
 			localLoc.name = "Local"
+			return
+		}
+		// Browser and other hosts without /etc/localtime: Local's IANA name
+		// comes from the host (Intl.DateTimeFormat().resolvedOptions().timeZone).
+		if z, ok := loadHostLocation(""); ok {
+			// Keep the IANA name from Intl. A filesystem Local is named "Local";
+			// a browser has no zone file, and callers need the host zone name.
+			localLoc = *z
 			return
 		}
 	case tz != "":
@@ -266,13 +303,16 @@ func initLocal() {
 				}
 				return
 			}
+			// Match upstream: an unloadable TZ file falls back to UTC.
 		} else if tz != "" && tz != "UTC" {
-			if z, err := loadLocation(tz, platformZoneSources); err == nil {
+			if z, err := LoadLocation(tz); err == nil {
 				localLoc = *z
 				return
 			}
+			// Match upstream: an unrecognized TZ name falls back to UTC.
 		}
 	}
+	// TZ unset and the host has no zone, TZ empty / UTC, or TZ unloadable.
 	localLoc = Location{name: "UTC"}
 }
 
@@ -602,6 +642,10 @@ func loadTzinfoFromZip(zipfile, name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return tzifFromZipBytes(data, name, zipfile)
+}
+
+func tzifFromZipBytes(data []byte, name, zipfile string) ([]byte, error) {
 	const (
 		zecheader = 0x06054b50
 		zcheader  = 0x02014b50

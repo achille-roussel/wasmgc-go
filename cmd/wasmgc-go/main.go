@@ -45,5 +45,6 @@ commands:
   std check       type-check and unsafe-check manifest-supported packages
   std materialize build the cache GOROOT for the pin
   std inventory   scan packages for unsafe/finalizer/dynamic-reflect sites
+  std gaps        list rewrite APIs missing versus upstream (default js/wasm)
 `)
 }

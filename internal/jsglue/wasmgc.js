@@ -23,11 +23,6 @@ function requireJSPI() {
   }
 }
 
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { writeSync } from "node:fs";
-
 const SUSPENDING_IMPORTS = new Set([
   "runtime.park",
   "runtime.gosched",
@@ -35,7 +30,29 @@ const SUSPENDING_IMPORTS = new Set([
   "js.httpGet",
 ]);
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+// Node builtins are loaded only on Node. A static "node:" import makes the
+// browser refuse the module, and docs/design/07 requires one glue file.
+let nodeFS = null;
+let nodePath = null;
+let nodeURL = null;
+
+function isNode() {
+  return typeof process !== "undefined" && !!(process.versions && process.versions.node);
+}
+
+async function ensureNode() {
+  if (!isNode() || nodeFS) return;
+  nodeFS = await import("node:fs");
+  nodePath = await import("node:path");
+  nodeURL = await import("node:url");
+}
+
+// Harnesses import this module and then call buildImports synchronously.
+// Finish the Node load during module evaluation so writeSync and readFile
+// are available before the first import runs.
+if (isNode()) {
+  await ensureNode();
+}
 
 function parseArgs(argv) {
   // node lib/wasmgc.js [wasm-path] [-- args...]
@@ -60,16 +77,17 @@ function parseArgs(argv) {
   }
   if (wasmPath === null) {
     // Default: sibling empty M0 module for smoke tests, else prog.wasm next to this file.
-    const m0 = resolve(__dirname, "..", "testdata", "m0", "empty.wasm");
-    const sibling = resolve(__dirname, "prog.wasm");
+    const dir = nodePath.dirname(nodeURL.fileURLToPath(import.meta.url));
+    const m0 = nodePath.resolve(dir, "..", "testdata", "m0", "empty.wasm");
+    const sibling = nodePath.resolve(dir, "prog.wasm");
     try {
-      readFileSync(m0);
+      nodeFS.readFileSync(m0);
       wasmPath = m0;
     } catch {
       wasmPath = sibling;
     }
   }
-  return { wasmPath: resolve(wasmPath), programArgs };
+  return { wasmPath: nodePath.resolve(wasmPath), programArgs };
 }
 
 function goExit(code) {
@@ -77,6 +95,232 @@ function goExit(code) {
   err.name = "GoExit";
   err.code = code | 0;
   throw err;
+}
+
+function hostExit(opts, code) {
+  code = code | 0;
+  if (opts && typeof opts.onExit === "function") {
+    opts.onExit(code);
+  }
+  // Node CLI exits the process. The browser must not: the page stays up and
+  // runWasm resolves with the code (docs/design/07).
+  if (opts && opts.exitProcess && typeof process !== "undefined" && typeof process.exit === "function") {
+    process.exit(code);
+  }
+}
+
+function programArgsOf(opts) {
+  if (opts && opts.programArgs) return opts.programArgs;
+  if (typeof globalThis.goArgs !== "undefined" && globalThis.goArgs != null) {
+    return Array.from(globalThis.goArgs);
+  }
+  return [];
+}
+
+function writeHost(fd, bytes, opts) {
+  // Copy: the memory view is only valid for this turn, and a callback may retain it.
+  const copy = bytes.slice();
+  if (fd === 2) {
+    if (opts && typeof opts.stderr === "function") {
+      opts.stderr(copy);
+      return;
+    }
+  } else if (opts && typeof opts.stdout === "function") {
+    opts.stdout(copy);
+    return;
+  }
+  if (nodeFS && typeof process !== "undefined" && process.stdout) {
+    nodeFS.writeSync(fd === 2 ? 2 : 1, copy);
+    return;
+  }
+  // Browser default (07): decode the chunk. fd 2 goes to console.error.
+  const text = new TextDecoder().decode(copy);
+  if (fd === 2) console.error(text);
+  else console.log(text);
+}
+
+const zoneYearCache = new Map(); // key: tz + ":" + year → text
+
+function parseGMTOffset(text) {
+  const m = /GMT(?:([+-])(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?)?/.exec(text);
+  if (!m) return null;
+  if (!m[1]) return 0;
+  const sign = m[1] === "-" ? -1 : 1;
+  return sign * ((+m[2]) * 3600 + (+(m[3] || 0)) * 60 + (+(m[4] || 0)));
+}
+
+function zoneFormatters(tz) {
+  return {
+    off: new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "longOffset" }),
+    abbr: new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "short" }),
+    long: new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "long" }),
+    resolved: null,
+  };
+}
+
+function partName(fmt, ms) {
+  const parts = fmt.formatToParts(new Date(ms));
+  for (const p of parts) {
+    if (p.type === "timeZoneName") return p.value;
+  }
+  return "";
+}
+
+// zoneYearText builds one UTC year's transitions from Intl.
+// Empty name means the runtime local zone. Abbreviations are the host's short
+// names and can differ from Go's TZif abbreviations; offsets are seconds east of UTC.
+// IsDST uses long names (Daylight/Summer) and whether the year has a returning
+// offset toggle (not a one-way permanent shift like Europe/Istanbul 2016).
+function zoneYearText(name, year) {
+  let tz = name;
+  if (!tz) {
+    try {
+      tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch {
+      return null;
+    }
+  }
+  if (!tz) return null;
+  year |= 0;
+  const cacheKey = tz + ":" + year;
+  if (zoneYearCache.has(cacheKey)) return zoneYearCache.get(cacheKey);
+
+  let fmts;
+  try {
+    fmts = zoneFormatters(tz);
+  } catch {
+    return null;
+  }
+  const resolved = fmts.off.resolvedOptions().timeZone || tz;
+  fmts.resolved = resolved;
+
+  function offsetAt(ms) {
+    return parseGMTOffset(fmts.off.format(new Date(ms)));
+  }
+
+  // Coarse probe across the year (and a day past the end), then binary-search
+  // any change in offset or in the long-name DST hint. Same-offset name changes
+  // matter for Europe/Istanbul 2016 (EEST → Türkiye Standard Time at +03).
+  const start = Date.UTC(year, 0, 1);
+  const end = Date.UTC(year + 1, 0, 2);
+  const step = 12 * 3600 * 1000;
+
+  function longDST(ms) {
+    return /daylight|summer/i.test(partName(fmts.long, ms));
+  }
+  function sampleAt(ms) {
+    const off = offsetAt(ms);
+    if (off == null) return null;
+    return { ms, off, summer: longDST(ms) };
+  }
+
+  const samples = [];
+  for (let ms = start; ms <= end; ms += step) {
+    const s = sampleAt(ms);
+    if (!s) return null;
+    samples.push(s);
+  }
+  if (samples.length === 0) return null;
+
+  function changed(a, b) {
+    return a.off !== b.off || a.summer !== b.summer;
+  }
+
+  const points = [samples[0]];
+  for (let i = 1; i < samples.length; i++) {
+    if (!changed(samples[i - 1], samples[i])) continue;
+    let lo = samples[i - 1].ms;
+    let hi = samples[i].ms;
+    const before = samples[i - 1];
+    while (hi - lo > 1000) {
+      const mid = lo + Math.floor((hi - lo) / 2000) * 1000;
+      const s = sampleAt(mid);
+      if (!s) return null;
+      if (!changed(before, s)) lo = mid;
+      else hi = mid;
+    }
+    const s = sampleAt(hi);
+    if (!s) return null;
+    points.push(s);
+  }
+
+  // Compress consecutive identical (off, summer) states.
+  const segs = [];
+  for (const p of points) {
+    if (segs.length === 0 || segs[segs.length - 1].off !== p.off || segs[segs.length - 1].summer !== p.summer) {
+      segs.push(p);
+    }
+  }
+
+  // Returning offset toggle (A→B→A). A one-way permanent shift does not return.
+  const offSeq = [];
+  for (const s of segs) {
+    if (offSeq.length === 0 || offSeq[offSeq.length - 1] !== s.off) offSeq.push(s.off);
+  }
+  let toggles = false;
+  for (let i = 0; i < offSeq.length; i++) {
+    for (let j = i + 2; j < offSeq.length; j++) {
+      if (offSeq[j] === offSeq[i]) toggles = true;
+    }
+  }
+  let maxOff = segs[0].off;
+  for (const s of segs) {
+    if (s.off > maxOff) maxOff = s.off;
+  }
+
+  function isDST(ms, off, summer) {
+    if (summer) return true;
+    const long = partName(fmts.long, ms);
+    const hasStandard = /standard/i.test(long);
+    // Returning toggle: larger offset is DST even when named "Standard"
+    // (Europe/Dublin summer is "Irish Standard Time").
+    if (toggles && off === maxOff) return true;
+    if (hasStandard) return false;
+    if (toggles) return off === maxOff;
+    return false;
+  }
+
+  const yearStart = Math.floor(Date.UTC(year, 0, 1) / 1000);
+  const yearEnd = Math.floor(Date.UTC(year + 1, 0, 1) / 1000);
+  const transitions = [];
+  for (const s of segs) {
+    const unix = Math.floor(s.ms / 1000);
+    if (unix > yearEnd) continue;
+    if (transitions.length === 0 && unix > yearStart) {
+      const abbr0 = (partName(fmts.abbr, start) || "UTC").replace(/\s+/g, "_");
+      const dst0 = isDST(start, segs[0].off, segs[0].summer) ? 1 : 0;
+      transitions.push(`${yearStart} ${segs[0].off} ${dst0} ${abbr0}`);
+    }
+    if (unix < yearStart && transitions.length > 0) continue;
+    const when = unix < yearStart ? yearStart : unix;
+    if (transitions.length > 0) {
+      const prev = transitions[transitions.length - 1].split(" ");
+      if (+prev[0] === when) continue;
+    }
+    const abbr = (partName(fmts.abbr, s.ms) || "UTC").replace(/\s+/g, "_");
+    const dst = isDST(s.ms, s.off, s.summer) ? 1 : 0;
+    transitions.push(`${when} ${s.off} ${dst} ${abbr}`);
+  }
+  if (transitions.length === 0) {
+    const abbr = (partName(fmts.abbr, start) || "UTC").replace(/\s+/g, "_");
+    const off = segs[0].off;
+    const dst = isDST(start, off, segs[0].summer) ? 1 : 0;
+    transitions.push(`${yearStart} ${off} ${dst} ${abbr}`);
+  }
+
+  const text = resolved + "\n" + transitions.join("\n") + "\n";
+  zoneYearCache.set(cacheKey, text);
+  if (resolved !== tz) zoneYearCache.set(resolved + ":" + year, text);
+  return text;
+}
+
+function copyOut(mem, bytes, outPtr, max) {
+  const cap = max >>> 0;
+  const n = bytes.length < cap ? bytes.length : cap;
+  if (n > 0) {
+    new Uint8Array(mem.buffer, outPtr >>> 0, n).set(bytes.subarray(0, n));
+  }
+  return bytes.length | 0;
 }
 
 /** Host-side park/ready/spawn/timer state for one instantiation. */
@@ -142,15 +386,11 @@ function createScheduler(opts) {
         p.catch((err) => {
           if (err && err.name === "GoExit") {
             exited = true;
-            if (typeof process !== "undefined" && process.exit) {
-              process.exit(err.code | 0);
-            }
+            hostExit(opts, err.code | 0);
             return;
           }
           console.error(err);
-          if (typeof process !== "undefined" && process.exit) {
-            process.exit(1);
-          }
+          hostExit(opts, 1);
         });
       }
     }, 0);
@@ -259,22 +499,14 @@ function buildImports(module, opts) {
         fn = (fd, ptr, n) => {
           const mem = getMemory();
           const bytes = new Uint8Array(mem.buffer, ptr >>> 0, n >>> 0);
-          if (typeof process !== "undefined" && process.stdout) {
-            writeSync(fd === 2 ? 2 : 1, bytes);
-          } else {
-            const text = new TextDecoder().decode(bytes);
-            if (fd === 2) console.error(text);
-            else console.log(text);
-          }
+          writeHost(fd, bytes, opts);
           return n | 0;
         };
         break;
       case "runtime.exit":
         fn = (code) => {
           sched.markExited();
-          if (typeof process !== "undefined" && process.exit) {
-            process.exit(code | 0);
-          }
+          hostExit(opts, code | 0);
           goExit(code | 0);
         };
         break;
@@ -322,13 +554,13 @@ function buildImports(module, opts) {
       case "runtime.getArgc":
         // argv[0] is a synthetic program name; remaining slots are programArgs
         // (matches Go os.Args after `// run arg1 arg2` → len 3).
-        fn = () => ((opts.programArgs?.length ?? 0) + 1) | 0;
+        fn = () => (programArgsOf(opts).length + 1) | 0;
         break;
       case "runtime.getArg":
         // Copy argv[i] UTF-8 into linear memory at ptr (up to max bytes).
         // Returns the full byte length so max=0 queries length (07).
         fn = (i, ptr, max) => {
-          const args = opts.programArgs ?? [];
+          const args = programArgsOf(opts);
           const idx = i | 0;
           let s = "";
           if (idx === 0) {
@@ -360,8 +592,11 @@ function buildImports(module, opts) {
           if (!path) {
             return -1;
           }
+          if (!nodeFS) {
+            return -1;
+          }
           try {
-            const buf = readFileSync(path);
+            const buf = nodeFS.readFileSync(path);
             const cap = max >>> 0;
             const n = buf.length < cap ? buf.length : cap;
             if (n > 0) {
@@ -371,6 +606,18 @@ function buildImports(module, opts) {
           } catch {
             return -1;
           }
+        };
+        break;
+      case "runtime.zoneDump":
+        // zoneDump(namePtr, nameLen, year, outPtr, max) → byte length, or -1.
+        // max=0 queries length. Empty name dumps the local zone for that UTC year.
+        fn = (namePtr, nameLen, year, outPtr, max) => {
+          const mem = getMemory();
+          const nameBytes = new Uint8Array(mem.buffer, namePtr >>> 0, nameLen >>> 0);
+          const name = new TextDecoder().decode(nameBytes);
+          const text = zoneYearText(name, year);
+          if (text == null) return -1;
+          return copyOut(mem, new TextEncoder().encode(text), outPtr, max);
         };
         break;
       case "runtime.getEnv":
@@ -384,7 +631,7 @@ function buildImports(module, opts) {
             keyLen >>> 0,
           );
           const key = new TextDecoder().decode(keyBytes);
-          const env = typeof process !== "undefined" && process.env ? process.env : {};
+          const env = (opts && opts.env) || (typeof process !== "undefined" && process.env ? process.env : {});
           if (!Object.prototype.hasOwnProperty.call(env, key)) {
             return -1;
           }
@@ -568,6 +815,9 @@ function buildImports(module, opts) {
 
 async function runInstance(instance, opts) {
   requireJSPI();
+  if (opts.exitProcess === undefined) {
+    opts.exitProcess = isNode();
+  }
 
   if (opts.attachMemory) {
     const mem = instance.exports.memory;
@@ -591,28 +841,77 @@ async function runInstance(instance, opts) {
       // Microtask reaction: exit before any spawn macrotask (04, 07).
       await result.then(() => {
         if (opts.scheduler) opts.scheduler.markExited();
-        if (typeof process !== "undefined" && process.exit) {
-          process.exit(0);
-        }
+        hostExit(opts, 0);
       });
     } else if (opts.scheduler) {
       opts.scheduler.markExited();
+      hostExit(opts, 0);
     }
+    return 0;
   } catch (e) {
     if (e && e.name === "GoExit") {
       if (opts.scheduler) opts.scheduler.markExited();
-      process.exit(e.code | 0);
+      hostExit(opts, e.code | 0);
+      return e.code | 0;
     }
     throw e;
   }
 }
 
+async function loadWasmSource(source) {
+  if (source instanceof WebAssembly.Module) return source;
+  if (source instanceof ArrayBuffer) return new Uint8Array(source);
+  if (ArrayBuffer.isView(source)) {
+    return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  }
+  if (typeof Response !== "undefined" && source instanceof Response) {
+    return new Uint8Array(await source.arrayBuffer());
+  }
+  if (typeof URL !== "undefined" && source instanceof URL) {
+    source = source.href;
+  }
+  if (typeof source !== "string") {
+    throw new Error("wasmgc.js: wasm source must be a URL, Response, or bytes");
+  }
+  if (isNode() && !/^(https?|file|blob):/i.test(source)) {
+    await ensureNode();
+    return nodeFS.readFileSync(source);
+  }
+  const res = await fetch(source);
+  if (!res.ok) {
+    throw new Error(`wasmgc.js: fetch ${source} failed: ${res.status}`);
+  }
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+// runWasm instantiates from a URL, Response, or bytes and resolves with the
+// exit code. It does not call process.exit unless opts.exitProcess is true.
+// Browser callers should pass stdout/stderr callbacks.
+async function runWasm(source, opts = {}) {
+  requireJSPI();
+  await ensureNode();
+  if (opts.exitProcess === undefined) {
+    opts.exitProcess = false;
+  }
+  if (!opts.programArgs) {
+    opts.programArgs = programArgsOf(opts);
+  }
+  const loaded = await loadWasmSource(source);
+  const module = loaded instanceof WebAssembly.Module
+    ? loaded
+    : await WebAssembly.compile(loaded);
+  const importObject = buildImports(module, opts);
+  const instance = await WebAssembly.instantiate(module, importObject);
+  return runInstance(instance, opts);
+}
+
 async function main() {
+  await ensureNode();
   const { wasmPath, programArgs } = parseArgs(process.argv);
-  const wasmBytes = readFileSync(wasmPath);
+  const wasmBytes = nodeFS.readFileSync(wasmPath);
   const module = await WebAssembly.compile(wasmBytes);
 
-  const opts = { programArgs };
+  const opts = { programArgs, exitProcess: true };
   const importObject = buildImports(module, opts);
 
   // instantiate(Module) resolves to an Instance; instantiate(bytes) resolves
@@ -621,11 +920,17 @@ async function main() {
   await runInstance(instance, opts);
 }
 
-const isMain =
-  process.argv[1] &&
-  fileURLToPath(import.meta.url) === resolve(process.argv[1]);
+function isCLI() {
+  if (!isNode() || !process.argv[1] || !nodeURL || !nodePath) return false;
+  try {
+    const self = nodeURL.fileURLToPath(import.meta.url);
+    return nodePath.resolve(process.argv[1]) === self;
+  } catch {
+    return false;
+  }
+}
 
-if (isMain) {
+if (isCLI()) {
   main().catch((err) => {
     console.error(err);
     process.exit(1);
@@ -637,5 +942,7 @@ export {
   createScheduler,
   main,
   runInstance,
+  runWasm,
+  zoneYearText,
   SUSPENDING_IMPORTS,
 };
