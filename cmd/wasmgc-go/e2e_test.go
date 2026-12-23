@@ -801,6 +801,15 @@ func TestFmtArrayFormatterE2E(t *testing.T) {
 	runM8Host(t, "fmt_array_formatter")
 }
 
+// TestFmtIndirectSprintfE2E: taking fmt.Sprintf as a value (variable or map)
+// after a direct constant-format Printf must keep the indirect call's verbs.
+func TestFmtIndirectSprintfE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_indirect_sprintf")
+}
+
 // TestReflectImplementsIfaceE2E: iface→iface and Implements(any) must stay
 // true after slim ReflectImplements (liveAny × ifaces is not enough).
 func TestReflectImplementsIfaceE2E(t *testing.T) {

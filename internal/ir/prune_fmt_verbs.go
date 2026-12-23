@@ -32,12 +32,22 @@ func PruneDeadFmtVerbs(m *Module) {
 			"fmt.Errorf", "fmt.(*pp).doPrintf":
 			hasPrintf = true
 		}
+		if isPrintfFamilyFunc(f.Name) {
+			hasPrintf = true
+		}
 		// Value-copy helpers store every fmtFlags field; that is not a
 		// format-string write. Counting them kept sharpV/%#v arms live.
 		if !strings.HasPrefix(f.Name, "$go.vcopy.") && !strings.HasPrefix(f.Name, "$go.vclone.") {
 			collectFmtFlagSets(f.Body, flagsEverSet)
 		}
 		collectPrintArgVerbs(f.Body, liveVerb)
+	}
+	// Taking fmt.Sprintf (etc.) as a value lowers to ref.func of the $clos
+	// wrapper and an indirect call_ref. Those calls are invisible to the
+	// direct-call scan, so Println-only and constant-format pruning must
+	// both stay off.
+	if moduleTakesPrintfFamilyValue(m, liveFn, scanAll) {
+		hasPrintf = true
 	}
 	if hasPrintf {
 		// When every live Printf-family call has a constant format, keep
@@ -344,7 +354,115 @@ func flagFieldFromGet(e Expr) (string, bool) {
 	return "", false
 }
 
+func isPrintfFamilyFunc(name string) bool {
+	name = strings.TrimSuffix(name, "$clos")
+	switch name {
+	case "fmt.Printf", "fmt.Sprintf", "fmt.Fprintf", "fmt.Appendf", "fmt.Errorf":
+		return true
+	}
+	return false
+}
+
+// moduleTakesPrintfFamilyValue reports a non-direct reference to a
+// Printf-family function: ref.func of the function or its $clos wrapper,
+// including global initializers.
+func moduleTakesPrintfFamilyValue(m *Module, liveFn map[string]bool, scanAll bool) bool {
+	if m == nil {
+		return false
+	}
+	found := false
+	var walkExpr func(Expr)
+	walkExpr = func(e Expr) {
+		if found || e == nil {
+			return
+		}
+		in, ok := e.(*Instr)
+		if !ok {
+			return
+		}
+		if in.Op == OpRefFunc && isPrintfFamilyFunc(in.Func) {
+			found = true
+			return
+		}
+		for _, a := range in.Args {
+			walkExpr(a)
+		}
+	}
+	var walkRegion func(Region)
+	walkRegion = func(r Region) {
+		if found || r == nil {
+			return
+		}
+		switch r := r.(type) {
+		case *Seq:
+			for _, s := range r.Stmts {
+				walkPrintfValueStmt(s, walkExpr, walkRegion)
+			}
+		case *Block:
+			walkRegion(r.Body)
+		case *Loop:
+			walkRegion(r.Body)
+		case *If:
+			walkExpr(r.Cond)
+			walkRegion(r.Then)
+			walkRegion(r.Else)
+		case *Switch:
+			walkExpr(r.Tag)
+			for _, c := range r.Cases {
+				walkRegion(c.Body)
+			}
+			walkRegion(r.Default)
+		case *Try:
+			walkRegion(r.Body)
+			walkRegion(r.Handler)
+		case *Dispatch:
+			for _, arm := range r.Arms {
+				walkRegion(arm)
+			}
+		}
+	}
+	for _, f := range m.Funcs {
+		if !scanAll && !liveFn[f.Name] {
+			continue
+		}
+		walkRegion(f.Body)
+		if found {
+			return true
+		}
+	}
+	for _, g := range m.Globals {
+		if g == nil {
+			continue
+		}
+		walkExpr(g.Init)
+		if found {
+			return true
+		}
+	}
+	return found
+}
+
+func walkPrintfValueStmt(s Stmt, walkExpr func(Expr), walkRegion func(Region)) {
+	switch s := s.(type) {
+	case *ExprStmt:
+		walkExpr(s.X)
+	case *Assign:
+		walkExpr(s.Rhs)
+	case *Return:
+		for _, e := range s.Results {
+			walkExpr(e)
+		}
+	case *Br:
+		walkExpr(s.Cond)
+	case Region:
+		walkRegion(s)
+	}
+}
+
 func collectConstPrintfFormats(m *Module, liveFn map[string]bool, scanAll bool) ([]string, bool) {
+	if moduleTakesPrintfFamilyValue(m, liveFn, scanAll) {
+		return nil, true
+	}
 	var formats []string
 	unknown := false
 	for _, f := range m.Funcs {
@@ -416,6 +534,10 @@ func collectPrintfCallsStmt(m *Module, s Stmt, locs map[string]string, formats *
 func collectPrintfCallsExpr(m *Module, e Expr, locs map[string]string, formats *[]string, unknown *bool) {
 	in, ok := e.(*Instr)
 	if !ok {
+		return
+	}
+	if in.Op == OpRefFunc && isPrintfFamilyFunc(in.Func) {
+		*unknown = true
 		return
 	}
 	if in.Op == OpCall {
