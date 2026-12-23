@@ -297,6 +297,12 @@ func ReflectMakeMap() unsafe.Pointer {
 	return unsafe.Pointer(makemap(0))
 }
 
+// ReflectTypeCount / ReflectTypeAt enumerate compiled $go.type descriptors so
+// reflect.StructOf and friends can reuse a native type when the shape matches.
+// Body-less: desc fills when a dynamic constructor is live.
+func ReflectTypeCount() int
+func ReflectTypeAt(i int) *Rtype
+
 // ReflectMapAssign inserts or updates key→val in the map data word.
 func ReflectMapAssign(data unsafe.Pointer, key, val any) {
 	if data == nil {

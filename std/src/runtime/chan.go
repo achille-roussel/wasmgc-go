@@ -1,5 +1,7 @@
 package runtime
 
+import "unsafe"
+
 // Channels (docs/design/04, M7). Queue manipulation is shared; payload moves
 // are supplied by generated per-element functions through chanOps (narrow
 // interface until the lowerer emits typed trampolines).
@@ -94,6 +96,37 @@ func (e makechanError) Error() string { return e.msg }
 
 func panicmakechansize() {
 	panic(makechanError{msg: "makechan: size out of range"})
+}
+
+// ReflectMakeChan allocates a uniform any-element channel for reflect.MakeChan.
+func ReflectMakeChan(size int) unsafe.Pointer {
+	return unsafe.Pointer(makechan(int32(size)))
+}
+
+func ReflectChanSend(c unsafe.Pointer, v any, block bool) bool {
+	return chanSend((*hchan)(c), v, defaultChanOps(), block)
+}
+
+func ReflectChanRecv(c unsafe.Pointer, block bool) (any, bool) {
+	return chanRecv((*hchan)(c), defaultChanOps(), block)
+}
+
+func ReflectChanClose(c unsafe.Pointer) {
+	chanClose((*hchan)(c))
+}
+
+func ReflectChanLen(c unsafe.Pointer) int {
+	if c == nil {
+		return 0
+	}
+	return int((*hchan)(c).qcount)
+}
+
+func ReflectChanCap(c unsafe.Pointer) int {
+	if c == nil {
+		return 0
+	}
+	return int((*hchan)(c).dataqsiz)
 }
 
 func makechan(size int32) *hchan {

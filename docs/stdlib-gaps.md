@@ -2,7 +2,7 @@
 
 Audit of the packages this tree rewrites (`std/src`) and the overlays it applies on top of go1.27.4 (`std/overlay`). Compared against go1.27.4. Ranked by how likely a real program is to hit the gap, with silently wrong results first.
 
-This document is the inventory after real `runtime.Goexit`, IANA time zones, a browser host, a `net/http` client that sends bodies and headers, reports status, and streams the response, `os` file I/O plus a process environment, `unique.Make` interning, context cancellation causes with timer cleanup, and a real `sync.RWMutex`. Those are no longer gaps.
+This document is the inventory after real `runtime.Goexit`, IANA time zones, a browser host, a `net/http` client that sends bodies and headers, reports status, and streams the response, `os` file I/O plus a process environment, `unique.Make` interning, context cancellation causes with timer cleanup, a real `sync.RWMutex`, and dynamic `reflect` types (`StructOf`, `ArrayOf`, `SliceOf`, `PointerTo`, `MapOf`, `ChanOf`, `FuncOf`) with matching runtime values. Those are no longer gaps.
 
 ## How to read the ranking
 
@@ -12,13 +12,11 @@ This document is the inventory after real `runtime.Goexit`, IANA time zones, a b
 
 ## Top gaps
 
-1. **`reflect.StructOf`, `ChanOf`, `FuncOf`, and most of `MapOf` return placeholder types.** `StructOf` returns a struct type with no fields. `ChanOf` returns its element type. `ArrayOf` returns a nameless array type when that array is not already in the program. `MapOf` only builds `map[K]struct{}`. Code that builds a type at runtime and then reads fields or sends on the channel is silently operating on the wrong type. Missing relative to go1.27.4: `MakeChan`, `Select`, `NewAt`, `SliceAt`, `AppendSlice`, `Swapper`, `VisibleFields`.
+1. **`runtime` observation APIs return zeros or constants.** `ReadMemStats` zeros the struct. `MemProfile` reports no samples. `AllocsPerRun` always returns 0. `GOROOT()` returns the environment variable, or "" when it is unset, and does not report a compiled-in root. `NumCPU` and `GOMAXPROCS` report 1. `Version` returns `wasmgc-go`. `SetFinalizer` as a direct call is a no-op (the compiler rewrites ordinary calls). These make profilers and environment checks silently conclude there is no heap and one CPU.
 
-2. **`runtime` observation APIs return zeros or constants.** `ReadMemStats` zeros the struct. `MemProfile` reports no samples. `AllocsPerRun` always returns 0. `GOROOT()` returns the environment variable, or "" when it is unset, and does not report a compiled-in root. `NumCPU` and `GOMAXPROCS` report 1. `Version` returns `wasmgc-go`. `SetFinalizer` as a direct call is a no-op (the compiler rewrites ordinary calls). These make profilers and environment checks silently conclude there is no heap and one CPU.
+2. **`log` ignores date and file flags.** `Ldate`, `Ltime`, `Lshortfile`, and `Llongfile` never appear. `Output` ignores `calldepth`. Logs are the message only, including when the default `LstdFlags` are set.
 
-3. **`log` ignores date and file flags.** `Ldate`, `Ltime`, `Lshortfile`, and `Llongfile` never appear. `Output` ignores `calldepth`. Logs are the message only, including when the default `LstdFlags` are set.
-
-4. **`sync.Cond` can wake spuriously** (documented as allowed) and has no copy check. Overlay `sync.Pool` keeps a single local slot plus a victim list rather than per-P caches.
+3. **`sync.Cond` can wake spuriously** (documented as allowed) and has no copy check. Overlay `sync.Pool` keeps a single local slot plus a victim list rather than per-P caches.
 
 ## Behavioral inventory
 
@@ -68,7 +66,7 @@ Still stubbed or constant:
 
 ### reflect
 
-`StructOf` returns `struct` with no fields. `FuncOf` returns `func`. `ChanOf` returns the element type. `ArrayOf` falls back to a nameless array. `MapOf` returns a nameless map unless the element is an empty struct. `MakeFunc` of an unsupported signature returns without installing a wrapper. Several `Type` methods used by `fmt` stay stubs in source and are rewritten by the compiler when reachable.
+`StructOf`, `ArrayOf`, `SliceOf`, `PointerTo`, `MapOf`, `ChanOf`, and `FuncOf` intern canonical `reflect.Type` descriptors. Equal dynamic types satisfy `t1 == t2`. When the same shape already exists in the compiled module, the constructor reuses that Wasm-GC descriptor so `v.Interface().(struct{ X int })` works. Brand-new struct, array, and slice shapes are backed by a generic `[]any` container. `MapOf` uses the uniform runtime map. `ChanOf` / `MakeChan` / `Send` / `Recv` / `Select` use the uniform runtime channel. `FuncOf` + `MakeFunc` support `Value.Call` for any signature; typed `Interface().(func(...))` works for signatures that already have trampolines. `NewAt` and `SliceAt` panic: Wasm GC has no linear address space for GC objects. Several `Type` methods used by `fmt` stay stubs in source and are rewritten by the compiler when reachable.
 
 ### sync and context
 
@@ -727,22 +725,15 @@ None.
 - `var ErrDot`
 - `var ErrWaitDelay`
 
-### reflect missing 12 / upstream 76 / ours 64
+### reflect missing 3 / upstream 76 / ours 73
 
-12 missing:
+`NewAt` and `SliceAt` are exported and panic: Wasm GC has no linear address for a GC object.
 
-- `const SelectDefault`
-- `const SelectRecv`
-- `const SelectSend`
+3 missing:
+
 - `func AppendSlice`
-- `func MakeChan`
-- `func NewAt`
-- `func Select`
-- `func SliceAt`
 - `func Swapper`
 - `func VisibleFields`
-- `type SelectCase`
-- `type SelectDir`
 
 ### runtime missing 21 / upstream 51 / ours 153
 

@@ -32,6 +32,6 @@ WASMGC_STDLIB_TEST=1 go test ./testdata/gotest/ -run TestStdlibPackages -count=1
 
 ## StructOf / reflect constructor skips
 
-Historical StructOf entries for encoding/json (and gob) live under
-`encoding/json/skip.txt` and `encoding/gob/skip.txt`. See
-`docs/design/05-unsafe-and-reflect.md`.
+`reflect.StructOf` and `reflect.ArrayOf` mint runtime types. A remaining
+skip for those tests lives under the package `skip.txt` with its own reason.
+See `docs/design/05-unsafe-and-reflect.md`.

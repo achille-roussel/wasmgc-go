@@ -1,2 +1,1 @@
 # encoding/json — wasmgc-go test skips
-BenchmarkTypeFieldsCache — reflect.StructOf (encoding/json/bench_test.go; field list not a constant struct in B)

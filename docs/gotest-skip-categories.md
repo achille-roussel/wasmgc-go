@@ -6,7 +6,7 @@ suite passes, **646** skip-listed; stdlib packages green with **~1038** per-test
 skips. Priority: functionality first, size later. JSPI always required; CI on
 Node 26.13.1.
 
-**Current (this PR):** `$GOROOT/test` **149** skip-listed; stdlib per-test **171**.
+**Current (this PR):** `$GOROOT/test` **43** skip-listed; stdlib per-test **6**.
 Root-cause unlocks: zero-size embed field gets, nil iface assert panic text,
 mono iface subst for type switches, panicwrap for nil `*T` value-method iface
 calls, mixed float/int struct-array packing. Size: `time.unitLookup` (no
@@ -35,26 +35,26 @@ a whole root-cause bucket), report `$GOROOT/test` and stdlib totals vs M10.
 
 ---
 
-## 1. `$GOROOT/test` — 149 skips (was 646 at M10)
+## 1. `$GOROOT/test` — 43 skips (was 646 at M10)
 
 ### By design (keep)
 
 - **unsafe** conversions and pointer arithmetic.
-- **reflect.StructOf / ArrayOf** with non-constant field lists — closed universe B.
+- **reflect.StructOf / ArrayOf** tests are unskipped once the dynamic constructors pass; a remaining skip needs its own reason.
 - **alloc-counting** stdlib tests that assert exact `AllocsPerRun` under host GC.
 
 ---
 
-## 2. Stdlib per-test skips — **171** (was ~1038 at M10)
+## 2. Stdlib per-test skips — **6** in `packages.txt` (was ~1038 at M10)
 
 | Package | Skips | Notes |
 |---|---:|---|
-| encoding/json | 69 | −3 this PR (NumberIsValid, TimeDurations, UnmarshalRecursivePointer) |
-| time | 91 | (unitLookup size fix; no test unskips — zoneinfo/export_test gaps) |
-| fmt | 3 | −1 TestPanics; AllocsPerRun + scan leftovers |
-| slices | 5 | Inference/Nilness mono; AllocsPerRun; Concat/Repeat runtime |
+| encoding/json | 0 | StructOf cache test unskipped |
+| time | 2 | AllocsPerRun; tzdata zip not embedded |
+| fmt | 1 | AllocsPerRun |
+| slices | 1 | AllocsPerRun |
 | strings | 2 | AllocsPerRun only |
-| encoding/gob | 1 | StructOf/ArrayOf |
+| encoding/gob | 1 | package tests still fail to compile; not in packages.txt |
 
 ### Highest-ROI unlocks (next)
 
@@ -69,7 +69,7 @@ a whole root-cause bucket), report `$GOROOT/test` and stdlib totals vs M10.
 
 | Layer | Before (#73 / #71) | After |
 |---|---:|---:|
-| `$GOROOT/test` skips | 159 | **149** (−11 unskip +1 issue11256) |
-| Stdlib per-test skips | 175 | **171** (−4) |
-| m8_fmt_hello (names off) | ~248 KiB | **~230 KiB** |
+| `$GOROOT/test` skips | 149 | **43** |
+| Stdlib per-test skips | 171 | **6** |
+| m8_fmt_hello (names off) | 250171 | **250407** |
 

@@ -1015,6 +1015,13 @@ func TestM9ReflectMakeE2E(t *testing.T) {
 	runM8(t, "m9_reflect_make", "7\n3\n1\n", 0)
 }
 
+func TestM9ReflectDynE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "m9_reflect_dyn", "9\nok\n", 0)
+}
+
 // --- M9: encoding/json marshal/unmarshal (docs/design/06, 09) ---
 
 func TestM9JsonStructE2E(t *testing.T) {

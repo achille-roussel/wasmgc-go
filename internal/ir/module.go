@@ -14,6 +14,10 @@ type Module struct {
 	AssertItabs map[string]bool
 	// Filename is the source path for diagnostics (set by the parser).
 	Filename string
+	// DynHelperBodies holds pre-stub reflect dyn helper functions across
+	// desc.Populate passes. The first pass may stub them before RuntimeOps
+	// makes SliceOf/PointerTo reachable; a later pass restores the bodies.
+	DynHelperBodies map[string]*Func
 }
 
 // Global is a module-level mutable or immutable value.
