@@ -140,13 +140,14 @@ func stripFinRootFuncs(mod *ir.Module) {
 	drop := map[string]bool{
 		"runtime.finRootsKeep": true, "runtime.finRootsActive": true,
 		"runtime.finRootsBeginGC": true, "runtime.finRootsEndGC": true,
-		"runtime.keepAliveFin": true,
+		"runtime.keepAliveFin":   true,
 		"runtime.enterRootFrame": true, "runtime.leaveRootFrame": true,
 		"runtime.noteRoot": true, "runtime.setRoot": true, "runtime.setRoot2": true,
 		"runtime.clearRoot": true, "runtime.noteGlobal": true,
+		"runtime.rootBundleStart": true, "runtime.rootBundleAdd": true,
 		"runtime.setGlobalRoot": true, "runtime.clearGlobalRoot": true,
-		"runtime.clearGlobal": true,
-		"runtime.registerFinEdge": true,
+		"runtime.clearGlobal":         true,
+		"runtime.registerFinEdge":     true,
 		"runtime.registerFinSlotEdge": true,
 	}
 	out := mod.Funcs[:0]
@@ -166,7 +167,7 @@ func stripFinRootStubs(src string) string {
 		"finRootsKeep", "finRootsActive", "finRootsBeginGC", "finRootsEndGC", "keepAliveFin",
 		"enterRootFrame", "leaveRootFrame",
 		"noteRoot", "setRoot2", "setRoot", "clearRoot", "noteGlobal",
-		"setGlobalRoot", "clearGlobalRoot", "clearGlobal", "registerFinEdge", "registerFinSlotEdge",
+		"rootBundleStart", "rootBundleAdd", "setGlobalRoot", "clearGlobalRoot", "clearGlobal", "registerFinEdge", "registerFinSlotEdge",
 	}
 	for _, name := range names {
 		src = stripGoFunc(src, name)

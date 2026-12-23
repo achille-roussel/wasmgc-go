@@ -72,15 +72,15 @@ type funcLower struct {
 	// plainDirty marks locals written via the plain var (not the cell) since
 	// the last cell sync. buildClosure syncs local→cell only when dirty so
 	// loop-carried closure writes to the cell are not wiped by a stale local.
-	plainDirty map[types.Object]bool
+	plainDirty    map[types.Object]bool
 	hasDefer      bool
 	deferUsesList bool
 	deferInLoop   bool
-	deferCount           int
-	defersVar            *ir.Var
+	deferCount    int
+	defersVar     *ir.Var
 	// deferListObj is a cell-backed $go.defer list shared with range-over-func
 	// yield bodies (cmd/compile deferrangefunc). Nil until the first range-over-func.
-	deferListObj types.Object
+	deferListObj         types.Object
 	mayPanic             bool
 	needsRecoverPrologue bool
 	allowVar             *ir.Var
@@ -107,6 +107,18 @@ type funcLower struct {
 	// statement for clearRoot-after-last-use (see scanKeepAliveVars).
 	keepAliveVars map[types.Object]bool
 	lastUseStmt   map[types.Object]ast.Stmt
+	// rootClearAfter lists, per statement, the locals to clearRoot after it:
+	// the lexical last use and each enclosing statement (a use in one if
+	// branch still clears on the other path), or the outermost loop that
+	// does not declare the local (it stays live across iterations).
+	rootClearAfter map[ast.Stmt][]types.Object
+	// addrTakenRoots are struct locals with pointer fields whose address is
+	// taken; they get root slots like pointer locals (issue27518b: g(&s)).
+	addrTakenRoots map[types.Object]bool
+	// rootSrcGo is the static type boxed into an iface local by the assign
+	// being lowered; maybeSetRootAfterAssign roots its elements too
+	// (issue46725: var h any = g(s[:]) keeps s[0] through h).
+	rootSrcGo types.Type
 	// pendingMethodRecv is the boxed receiver from the most recent method
 	// value; emitSetGlobalRoot consumes it for registerFinSlotEdge (issue54343).
 	pendingMethodRecv ir.Expr

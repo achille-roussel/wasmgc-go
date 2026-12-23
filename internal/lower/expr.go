@@ -3395,11 +3395,14 @@ func (fl *funcLower) lowerSetFinalizer(e *ast.CallExpr) ([]ir.Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Late capture may have created cells after plain writes (issue46725).
+	stmts = append(fl.syncPlainToCells(), stmts...)
 	stmts = append(objSt, stmts...)
 	// SetFinalizer(t.ptr / s[i], …): keep kid live while parent is reachable
 	// (gcstring things→*T→ptr; issue46725 array/slice element).
+	// Globals: FinSlotEdge on setGlobalRoot ids (issue54343). Locals: FinEdge
+	// to the parent value — frame slot indices collide across frames.
 	if fl.pkg != nil && fl.pkg.needFinRoots {
-		anyT := types.Universe.Lookup("any").Type()
 		var parent ast.Expr
 		switch o := obj.(type) {
 		case *ast.SelectorExpr:
@@ -3408,10 +3411,52 @@ func (fl *funcLower) lowerSetFinalizer(e *ast.CallExpr) ([]ir.Stmt, error) {
 			parent = o.X
 		}
 		if parent != nil {
-			baseEx, baseSt, berr := fl.coerceExpr(parent, anyT, typeIface)
-			if berr == nil {
-				stmts = append(stmts, baseSt...)
-				stmts = append(stmts, fl.emitRegisterFinEdge(objEx, baseEx))
+			if id, ok := parent.(*ast.Ident); ok {
+				pobj := fl.info.Uses[id]
+				if pobj == nil {
+					pobj = fl.info.Defs[id]
+				}
+				if pobj != nil {
+					if _, isGlobal := fl.pkg.globals[pobj]; isGlobal {
+						slot := fl.pkg.allocGlobalRootSlot(pobj)
+						stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{
+							Op:   ir.OpCall,
+							Func: "runtime.registerFinSlotEdge",
+							Args: []ir.Expr{
+								objEx,
+								&ir.Const{Op: ir.OpI32Const, I64: int64(slot)},
+							},
+						}})
+						parent = nil
+					}
+				}
+			}
+			if parent != nil {
+				// Box without cloning so the edge matches the rooted object.
+				// Addr-taken struct locals are rooted as *T (KeepAlive match).
+				pGo := fl.typeOf(parent)
+				if id, ok := parent.(*ast.Ident); ok && fl.addrTakenRoots != nil {
+					pobj := fl.info.Uses[id]
+					if pobj == nil {
+						pobj = fl.info.Defs[id]
+					}
+					if pobj != nil && fl.addrTakenRoots[pobj] {
+						if _, isStruct := types.Unalias(pobj.Type()).Underlying().(*types.Struct); isStruct {
+							pGo = types.NewPointer(pobj.Type())
+						}
+					}
+				}
+				pIR, _ := fl.mapType(fl.typeOf(parent))
+				pEx, pSt, perr := fl.expr(parent, pIR)
+				if perr == nil {
+					stmts = append(stmts, pSt...)
+					anyT := types.Universe.Lookup("any").Type()
+					boxed, bSt, berr := fl.coerceExprFromIR(pEx, pGo, anyT, typeIface)
+					if berr == nil {
+						stmts = append(stmts, bSt...)
+						stmts = append(stmts, fl.emitRegisterFinEdge(objEx, boxed))
+					}
+				}
 			}
 		}
 	}

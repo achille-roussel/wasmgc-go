@@ -665,6 +665,20 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	if l.needFinRoots {
 		fl.finFrameActive = true
 		fl.scanKeepAliveVars(fd.Body)
+		// Prealloc param/recv slots so last-use clearRoot can fire during
+		// body lowering (issue32477); wrapFinRoots later emits setRoot.
+		if fl.sig != nil {
+			params := fl.sig.Params()
+			for i := 0; i < params.Len(); i++ {
+				p := params.At(i)
+				if fl.isFinRootObj(p) {
+					fl.allocRootSlot(p)
+				}
+			}
+			if recv := fl.sig.Recv(); recv != nil && fl.isFinRootObj(recv) {
+				fl.allocRootSlot(recv)
+			}
+		}
 	}
 
 	// Pre-scan for recover so the prologue is installed before body lowering

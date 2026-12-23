@@ -68,6 +68,10 @@ func (fl *funcLower) assignValueCopy(lhs ast.Expr, rhs ir.Expr, goTy types.Type)
 			_, captured := fl.cells[obj]
 			if v := fl.vars[obj]; v != nil && !captured {
 				stmts = append(stmts, fl.callValueCopy(copyName, fl.useVar(v), fl.useVar(rhsV)))
+				// Late capture (SetFinalizer rewrite of s[0]) syncs plain→cell
+				// only when dirty (issue46725).
+				fl.markPlainDirty(obj)
+				stmts = append(stmts, fl.maybeSetRootAfterAssign(obj, fl.useVar(v))...)
 				return stmts, nil
 			}
 		}

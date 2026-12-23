@@ -132,6 +132,32 @@ func clearRoot(i int) {
 	setRoot(i, nil)
 }
 
+// rootBundleStart stores {parent} as a []any bundle in slot i; rootBundleAdd
+// appends container elements so markReachable keeps them without reflect
+// (issue46725: s[0] reachable only through an iface-held []*T).
+func rootBundleStart(i int, parent any, n int) {
+	b := make([]any, 1, 1+n)
+	b[0] = parent
+	setRoot(i, b)
+}
+
+func rootBundleAdd(i int, x any) {
+	if i < 0 || x == nil {
+		return
+	}
+	fi := frameIndex()
+	if fi < 0 {
+		return
+	}
+	fr := &rootFrames[fi]
+	if i >= len(fr.slots) {
+		return
+	}
+	if b, ok := fr.slots[i].([]any); ok {
+		fr.slots[i] = append(b, x)
+	}
+}
+
 func anyEq(a, b any) bool {
 	if a == nil || b == nil {
 		return a == b
@@ -310,22 +336,17 @@ func keepSetHas(x any) (ok bool) {
 
 // finRootsKeep reports whether obj is reachable from active stack frames,
 // package-level roots, or a fin edge whose parent is reachable.
+// Prefer anyEq-based rootedKeep over keepSet map lookup: pointer/slice ifaces
+// are not reliably hashable as map keys in the WasmGC map runtime.
 func finRootsKeep(obj any) bool {
 	if obj == nil {
 		return false
 	}
-	if keepSetOn {
-		for _, k := range slotKeepKids {
-			if anyEq(k, obj) {
-				return true
-			}
-		}
-		if keepSetHas(obj) {
+	for _, k := range slotKeepKids {
+		if anyEq(k, obj) {
 			return true
 		}
-		return false
 	}
-	// Slow path if called outside a GC drain (should be rare).
 	if rootedKeep(obj, 5) {
 		return true
 	}
@@ -338,6 +359,9 @@ func finRootsKeep(obj any) bool {
 		if anyEq(e.kid, obj) && e.slot >= 0 && e.slot < len(globalSlots) && globalSlots[e.slot] != nil {
 			return true
 		}
+	}
+	if keepSetOn && keepSetHas(obj) {
+		return true
 	}
 	return false
 }
