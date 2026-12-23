@@ -8,11 +8,12 @@
 empty_main	512
 println	2048
 # Size opt: blank dead reflect.Value.Interface kind arms (no float/int itab
-# seed), slim ReflectImplements to itabs + liveAny×ifaces (not all×all), and
-# PruneDeadFmtTypeCases only on export-reachable any-itabs so dead Scan/time
-# bodies no longer keep fmtFloat/strconv. hello ~250→168 KiB, quote ~265→183,
-# map ~298→217; float stays ~290 (needs float formatting). Headroom ~1–2 KiB.
-m8_fmt_hello	170000
-m8_fmt_map	218500
-m8_fmt_float	292000
-m8_fmt_quote	185000
+# seed), slim ReflectImplements to itabs + liveAny×ifaces + iface×iface /
+# empty-iface fast-path (not all×all), and PruneDeadFmtTypeCases only on
+# export-reachable any-itabs so dead Scan/time bodies no longer keep
+# fmtFloat/strconv. hello ~250→169 KiB, quote ~265→184, map ~298→218;
+# float stays ~291 (needs float formatting). Headroom ~1 KiB.
+m8_fmt_hello	170500
+m8_fmt_map	219500
+m8_fmt_float	293000
+m8_fmt_quote	186000

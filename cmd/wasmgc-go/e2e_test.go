@@ -765,6 +765,24 @@ func TestM8FmtStructE2E(t *testing.T) {
 	runM8(t, "m8_fmt_struct", "{3}\n", 0)
 }
 
+// TestFmtComplexNestedE2E: complex fields/elems must keep fmtComplex after
+// Interface kind-arm prune (printValue Kind 15/16 + printArg type arms).
+func TestFmtComplexNestedE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_complex_nested")
+}
+
+// TestReflectImplementsIfaceE2E: iface→iface and Implements(any) must stay
+// true after slim ReflectImplements (liveAny × ifaces is not enough).
+func TestReflectImplementsIfaceE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "reflect_implements_iface", "true\ntrue\ntrue\ntrue\nfalse\n", 0)
+}
+
 func TestM8FmtMapE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")

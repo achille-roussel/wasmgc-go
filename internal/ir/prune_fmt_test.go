@@ -2,6 +2,43 @@ package ir
 
 import "testing"
 
+func TestMarkScalarKeysFromTypeKeyComplex(t *testing.T) {
+	boxed := map[string]bool{
+		"struct{C:complex128}": true,
+		"[2]complex128":        true,
+		"[]complex64":          true,
+		"map[string]complex128": true,
+		"*complex64":           true,
+		"string":               true,
+	}
+	for k := range boxed {
+		markScalarKeysFromTypeKey(k, boxed)
+	}
+	for _, want := range []string{"complex128", "complex64"} {
+		if !boxed[want] {
+			t.Fatalf("expected boxed[%q] after type-key scan", want)
+		}
+	}
+	// "int" must not light up from "complex128" / identifiers.
+	if boxed["int"] {
+		t.Fatal("typeKeyMentions must not treat int as part of complex128")
+	}
+}
+
+func TestMarkFmtFieldTypeComplexRef(t *testing.T) {
+	boxed := map[string]bool{}
+	var queue []string
+	markFmtFieldType(nil, &Ref{Named: "$go.complex128"}, boxed, &queue)
+	markFmtFieldType(nil, &Ref{Named: "$go.complex64"}, boxed, &queue)
+	if !boxed["complex128"] || !boxed["complex64"] {
+		t.Fatalf("complex refs: %v", boxed)
+	}
+	live := kindsFromBoxed(boxed)
+	if !live[kindComplex64] || !live[kindComplex128] {
+		t.Fatalf("kindsFromBoxed missing complex: %v", live)
+	}
+}
+
 func TestIsReflectKind(t *testing.T) {
 	for _, tc := range []struct {
 		n    int64
