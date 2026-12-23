@@ -1871,31 +1871,36 @@ func (g *gen) fillReflectImplements() {
 		seen[p] = true
 		pairs = append(pairs, p)
 	}
-	addIDs := func(tid, uid int32) {
-		if tid < 0 || uid < 0 {
-			return
-		}
-		p := pair{tid: tid, uid: uid}
-		if seen[p] {
-			return
-		}
-		seen[p] = true
-		pairs = append(pairs, p)
-	}
 	for _, it := range g.itabs {
 		if it == nil {
 			continue
 		}
 		add(it.concKey, it.ifaceKey)
 	}
-	// Also go/types Implements for live concretes × assert targets, including
-	// *T — json discovers Marshaler via t.Implements / PointerTo(t).Implements
-	// without a prior static iface.make of the test concrete.
-	for ifaceKey := range g.asserts {
-		if ifaceKey == "any" || ifaceKey == "interface{}" {
+	// Collect interface descriptors. Empty ifaces (any / interface{}) are
+	// handled with a uid fast-path below — every type implements them.
+	var ifaces []*typeRec
+	var emptyUIDs []int32
+	for _, tr := range g.types {
+		if tr == nil || !tr.descOK || tr.goType == nil || tr.id < 0 {
 			continue
 		}
-		iface := g.lookupIface(ifaceKey)
+		iface, ok := types.Unalias(tr.goType).Underlying().(*types.Interface)
+		if !ok {
+			continue
+		}
+		ifaces = append(ifaces, tr)
+		if iface.Empty() || tr.key == "any" || tr.key == "interface{}" {
+			emptyUIDs = append(emptyUIDs, tr.id)
+		}
+	}
+	// go/types Implements for live concretes × every non-empty interface in
+	// the descriptor set (assert targets and TypeFor'd ifaces). Including *T
+	// covers json t.Implements / PointerTo(t).Implements without a prior
+	// static iface.make. Avoid the old all-types × all-ifaces cross product:
+	// that inflated ReflectImplements to ~11 KiB for fmt.Println("hello").
+	for _, ifaceRec := range ifaces {
+		iface, _ := types.Unalias(ifaceRec.goType).Underlying().(*types.Interface)
 		if iface == nil || iface.Empty() {
 			continue
 		}
@@ -1905,7 +1910,7 @@ func (g *gen) fillReflectImplements() {
 				continue
 			}
 			if g.implementsForItab(tr.goType, iface) {
-				add(concKey, ifaceKey)
+				add(concKey, ifaceRec.key)
 			}
 			if _, isPtr := types.Unalias(tr.goType).(*types.Pointer); !isPtr {
 				pt := types.NewPointer(tr.goType)
@@ -1916,34 +1921,21 @@ func (g *gen) fillReflectImplements() {
 						ptr.goType = pt
 					}
 					if g.implementsForItab(pt, iface) {
-						add(pk, ifaceKey)
+						add(pk, ifaceRec.key)
 					}
 				}
 			}
 		}
-	}
-	// Universe method-set pairs (including iface→iface with equal methods).
-	var ifaces []*typeRec
-	var all []*typeRec
-	for _, tr := range g.types {
-		if tr == nil || !tr.descOK || tr.goType == nil || tr.id < 0 {
-			continue
-		}
-		all = append(all, tr)
-		if _, ok := types.Unalias(tr.goType).Underlying().(*types.Interface); ok {
-			ifaces = append(ifaces, tr)
-		}
-	}
-	for _, ifaceRec := range ifaces {
-		iface, _ := types.Unalias(ifaceRec.goType).Underlying().(*types.Interface)
-		if iface == nil {
-			continue
-		}
-		for _, tr := range all {
-			if !g.implementsForItab(tr.goType, iface) {
+		// Interface×interface pairs (J.Implements(I), I.Implements(L)).
+		// liveAnyConcretes never holds interface types, so the loop above
+		// alone would make every iface-to-iface Implements return false.
+		for _, other := range ifaces {
+			if other == nil || other.goType == nil {
 				continue
 			}
-			addIDs(tr.id, ifaceRec.id)
+			if g.implementsForItab(other.goType, iface) {
+				add(other.key, ifaceRec.key)
+			}
 		}
 	}
 	// Stable order for deterministic IR.
@@ -1954,8 +1946,27 @@ func (g *gen) fillReflectImplements() {
 			}
 		}
 	}
+	for i := 0; i < len(emptyUIDs); i++ {
+		for j := i + 1; j < len(emptyUIDs); j++ {
+			if emptyUIDs[j] < emptyUIDs[i] {
+				emptyUIDs[i], emptyUIDs[j] = emptyUIDs[j], emptyUIDs[i]
+			}
+		}
+	}
 
-	checks := make([]ir.Stmt, 0, len(pairs)+1)
+	checks := make([]ir.Stmt, 0, len(pairs)+len(emptyUIDs)+1)
+	// Empty interface: NumMethod()==0 → true for every non-nil t.
+	for _, eid := range emptyUIDs {
+		eid := eid
+		checks = append(checks, &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+				&ir.Name{Raw: "uid", Var: uid},
+				&ir.Const{Op: ir.OpI32Const, I64: int64(eid)},
+			}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{trueC}}}},
+			Else: &ir.Seq{},
+		})
+	}
 	for _, p := range pairs {
 		p := p
 		checks = append(checks, &ir.If{

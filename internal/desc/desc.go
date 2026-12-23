@@ -83,7 +83,12 @@ func Populate(mod *ir.Module, prog *load.Program) error {
 		g.collectFromProgram()
 		g.collectNointerface()
 		g.closeLiveConcreteFields()
+		// Blank unused Value.Interface kind arms before synthesize/emit so
+		// float/int any-itabs are not created for Println-only programs.
+		g.rewriteReflectInterfaceKinds()
 		g.synthesizeAssertItabs()
+	} else {
+		g.rewriteReflectInterfaceKinds()
 	}
 	if err := g.emitAll(); err != nil {
 		return err
@@ -260,6 +265,10 @@ func (g *gen) scanModule() {
 			continue
 		}
 		inLive := live[f.Name]
+		// Value.Interface's kind switch boxes every basic type. Skip seeding
+		// those itabs here; rewriteReflectInterfaceKinds keeps only kinds
+		// justified by other live boxes (see interface_prune.go).
+		skipIfaceSeed := isReflectValueInterface(f.Name)
 		walkRegion(f.Body, func(e ir.Expr) {
 			in, ok := e.(*ir.Instr)
 			if !ok {
@@ -267,7 +276,7 @@ func (g *gen) scanModule() {
 			}
 			switch in.Op {
 			case ir.OpIfaceMake:
-				if in.Global != "" {
+				if in.Global != "" && !skipIfaceSeed {
 					g.needItabFromName(in.Global)
 					if inLive {
 						g.assertItabs[in.Global] = true
@@ -281,7 +290,7 @@ func (g *gen) scanModule() {
 					g.needTypeKey(strings.TrimPrefix(in.Str, "type:"))
 				}
 			case ir.OpGlobalGet:
-				if strings.HasPrefix(in.Global, "$go.itab.") {
+				if strings.HasPrefix(in.Global, "$go.itab.") && !skipIfaceSeed {
 					g.needItabFromName(in.Global)
 					if inLive {
 						g.assertItabs[in.Global] = true

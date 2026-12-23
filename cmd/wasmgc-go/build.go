@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/achille-roussel/wasmgc-go/internal/pipeline"
+	"github.com/achille-roussel/wasmgc-go/internal/wasm"
 )
 
 func cmdBuild(args []string) int {
@@ -15,6 +16,7 @@ func cmdBuild(args []string) int {
 	target := fs.String("target", "node", "host target: node|browser")
 	tags := fs.String("tags", "", "comma-separated build tags")
 	names := fs.Bool("names", false, "emit Wasm name section")
+	size := fs.Bool("size", false, "print Wasm section sizes to stderr")
 	vetFail := fs.Bool("vet-fail", false, "treat int64→int conversion warnings as errors")
 	goroot := fs.String("goroot", "", "override materialized GOROOT")
 	skipStd := fs.Bool("skip-stdlib", false, "do not materialize GOROOT (programs with no std imports)")
@@ -51,6 +53,9 @@ func cmdBuild(args []string) int {
 		return 1
 	}
 	fmt.Println(outPath)
+	if *size {
+		printSectionSizes(res.Wasm)
+	}
 
 	switch *target {
 	case "node", "browser":
@@ -130,4 +135,16 @@ process.argv = [process.argv[0], process.argv[1], wasmPath, ...rest];
 await mod.main();
 `, target, absWasm, absGlue)
 	return os.WriteFile(jsPath, []byte(src), 0o755)
+}
+
+func printSectionSizes(bin []byte) {
+	secs, err := wasm.SectionSizes(bin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "wasm size %d\n", len(bin))
+	for _, s := range secs {
+		fmt.Fprintf(os.Stderr, "  %-16s %d\n", s.Name, s.Size)
+	}
 }

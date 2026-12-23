@@ -253,6 +253,21 @@ func stripGoexitStmt(s Stmt) Stmt {
 	return s
 }
 
+// liveAnyItabGlobals returns $go.itab.any.@.* globals that PruneUnreachable
+// would keep. Used by PruneDeadFmtTypeCases so dead Scan/time itabs do not
+// count as boxed, while Stringer methods kept only via itab RefFunc still do.
+func liveAnyItabGlobals(m *Module) map[string]bool {
+	_, liveGl := reachableFromExports(m)
+	out := map[string]bool{}
+	const p = "$go.itab.any.@."
+	for name := range liveGl {
+		if strings.HasPrefix(name, p) {
+			out[name] = true
+		}
+	}
+	return out
+}
+
 // PruneUnreachable removes functions and globals that are not reachable from
 // exports. Reachability is a fixpoint over:
 //
@@ -271,6 +286,38 @@ func PruneUnreachable(m *Module) {
 	if m == nil || len(m.Funcs) == 0 {
 		return
 	}
+	liveFn, liveGl := reachableFromExports(m)
+	// FuncOf registers callbacks the host invokes via export _jsCallback
+	// (docs/design/07); keep it live and exported when makeFunc is used.
+	if liveFn["syscall.js.FuncOf"] || liveFn["syscall.js.jsMakeFunc"] {
+		if f := m.LookupFunc("syscall.js._jsCallback"); f != nil {
+			f.Export = "_jsCallback"
+			liveFn[f.Name] = true
+		}
+	}
+	out := m.Funcs[:0]
+	for _, f := range m.Funcs {
+		if liveFn[f.Name] {
+			out = append(out, f)
+		}
+	}
+	m.Funcs = out
+
+	gout := m.Globals[:0]
+	for _, g := range m.Globals {
+		if liveGl[g.Name] {
+			gout = append(gout, g)
+		}
+	}
+	m.Globals = gout
+}
+
+func reachableFromExports(m *Module) (liveFn, liveGl map[string]bool) {
+	liveFn = map[string]bool{}
+	liveGl = map[string]bool{}
+	if m == nil || len(m.Funcs) == 0 {
+		return liveFn, liveGl
+	}
 	byName := make(map[string]*Func, len(m.Funcs))
 	for _, f := range m.Funcs {
 		byName[f.Name] = f
@@ -279,9 +326,6 @@ func PruneUnreachable(m *Module) {
 	for _, g := range m.Globals {
 		byGlobal[g.Name] = g
 	}
-
-	liveFn := map[string]bool{}
-	liveGl := map[string]bool{}
 	var fnQ, glQ []string
 
 	markFn := func(name string) {
@@ -320,13 +364,6 @@ func PruneUnreachable(m *Module) {
 	}
 	seedPrint := false
 	seedGetArg := false
-	for _, n := range printCluster {
-		if byName[n] != nil {
-			// Only force the cluster once one member is already reached.
-			// Seed check happens after the first wave below.
-			_ = n
-		}
-	}
 
 	for len(fnQ) > 0 || len(glQ) > 0 {
 		for len(fnQ) > 0 {
@@ -451,31 +488,11 @@ func PruneUnreachable(m *Module) {
 		if liveFn["syscall.js.valueToString"] {
 			markFn("syscall.js.jsStringCopy")
 		}
-		// FuncOf registers callbacks the host invokes via export _jsCallback
-		// (docs/design/07); keep it live and exported when makeFunc is used.
 		if liveFn["syscall.js.FuncOf"] || liveFn["syscall.js.jsMakeFunc"] {
-			if f := byName["syscall.js._jsCallback"]; f != nil {
-				f.Export = "_jsCallback"
-				markFn(f.Name)
-			}
+			markFn("syscall.js._jsCallback")
 		}
 	}
-
-	out := m.Funcs[:0]
-	for _, f := range m.Funcs {
-		if liveFn[f.Name] {
-			out = append(out, f)
-		}
-	}
-	m.Funcs = out
-
-	gout := m.Globals[:0]
-	for _, g := range m.Globals {
-		if liveGl[g.Name] {
-			gout = append(gout, g)
-		}
-	}
-	m.Globals = gout
+	return liveFn, liveGl
 }
 
 func collectRefsRegion(r Region, markFn, markGl func(string)) {

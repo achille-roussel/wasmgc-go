@@ -7,25 +7,13 @@
 # Remaining gap vs same-env #65 (~175 KiB): fmt/reflect/panic-assert growth.
 empty_main	512
 println	2048
-# #75 time Format/Parse port: export aliases stay in overlay export_test
-# so hello stays ~234 KiB (under 250 KiB ceiling).
-# stdlib14: gate Call type-assert needTypeKey on call-reachability (not itab
-# RefFunc) + PruneUnusedTypes for orphan $go.func.* sigs; out-of-line
-# $go.panicIfNull for recoverable nil *T stores (issue40629). Retighten
-# hello 255→250 KiB and float 310→300 KiB after #77's temporary raise.
-# stdlib18: ReflectSliceData stub (json slice-cycle keys via UnsafePointer) +
-# recursive named-slice Index/Elem stand-in handling add ~400 B when reflect
-# is live in fmt float; keep hello ≤250 KiB, raise float by 1 KiB only.
-# stdlib20: NoteElemAddr / LookupSynthAddr for bug260 %p packing deltas use
-# slice tables + host refEq (not map[unsafe.Pointer]) so fmt hello does not
-# pull map hash runtime. Stay under prior ceilings.
-# os file I/O adds FileInfo types (fileStat, dirEntry) that the fmt
-# equality universe still registers, so hello and float grow by about
-# 1–1.5 KiB. Host FS fills stay out of stdout-only programs.
-# unique/context: $go.fatPtrEq (base+index) for fat *T map/struct keys so
-# equal pointers compare equal under iface.eq; float picks up ~2.5 KiB when
-# fmt's equality universe includes pointer-bearing structs.
-m8_fmt_hello	251000
-m8_fmt_map	300000
-m8_fmt_float	305000
-m8_fmt_quote	270000
+# Size opt: blank dead reflect.Value.Interface kind arms (no float/int itab
+# seed), slim ReflectImplements to itabs + liveAny×ifaces + iface×iface /
+# empty-iface fast-path (not all×all), and PruneDeadFmtTypeCases only on
+# export-reachable any-itabs so dead Scan/time bodies no longer keep
+# fmtFloat/strconv. hello ~250→169 KiB, quote ~265→184, map ~298→218;
+# float stays ~291 (needs float formatting). Headroom ~1 KiB.
+m8_fmt_hello	170500
+m8_fmt_map	219500
+m8_fmt_float	293000
+m8_fmt_quote	186000

@@ -14,11 +14,14 @@ func PruneDeadFmtTypeCases(m *Module) {
 		return
 	}
 	boxed := map[string]bool{}
-	for _, g := range m.Globals {
-		const p = "$go.itab.any.@."
-		if strings.HasPrefix(g.Name, p) {
-			boxed[strings.TrimPrefix(g.Name, p)] = true
-		}
+	const p = "$go.itab.any.@."
+	// Only itabs that export-reachability would keep (same graph as
+	// PruneUnreachable). Counting every $go.itab.any.@.* global includes
+	// dead fmt.Scan/time bodies and kept fmtFloat in Println("hello"); using
+	// AssertItabs alone misses Stringer methods reached only via itab RefFunc
+	// (abi/idata Sprintf("%g")).
+	for name := range liveAnyItabGlobals(m) {
+		boxed[strings.TrimPrefix(name, p)] = true
 	}
 	// Always keep string/bool arms — Println paths and nil formatting use them.
 	boxed["string"] = true
@@ -74,12 +77,17 @@ const (
 )
 
 // markBoxedStructFieldTypes adds Go type keys for fields of boxed structs so
-// printValue's Kind arms (float64, int, …) are not blanked when those types
-// only appear as struct fields (never boxed as any themselves).
+// printValue's Kind arms (float64, complex128, int, …) are not blanked when
+// those types only appear as struct/array/slice/map constituents (never boxed
+// as any themselves).
 func markBoxedStructFieldTypes(m *Module, boxed map[string]bool) {
 	queue := make([]string, 0, len(boxed))
 	for k := range boxed {
 		queue = append(queue, k)
+		// Type keys like struct{C:complex128}, [2]complex128, []complex64,
+		// map[K]complex128 — anonymous struct TypeDefs use $go.struct.anon.*
+		// names that LookupType("$go.struct."+key) misses, so scan keys too.
+		markScalarKeysFromTypeKey(k, boxed)
 	}
 	seen := map[string]bool{}
 	for len(queue) > 0 {
@@ -89,7 +97,9 @@ func markBoxedStructFieldTypes(m *Module, boxed map[string]bool) {
 			continue
 		}
 		seen[key] = true
-		td := m.LookupType("$go.struct." + key)
+		// *T boxes still need T's fields (Println of *Struct via Interface).
+		structKey := strings.TrimPrefix(key, "*")
+		td := m.LookupType("$go.struct." + structKey)
 		if td == nil || td.Kind != TypeStruct {
 			continue
 		}
@@ -97,6 +107,49 @@ func markBoxedStructFieldTypes(m *Module, boxed map[string]bool) {
 			markFmtFieldType(m, f.Type, boxed, &queue)
 		}
 	}
+}
+
+// markScalarKeysFromTypeKey sets boxed["complex128"] / ["float64"] / … when
+// those names appear inside a Go type key (field, elem, or map value).
+func markScalarKeysFromTypeKey(key string, boxed map[string]bool) {
+	base := strings.TrimPrefix(key, "*")
+	// Longer names first so "complex128" is not confused with a prefix check
+	// against "complex64".
+	for _, name := range []string{
+		"complex128", "complex64",
+		"float64", "float32",
+		"uint64", "uint32", "uint16", "uint8", "uintptr", "uint",
+		"int64", "int32", "int16", "int8", "int",
+		"bool", "string", "byte", "rune",
+	} {
+		if typeKeyMentions(base, name) {
+			boxed[name] = true
+		}
+	}
+}
+
+// typeKeyMentions reports whether name appears as a type identifier in key
+// (not as a substring of a longer identifier).
+func typeKeyMentions(key, name string) bool {
+	for len(key) > 0 {
+		i := strings.Index(key, name)
+		if i < 0 {
+			return false
+		}
+		beforeOK := i == 0 || !isTypeKeyIdentByte(key[i-1])
+		after := i + len(name)
+		afterOK := after >= len(key) || !isTypeKeyIdentByte(key[after])
+		if beforeOK && afterOK {
+			return true
+		}
+		key = key[i+1:]
+	}
+	return false
+}
+
+func isTypeKeyIdentByte(b byte) bool {
+	return b == '_' || b == '.' ||
+		(b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 func markFmtFieldType(m *Module, t Type, boxed map[string]bool, queue *[]string) {
@@ -129,6 +182,10 @@ func markFmtFieldType(m *Module, t Type, boxed map[string]bool, queue *[]string)
 		switch {
 		case t.Named == "$go.string":
 			boxed["string"] = true
+		case t.Named == "$go.complex64":
+			boxed["complex64"] = true
+		case t.Named == "$go.complex128":
+			boxed["complex128"] = true
 		case strings.HasPrefix(t.Named, "$go.struct."):
 			key := strings.TrimPrefix(t.Named, "$go.struct.")
 			if !boxed[key] {
