@@ -3,6 +3,8 @@
 package syscall
 
 import (
+	"errors"
+	"internal/oserror"
 	"runtime"
 	"unsafe"
 )
@@ -22,7 +24,17 @@ func (e Errno) Error() string {
 }
 
 func (e Errno) Is(target error) bool {
-	return e == target
+	switch target {
+	case oserror.ErrPermission:
+		return e == EACCES || e == EPERM
+	case oserror.ErrExist:
+		return e == EEXIST || e == ENOTEMPTY
+	case oserror.ErrNotExist:
+		return e == ENOENT
+	case errors.ErrUnsupported:
+		return e == ENOSYS || e == ENOTSUP || e == EOPNOTSUPP
+	}
+	return false
 }
 
 func itoa(i int) string {
@@ -48,19 +60,22 @@ func itoa(i int) string {
 }
 
 var (
-	EINVAL  = Errno(0x16)
-	ENOSYS  = Errno(0x26)
-	EAGAIN  = Errno(0xb)
-	EACCES  = Errno(0xd)
-	EEXIST  = Errno(0x11)
-	ENOENT  = Errno(0x2)
-	EPERM   = Errno(0x1)
-	EPIPE   = Errno(0x20)
-	EINTR   = Errno(0x4)
-	EISDIR  = Errno(0x15)
-	ENOTDIR = Errno(0x14)
-	EBADF   = Errno(0x9)
-	ESPIPE  = Errno(0x1d)
+	EINVAL     = Errno(0x16)
+	ENOSYS     = Errno(0x26)
+	EAGAIN     = Errno(0xb)
+	EACCES     = Errno(0xd)
+	EEXIST     = Errno(0x11)
+	ENOENT     = Errno(0x2)
+	EPERM      = Errno(0x1)
+	EPIPE      = Errno(0x20)
+	EINTR      = Errno(0x4)
+	EISDIR     = Errno(0x15)
+	ENOTDIR    = Errno(0x14)
+	EBADF      = Errno(0x9)
+	ESPIPE     = Errno(0x1d)
+	ENOTEMPTY  = Errno(0x27)
+	ENOTSUP    = Errno(0x5f)
+	EOPNOTSUPP = Errno(0x5f)
 )
 
 // writeHost copies p through the linear bridge and calls go.runtime.write.

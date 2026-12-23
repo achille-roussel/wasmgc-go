@@ -41,7 +41,7 @@ Missing exported API: see the `net/http` and `net/http/httptest` lists below.
 
 ### os and os/exec
 
-Present on Node: host file operations (`Open`, `Create`, `OpenFile`, `File.Read`/`Write`/`Seek`/`Stat`/`Close`/`ReadDir`, `Stat`, `Lstat`, `ReadDir`, `ReadFile`, `WriteFile`, `Mkdir`, `MkdirAll`, `Remove`, `RemoveAll`, `Rename`, `Getwd`, `Chdir`, `TempDir`, `MkdirTemp`, `CreateTemp`), `Stdin.Read`, and the environment (`Getenv`, `LookupEnv`, `Setenv`, `Unsetenv`, `Clearenv`, `Environ`). Errors are `*PathError` values that unwrap to `syscall.Errno`, so `errors.Is(err, ErrNotExist)` works.
+Present on Node: host file operations (`Open`, `Create`, `OpenFile`, `File.Read`/`Write`/`Seek`/`Stat`/`Close`/`ReadDir`, `Stat`, `Lstat`, `ReadDir`, `ReadFile`, `WriteFile`, `Mkdir`, `MkdirAll`, `Remove`, `RemoveAll`, `Rename`, `Getwd`, `Chdir`, `TempDir`, `MkdirTemp`, `CreateTemp`), `Stdin.Read`, and the environment (`Getenv`, `LookupEnv`, `Setenv`, `Unsetenv`, `Clearenv`, `Environ`). Errors are `*PathError` values that unwrap to `syscall.Errno`. `errors.Is` matches `ErrNotExist`, `ErrExist`, and `ErrPermission` (`EACCES` and `EPERM`).
 
 Browsers have no host filesystem. File operations return `ENOSYS`. `OpenFile("/dev/null")` still opens a discard sink. The browser environment starts empty; `Setenv` and the other mutators work on that store.
 

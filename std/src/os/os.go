@@ -365,11 +365,11 @@ var (
 // PathError is the os alias of fs.PathError (matches upstream).
 type PathError = fs.PathError
 
-func errInvalid() error    { return syscall.EINVAL }
-func errClosed() error     { return syscall.EINVAL }
-func errExist() error      { return syscall.EEXIST }
-func errNotExist() error   { return syscall.ENOENT }
-func errPermission() error { return syscall.EPERM }
+func errInvalid() error    { return fs.ErrInvalid }
+func errClosed() error     { return fs.ErrClosed }
+func errExist() error      { return fs.ErrExist }
+func errNotExist() error   { return fs.ErrNotExist }
+func errPermission() error { return fs.ErrPermission }
 
 func Exit(code int) { syscall.Exit(code) }
 

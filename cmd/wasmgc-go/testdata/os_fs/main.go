@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"os"
+	"strings"
+	"syscall"
 )
 
 func fail(msg string) {
@@ -16,6 +18,12 @@ func main() {
 		fail("MkdirTemp " + err.Error())
 	}
 	defer os.RemoveAll(root)
+	if strings.Contains(root, "XXXXXX") {
+		fail("MkdirTemp left XXXXXX in " + root)
+	}
+	if !strings.Contains(root, "wasmgc-os-fs-") {
+		fail("MkdirTemp name " + root)
+	}
 
 	if err := os.Chdir(root); err != nil {
 		fail("Chdir " + err.Error())
@@ -137,6 +145,26 @@ func main() {
 
 	if err := os.Mkdir(dir, 0755); err == nil || !errors.Is(err, os.ErrExist) {
 		fail("Mkdir ErrExist")
+	}
+
+	if !errors.Is(syscall.EACCES, os.ErrPermission) || !errors.Is(syscall.EPERM, os.ErrPermission) {
+		fail("Errno permission")
+	}
+	if !errors.Is(syscall.ENOENT, os.ErrNotExist) || !errors.Is(syscall.EEXIST, os.ErrExist) {
+		fail("Errno notexist/exist")
+	}
+	permErr := &os.PathError{Op: "open", Path: "denied", Err: syscall.EACCES}
+	if !errors.Is(permErr, os.ErrPermission) || !os.IsPermission(permErr) {
+		fail("PathError EACCES")
+	}
+	if _, err := os.Open("/etc/shadow"); err == nil {
+		// Root can open the file; the errno checks above still cover EACCES.
+	} else if !errors.Is(err, os.ErrPermission) {
+		fail("Open shadow " + err.Error())
+	}
+
+	if _, err := os.ReadDir("/proc/self/fd"); err != nil {
+		fail("ReadDir proc fd " + err.Error())
 	}
 
 	if err := os.RemoveAll(root); err != nil {
