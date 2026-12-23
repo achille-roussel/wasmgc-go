@@ -53,21 +53,11 @@ func loadHostLocation(name string) (*Location, bool) {
 	if !ok || dump == "" {
 		return nil, false
 	}
-	locName, rows, err := parseHostZoneYear(dump)
-	if err != nil || locName == "" {
+	locName, err := mergeHostZoneYear(nil, name, year, dump)
+	if err != nil {
 		return nil, false
 	}
-	if name != "" {
-		locName = name
-	}
-	l := &Location{
-		name:     locName,
-		hostName: locName,
-	}
-	if err := l.mergeHostYear(year, rows); err != nil {
-		return nil, false
-	}
-	return l, true
+	return locName, true
 }
 
 func (l *Location) hostYearLoaded(year int) bool {
@@ -75,24 +65,14 @@ func (l *Location) hostYearLoaded(year int) bool {
 		if y == year {
 			return true
 		}
-		if y > year {
-			return false
-		}
 	}
 	return false
 }
 
 func (l *Location) markHostYear(year int) {
-	i := 0
-	for i < len(l.hostYears) && l.hostYears[i] < year {
-		i++
+	if !l.hostYearLoaded(year) {
+		l.hostYears = append(l.hostYears, year)
 	}
-	if i < len(l.hostYears) && l.hostYears[i] == year {
-		return
-	}
-	l.hostYears = append(l.hostYears, 0)
-	copy(l.hostYears[i+1:], l.hostYears[i:])
-	l.hostYears[i] = year
 }
 
 func (l *Location) ensureHostYear(year int) {
@@ -100,8 +80,8 @@ func (l *Location) ensureHostYear(year int) {
 		return
 	}
 	loaded := false
-	// Load adjacent years so a lookup near Jan 1 / Dec 31 has both sides.
-	for _, y := range []int{year - 1, year, year + 1} {
+	// Adjacent years cover lookups near Jan 1 / Dec 31.
+	for _, y := range [...]int{year - 1, year, year + 1} {
 		if l.hostYearLoaded(y) {
 			continue
 		}
@@ -110,72 +90,38 @@ func (l *Location) ensureHostYear(year int) {
 			l.markHostYear(y) // avoid retrying a miss
 			continue
 		}
-		_, rows, err := parseHostZoneYear(dump)
-		if err != nil {
-			l.markHostYear(y)
-			continue
-		}
-		if err := l.mergeHostYear(y, rows); err != nil {
+		if _, err := mergeHostZoneYear(l, l.hostName, y, dump); err != nil {
 			l.markHostYear(y)
 			continue
 		}
 		loaded = true
 	}
 	if loaded {
-		// Drop a stale cache entry that may span a newly loaded year.
 		l.cacheStart = 0
 		l.cacheEnd = 0
 		l.cacheZone = nil
 	}
 }
 
-type hostZoneRow struct {
-	when   int64
-	offset int
-	dst    bool
-	abbr   string
-}
-
-func (l *Location) mergeHostYear(year int, rows []hostZoneRow) error {
-	if l.hostYearLoaded(year) {
-		return nil
-	}
-	for _, row := range rows {
-		idx := findZone(l.zone, row.abbr, row.offset, row.dst)
-		if idx < 0 {
-			if len(l.zone) >= 256 {
-				return errors.New("time: too many host zone transitions")
-			}
-			l.zone = append(l.zone, zone{name: row.abbr, offset: row.offset, isDST: row.dst})
-			idx = len(l.zone) - 1
-		}
-		// Insert transition sorted by when; skip duplicates.
-		when := row.when
-		i := 0
-		for i < len(l.tx) && l.tx[i].when < when {
-			i++
-		}
-		if i < len(l.tx) && l.tx[i].when == when {
-			l.tx[i].index = uint8(idx)
-			continue
-		}
-		l.tx = append(l.tx, zoneTrans{})
-		copy(l.tx[i+1:], l.tx[i:])
-		l.tx[i] = zoneTrans{when: when, index: uint8(idx)}
-	}
-	if len(l.zone) == 0 {
-		return errBadData
-	}
-	l.markHostYear(year)
-	return nil
-}
-
-func parseHostZoneYear(dump string) (locName string, rows []hostZoneRow, err error) {
+// mergeHostZoneYear parses one host year dump into l (or a new Location when
+// l is nil) and marks the year loaded. Format matches zoneYearText:
+// first line is the IANA name; later lines are "<unix> <offset> <0|1> <abbr>".
+func mergeHostZoneYear(l *Location, want string, year int, dump string) (*Location, error) {
 	line, rest, ok := cutLine(dump)
 	if !ok || line == "" {
-		return "", nil, errBadData
+		return nil, errBadData
 	}
-	locName = line
+	if l == nil {
+		name := want
+		if name == "" {
+			name = line
+		}
+		l = &Location{name: name, hostName: name}
+	} else if l.hostYearLoaded(year) {
+		return l, nil
+	}
+
+	rows := 0
 	for rest != "" {
 		var row string
 		row, rest, _ = cutLine(rest)
@@ -184,25 +130,44 @@ func parseHostZoneYear(dump string) (locName string, rows []hostZoneRow, err err
 		}
 		when, offset, dst, abbr, ok := parseHostTransition(row)
 		if !ok {
-			return "", nil, errBadData
+			return nil, errBadData
 		}
-		rows = append(rows, hostZoneRow{when: when, offset: offset, dst: dst, abbr: abbr})
+		idx := findZone(l.zone, abbr, offset, dst)
+		if idx < 0 {
+			if len(l.zone) >= 256 {
+				return nil, errors.New("time: too many host zone transitions")
+			}
+			l.zone = append(l.zone, zone{name: abbr, offset: offset, isDST: dst})
+			idx = len(l.zone) - 1
+		}
+		i := 0
+		for i < len(l.tx) && l.tx[i].when < when {
+			i++
+		}
+		if i < len(l.tx) && l.tx[i].when == when {
+			l.tx[i].index = uint8(idx)
+		} else {
+			l.tx = append(l.tx, zoneTrans{})
+			copy(l.tx[i+1:], l.tx[i:])
+			l.tx[i] = zoneTrans{when: when, index: uint8(idx)}
+		}
+		rows++
 	}
-	if len(rows) == 0 {
-		return "", nil, errBadData
+	if rows == 0 || len(l.zone) == 0 {
+		return nil, errBadData
 	}
-	return locName, rows, nil
+	l.markHostYear(year)
+	return l, nil
 }
 
 func unixUTCYear(sec int64) int {
-	// Civil year from Unix seconds without depending on Location.
-	// Use a fixed UTC breakdown: days since 1970-01-01.
+	// Civil year without a Location. Absolute days since 1970-01-01.
 	const day = int64(86400)
 	days := sec / day
 	if sec%day < 0 {
 		days--
 	}
-	// CivilFromDays (proleptic Gregorian), same approach as time/abs.
+	// Proleptic Gregorian (same as time.absDate's civilFromDays).
 	z := days + 719468
 	era := z / 146097
 	if z < 0 {
@@ -213,8 +178,7 @@ func unixUTCYear(sec int64) int {
 	y := int(yoe) + int(era)*400
 	doy := doe - (365*yoe + yoe/4 - yoe/100)
 	mp := (5*doy + 2) / 153
-	month := mp + 3
-	if month > 12 {
+	if mp+3 > 12 {
 		y++
 	}
 	return y

@@ -28,7 +28,7 @@ type Location struct {
 
 	// hostName is the IANA name for an Intl-backed location. When non-empty,
 	// years are loaded on demand through runtime.HostZoneYear.
-	// hostYears is a sorted list of UTC years already probed (no map: fmt hello
+	// hostYears lists UTC years already probed (a slice, not a map: fmt hello
 	// already links time via os, and a map field would pull the map runtime).
 	hostName  string
 	hostYears []int
