@@ -19,6 +19,17 @@ const KindReflect = Kind("reflect")
 // Dead code (functions never called from main/init) is skipped when reachable
 // is provided; if reachable is nil, every call site is checked (conservative).
 func CheckReflectConstructors(fset *token.FileSet, info *types.Info, files []*ast.File, reachable map[*types.Func]bool) []Diagnostic {
+	// Dynamic constructors mint interned runtime descriptors (and reuse a
+	// compiled type when the shape already exists). The closed-universe
+	// compile error is retired.
+	_ = fset
+	_ = info
+	_ = files
+	_ = reachable
+	return nil
+}
+
+func checkReflectConstructorsClosed(fset *token.FileSet, info *types.Info, files []*ast.File, reachable map[*types.Func]bool) []Diagnostic {
 	a := newReflectAnalysis(info, files)
 	var diags []Diagnostic
 	for _, f := range files {

@@ -2,6 +2,7 @@ package desc
 
 import (
 	"go/types"
+	"strconv"
 
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
 )
@@ -813,6 +814,158 @@ func (g *gen) fillReflectMakeSlice() {
 		&ir.Unreachable{},
 	}}
 	g.replaceBody(name, []*ir.Var{t, ln, cp}, []ir.Type{anyT}, body)
+}
+
+// fillReflectSlice3 builds runtime.ReflectSlice3(t, data, i, j, k) → s[i:j:k]
+// sharing the source backing array. t is the source slice or array descriptor.
+func (g *gen) fillReflectSlice3() {
+	name := "runtime.ReflectSlice3"
+	f := g.mod.LookupFunc(name)
+	if f == nil || !emptyBody(f) {
+		return
+	}
+	typeTy := &ir.Ref{Null: true, Named: "$go.type"}
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	t := &ir.Var{Name: "t", Typ: typeTy}
+	data := &ir.Var{Name: "data", Typ: anyT}
+	iv := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	jv := &ir.Var{Name: "j", Typ: ir.TypeI32}
+	kv := &ir.Var{Name: "k", Typ: ir.TypeI32}
+	idV := &ir.Var{Name: "id", Typ: ir.TypeI32}
+	nullA := &ir.Instr{Op: ir.OpRefNull, Type: anyT}
+
+	type arm struct {
+		id        int32
+		srcName   string
+		sliceName string
+	}
+	var arms []arm
+	keys := make([]string, 0, len(g.types))
+	for k := range g.types {
+		keys = append(keys, k)
+	}
+	sortStrings(keys)
+	for _, key := range keys {
+		tr := g.types[key]
+		if tr == nil || tr.id < 0 || tr.goType == nil {
+			continue
+		}
+		switch tr.kind {
+		case KindSlice:
+			_, sliceName := g.sliceElemIR(tr)
+			if sliceName == "" {
+				continue
+			}
+			arms = append(arms, arm{id: tr.id, srcName: sliceName, sliceName: sliceName})
+		case KindArray:
+			arrName := g.arrayIRName(tr)
+			sliceName := g.sliceNameForArray(tr)
+			if arrName == "" || sliceName == "" {
+				continue
+			}
+			arms = append(arms, arm{id: tr.id, srcName: arrName, sliceName: sliceName})
+		}
+	}
+
+	var chain ir.Stmt = &ir.Return{Results: []ir.Expr{nullA}}
+	for n := len(arms) - 1; n >= 0; n-- {
+		a := arms[n]
+		g.ensureSliceHeaderMutable(a.sliceName)
+		srcTy := &ir.Ref{Null: true, Named: a.srcName}
+		srcNN := &ir.Ref{Named: a.srcName}
+		sliceTy := &ir.Ref{Null: true, Named: a.sliceName}
+		sliceNN := &ir.Ref{Named: a.sliceName}
+		srcName := "src" + strconv.Itoa(n)
+		outName := "out" + strconv.Itoa(n)
+		src := &ir.Var{Name: srcName, Typ: srcTy}
+		out := &ir.Var{Name: outName, Typ: sliceTy}
+		chain = &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+				&ir.Name{Raw: "id", Var: idV},
+				&ir.Const{Op: ir.OpI32Const, I64: int64(a.id)},
+			}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.VarDef{Var: src},
+				&ir.VarDef{Var: out},
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{nullA}}}},
+					Else: &ir.Seq{Stmts: []ir.Stmt{
+						&ir.Assign{Lhs: []ir.Dest{{Name: srcName, Var: src}}, Rhs: &ir.Instr{
+							Op: ir.OpRefCast, Type: srcNN, Args: []ir.Expr{&ir.Name{Raw: "data", Var: data}},
+						}},
+						&ir.Assign{Lhs: []ir.Dest{{Name: outName, Var: out}}, Rhs: &ir.Instr{
+							Op:   ir.OpSliceSlice,
+							Type: sliceNN,
+							Args: []ir.Expr{
+								&ir.Name{Raw: srcName, Var: src},
+								&ir.Name{Raw: "i", Var: iv},
+								&ir.Name{Raw: "j", Var: jv},
+								&ir.Name{Raw: "k", Var: kv},
+							},
+						}},
+						&ir.Return{Results: []ir.Expr{&ir.Instr{
+							Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{&ir.Name{Raw: outName, Var: out}},
+						}}},
+					}},
+				},
+			}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
+		}
+	}
+
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: idV},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{nullA}}}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Assign{Lhs: []ir.Dest{{Name: "id", Var: idV}}, Rhs: &ir.Instr{
+					Op: ir.OpStructGet, Type: &ir.Ref{Named: "$go.type"}, Field: "id",
+					Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}},
+				}},
+				chain,
+			}},
+		},
+		&ir.Unreachable{},
+	}}
+	g.replaceBody(name, []*ir.Var{t, data, iv, jv, kv}, []ir.Type{anyT}, body)
+}
+
+// sliceNameForArray returns the slice header type for []Elem of array tr.
+func (g *gen) sliceNameForArray(tr *typeRec) string {
+	if tr == nil || tr.goType == nil {
+		return ""
+	}
+	a, ok := tr.goType.Underlying().(*types.Array)
+	if !ok {
+		return ""
+	}
+	if st := g.types[TypeKey(types.NewSlice(a.Elem()))]; st != nil {
+		if _, sliceName := g.sliceElemIR(st); sliceName != "" {
+			return sliceName
+		}
+	}
+	arrName := g.arrayIRName(tr)
+	if arrName == "" {
+		return ""
+	}
+	sliceName := sliceNameFor(arrName)
+	if g.mod.LookupType(sliceName) == nil {
+		g.mod.InternType(&ir.TypeDef{
+			Name:  sliceName,
+			Kind:  ir.TypeStruct,
+			Super: "$go.object",
+			Fields: []ir.Field{
+				{Name: "data", Type: &ir.Ref{Named: arrName}, Mut: true},
+				{Name: "off", Type: ir.TypeI32, Mut: true},
+				{Name: "len", Type: ir.TypeI32, Mut: true},
+				{Name: "cap", Type: ir.TypeI32, Mut: true},
+			},
+		})
+	}
+	g.ensureSliceHeaderMutable(sliceName)
+	return sliceName
 }
 
 // zeroValueExpr returns an IR expression for the zero value of tr suitable as

@@ -1,3 +1,3 @@
-# encoding/gob — reflect.StructOf/ArrayOf outside closed universe B.
+# encoding/gob — wasmgc-go test skips
 
-gobencdec StructOf/ArrayOf — reflect.StructOf/ArrayOf (encoding/gob/gobencdec_test.go; nested type not in B)
+gobencdec StructOf/ArrayOf — encoding/gob package tests still fail to compile (undefined internal symbols); not in packages.txt

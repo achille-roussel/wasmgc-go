@@ -170,6 +170,7 @@ func (g *gen) fillReflectHelpers() error {
 	g.fillReflectFuncOut()
 	g.fillReflectFuncTypeMethods()
 	g.fillReflectFieldByIndex()
+	g.fillReflectChanLenCap()
 	g.fillReflectSliceElem()
 	g.fillReflectPtrElem()
 	g.fillReflectMapKey()
@@ -197,9 +198,11 @@ func (g *gen) fillReflectHelpers() error {
 	g.fillReflectArrayOf()
 	g.fillReflectPointerTo()
 	g.fillReflectMapOfEmpty()
+	g.fillReflectTypeTable()
 	g.fillReflectImplements()
 	g.fillReflectNew()
 	g.fillReflectMakeSlice()
+	g.fillReflectSlice3()
 	g.fillReflectBytesFromArray()
 	g.fillReflectBytesFromSlice()
 	if err := g.fillReflectMethodHelpers(); err != nil {
@@ -210,7 +213,89 @@ func (g *gen) fillReflectHelpers() error {
 	}
 	g.fillClosFuncPC()
 	g.fillFatPtrBaseIndex()
+	g.fillReflectDynDispatch()
+	g.fillReflectAssignConvert()
+	// Do not restore here: fillReflectChanLenCap may have rewritten
+	// chanLenImpl after the start-of-Populate restore.
+	g.stubUnusedDynReflect()
 	return nil
+}
+
+// rewriteCall replaces name's body with a tail call to target, preserving the
+// lowered parameter list so Value-by-value methods stay well-typed.
+func (g *gen) rewriteCall(name, target string) {
+	f := g.mod.LookupFunc(name)
+	tf := g.mod.LookupFunc(target)
+	if f == nil || tf == nil {
+		return
+	}
+	args := make([]ir.Expr, 0, len(f.Params))
+	for _, p := range f.Params {
+		args = append(args, &ir.Name{Raw: p.Name, Var: p})
+	}
+	call := &ir.Instr{Op: ir.OpCall, Func: target, Args: args}
+	var body ir.Region
+	if len(f.Results) == 0 {
+		body = &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Assign{Rhs: call},
+			&ir.Return{},
+		}}
+	} else {
+		body = &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Return{Results: []ir.Expr{call}},
+		}}
+	}
+	g.forceReplaceBody(name, f.Params, f.Results, body)
+}
+
+// fillReflectDynDispatch points Type/Value methods at dyn-aware bodies when a
+// constructor that can mint a runtime type is call-reachable.
+func (g *gen) fillReflectDynDispatch() {
+	if !g.needsDynReflect() {
+		return
+	}
+	pairs := [][2]string{
+		{"reflect.(*rtype).Elem", "reflect.(*rtype).elemDyn"},
+		{"reflect.(*rtype).Key", "reflect.(*rtype).keyDyn"},
+		{"reflect.(*rtype).Len", "reflect.(*rtype).lenTypeDyn"},
+		{"reflect.(*rtype).NumField", "reflect.(*rtype).numFieldDyn"},
+		{"reflect.(*rtype).Field", "reflect.(*rtype).fieldDyn"},
+		{"reflect.TypeOf", "reflect.typeOfDyn"},
+		{"reflect.ValueOf", "reflect.valueOfDyn"},
+		{"reflect.Zero", "reflect.zeroDyn"},
+		{"reflect.New", "reflect.newDynType"},
+		{"reflect.MakeSlice", "reflect.makeSliceDyn"},
+		{"reflect.Value.IsNil", "reflect.Value.isNilDyn"},
+		{"reflect.Value.Interface", "reflect.Value.interfaceDyn"},
+		{"reflect.Value.Elem", "reflect.Value.elemDyn"},
+		{"reflect.Value.NumField", "reflect.Value.numFieldValueDyn"},
+		{"reflect.Value.Field", "reflect.Value.fieldValueDyn"},
+		{"reflect.Value.Len", "reflect.Value.lenDyn"},
+		{"reflect.Value.Cap", "reflect.Value.capDyn"},
+		{"reflect.Value.Index", "reflect.Value.indexDyn"},
+		{"reflect.Value.dataWord", "reflect.Value.dataWordDyn"},
+		{"reflect.Value.Bytes", "reflect.Value.bytesDyn"},
+		{"reflect.Value.Addr", "reflect.Value.addrDyn"},
+		{"reflect.Value.setSlot", "reflect.Value.setSlotDyn"},
+		{"reflect.Value.Set", "reflect.Value.setDyn"},
+		{"reflect.Value.SetLen", "reflect.Value.setLenDyn"},
+		{"reflect.Value.Slice3", "reflect.Value.slice3Dyn"},
+	}
+	for _, p := range pairs {
+		g.rewriteCall(p[0], p[1])
+	}
+}
+
+// fillReflectAssignConvert installs real AssignableTo/ConvertibleTo when those
+// APIs are called or a dynamic type can be minted. Source stays a size stub.
+func (g *gen) fillReflectAssignConvert() {
+	live := g.reachableFuncs()
+	if g.needsDynReflect() || live["reflect.(*rtype).AssignableTo"] {
+		g.rewriteCall("reflect.(*rtype).AssignableTo", "reflect.(*rtype).assignableToDyn")
+	}
+	if g.needsDynReflect() || live["reflect.(*rtype).ConvertibleTo"] {
+		g.rewriteCall("reflect.(*rtype).ConvertibleTo", "reflect.(*rtype).convertibleToDyn")
+	}
 }
 
 func (g *gen) replaceBody(name string, params []*ir.Var, results []ir.Type, body ir.Region) {
@@ -1100,6 +1185,37 @@ func (g *gen) fillReflectStructNumField() {
 	g.replaceBody(name, []*ir.Var{extra}, []ir.Type{ir.TypeI32}, body)
 }
 
+// fillReflectChanLenCap rewrites chanLen/chanCap stubs when MakeChan linked
+// the uniform channel runtime. fmt hello never calls MakeChan, so the stubs
+// stay `return 0` and chan.go is not pulled in through Value.Len.
+func (g *gen) fillReflectChanLenCap() {
+	if g.mod.LookupFunc("runtime.ReflectChanLen") == nil {
+		return
+	}
+	rewrite := func(stub, impl string) {
+		if g.mod.LookupFunc(stub) == nil || g.mod.LookupFunc(impl) == nil {
+			return
+		}
+		valTy := &ir.Ref{Null: false, Named: "$go.struct.reflect.Value"}
+		// Value is passed by value; match the lowered param type if present.
+		f := g.mod.LookupFunc(stub)
+		params := f.Params
+		if len(params) == 0 {
+			v := &ir.Var{Name: "v", Typ: valTy}
+			params = []*ir.Var{v}
+		}
+		body := &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Return{Results: []ir.Expr{&ir.Instr{
+				Op: ir.OpCall, Func: impl,
+				Args: []ir.Expr{&ir.Name{Raw: params[0].Name, Var: params[0]}},
+			}}},
+		}}
+		g.forceReplaceBody(stub, params, []ir.Type{ir.TypeI32}, body)
+	}
+	rewrite("reflect.chanLen", "reflect.chanLenImpl")
+	rewrite("reflect.chanCap", "reflect.chanCapImpl")
+}
+
 // fillReflectFieldByIndex rewrites the FieldByIndex stub to call
 // fieldByIndexImpl when Type.FieldByIndex is call-reachable (issue48318).
 func (g *gen) fillReflectFieldByIndex() {
@@ -1133,7 +1249,12 @@ func (g *gen) fillReflectFieldByIndex() {
 // when those APIs are actually called. Source stubs return 0/nil so fmt's
 // Type itab stays small; issue19113 needs the ReflectFunc* path.
 func (g *gen) fillReflectFuncTypeMethods() {
+	if !g.needsFuncParamAPI() && !g.needsDynReflect() {
+		return
+	}
 	if !g.needsFuncParamAPI() {
+		g.fillReflectDynFuncTypeMethods()
+		g.fillReflectDynChanDirVariadic()
 		return
 	}
 	rtypeTy := &ir.Ref{Null: true, Named: "$go.struct.reflect.rtype"}
@@ -1142,7 +1263,7 @@ func (g *gen) fillReflectFuncTypeMethods() {
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
 	itabTy := &ir.Ref{Named: "$go.itab"}
 
-	fillNum := func(method, helper string) {
+	fillNum := func(method, helper, dynHelper string) {
 		t := &ir.Var{Name: "t", Typ: rtypeTy}
 		rt := &ir.Var{Name: "rt", Typ: typeTy}
 		extra := &ir.Var{Name: "extra", Typ: anyT}
@@ -1158,7 +1279,10 @@ func (g *gen) fillReflectFuncTypeMethods() {
 			}},
 			&ir.If{
 				Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "rt", Var: rt}}},
-				Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{&ir.Instr{
+					Op: ir.OpCall, Func: dynHelper,
+					Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}},
+				}}}}},
 			},
 			&ir.Assign{Lhs: []ir.Dest{{Name: "extra", Var: extra}}, Rhs: &ir.Instr{
 				Op: ir.OpCall, Func: "runtime.ReflectExtra",
@@ -1171,10 +1295,10 @@ func (g *gen) fillReflectFuncTypeMethods() {
 		}}
 		g.forceReplaceBody(method, []*ir.Var{t}, []ir.Type{ir.TypeI32}, body)
 	}
-	fillNum("reflect.(*rtype).NumIn", "runtime.ReflectFuncNumIn")
-	fillNum("reflect.(*rtype).NumOut", "runtime.ReflectFuncNumOut")
+	fillNum("reflect.(*rtype).NumIn", "runtime.ReflectFuncNumIn", "reflect.(*rtype).numInDyn")
+	fillNum("reflect.(*rtype).NumOut", "runtime.ReflectFuncNumOut", "reflect.(*rtype).numOutDyn")
 
-	fillParam := func(method, helper string) {
+	fillParam := func(method, helper, dynHelper string) {
 		t := &ir.Var{Name: "t", Typ: rtypeTy}
 		i := &ir.Var{Name: "i", Typ: ir.TypeI32}
 		rt := &ir.Var{Name: "rt", Typ: typeTy}
@@ -1196,7 +1320,10 @@ func (g *gen) fillReflectFuncTypeMethods() {
 			}},
 			&ir.If{
 				Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "rt", Var: rt}}},
-				Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{nullIface}}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{&ir.Instr{
+					Op: ir.OpCall, Func: dynHelper,
+					Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}, &ir.Name{Raw: "i", Var: i}},
+				}}}}},
 			},
 			&ir.Assign{Lhs: []ir.Dest{{Name: "extra", Var: extra}}, Rhs: &ir.Instr{
 				Op: ir.OpCall, Func: "runtime.ReflectExtra",
@@ -1228,8 +1355,46 @@ func (g *gen) fillReflectFuncTypeMethods() {
 		}}
 		g.forceReplaceBody(method, []*ir.Var{t, i}, []ir.Type{ifaceTy}, body)
 	}
-	fillParam("reflect.(*rtype).In", "runtime.ReflectFuncIn")
-	fillParam("reflect.(*rtype).Out", "runtime.ReflectFuncOut")
+	fillParam("reflect.(*rtype).In", "runtime.ReflectFuncIn", "reflect.(*rtype).inDyn")
+	fillParam("reflect.(*rtype).Out", "runtime.ReflectFuncOut", "reflect.(*rtype).outDyn")
+	if g.needsDynReflect() {
+		g.fillReflectDynChanDirVariadic()
+	}
+}
+
+// fillReflectDynFuncTypeMethods points NumIn/In/NumOut/Out at dyn helpers when
+// the program mints types but never calls the compiled ReflectFunc* path.
+func (g *gen) fillReflectDynFuncTypeMethods() {
+	rtypeTy := &ir.Ref{Null: true, Named: "$go.struct.reflect.rtype"}
+	ifaceTy := &ir.Ref{Null: true, Named: "$go.iface"}
+	t := &ir.Var{Name: "t", Typ: rtypeTy}
+	i := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	g.forceReplaceBody("reflect.(*rtype).NumIn", []*ir.Var{t}, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
+		&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpCall, Func: "reflect.(*rtype).numInDyn", Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}}}}},
+	}})
+	g.forceReplaceBody("reflect.(*rtype).NumOut", []*ir.Var{t}, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
+		&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpCall, Func: "reflect.(*rtype).numOutDyn", Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}}}}},
+	}})
+	g.forceReplaceBody("reflect.(*rtype).In", []*ir.Var{t, i}, []ir.Type{ifaceTy}, &ir.Seq{Stmts: []ir.Stmt{
+		&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpCall, Func: "reflect.(*rtype).inDyn", Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}, &ir.Name{Raw: "i", Var: i}}}}},
+	}})
+	t2 := &ir.Var{Name: "t", Typ: rtypeTy}
+	i2 := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	g.forceReplaceBody("reflect.(*rtype).Out", []*ir.Var{t2, i2}, []ir.Type{ifaceTy}, &ir.Seq{Stmts: []ir.Stmt{
+		&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpCall, Func: "reflect.(*rtype).outDyn", Args: []ir.Expr{&ir.Name{Raw: "t", Var: t2}, &ir.Name{Raw: "i", Var: i2}}}}},
+	}})
+}
+
+func (g *gen) fillReflectDynChanDirVariadic() {
+	rtypeTy := &ir.Ref{Null: true, Named: "$go.struct.reflect.rtype"}
+	t := &ir.Var{Name: "t", Typ: rtypeTy}
+	g.forceReplaceBody("reflect.(*rtype).IsVariadic", []*ir.Var{t}, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
+		&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpCall, Func: "reflect.(*rtype).isVariadicDyn", Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}}}}},
+	}})
+	t2 := &ir.Var{Name: "t", Typ: rtypeTy}
+	g.forceReplaceBody("reflect.(*rtype).ChanDir", []*ir.Var{t2}, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
+		&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpCall, Func: "reflect.(*rtype).chanDirDyn", Args: []ir.Expr{&ir.Name{Raw: "t", Var: t2}}}}},
+	}})
 }
 
 func (g *gen) fillReflectFuncNumIn() {
@@ -1847,6 +2012,63 @@ func (g *gen) fillReflectMapOfEmpty() {
 		want := TypeKey(types.NewMap(elem.goType, empty))
 		return g.types[want]
 	})
+}
+
+func (g *gen) compiledTypeGlobals() []*typeRec {
+	keys := make([]string, 0, len(g.types))
+	for k := range g.types {
+		keys = append(keys, k)
+	}
+	sortStrings(keys)
+	var out []*typeRec
+	for _, k := range keys {
+		tr := g.types[k]
+		if tr == nil || tr.global == "" {
+			continue
+		}
+		out = append(out, tr)
+	}
+	return out
+}
+
+// fillReflectTypeTable implements runtime.ReflectTypeCount / ReflectTypeAt so
+// StructOf and friends can reuse a compiled descriptor when the shape matches.
+func (g *gen) fillReflectTypeTable() {
+	if !g.needsDynReflect() {
+		return
+	}
+	recs := g.compiledTypeGlobals()
+	countName := "runtime.ReflectTypeCount"
+	if f := g.mod.LookupFunc(countName); f != nil && emptyBody(f) {
+		g.replaceBody(countName, nil, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: int64(len(recs))}}},
+		}})
+	}
+	atName := "runtime.ReflectTypeAt"
+	f := g.mod.LookupFunc(atName)
+	if f == nil || !emptyBody(f) {
+		return
+	}
+	typeTy := &ir.Ref{Null: true, Named: "$go.type"}
+	iV := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	nullT := &ir.Instr{Op: ir.OpRefNull, Type: typeTy}
+	var chain ir.Stmt = &ir.Return{Results: []ir.Expr{nullT}}
+	for i := len(recs) - 1; i >= 0; i-- {
+		chain = &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+				&ir.Name{Raw: "i", Var: iV},
+				&ir.Const{Op: ir.OpI32Const, I64: int64(i)},
+			}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
+				&ir.Instr{Op: ir.OpGlobalGet, Global: recs[i].global},
+			}}}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
+		}
+	}
+	g.replaceBody(atName, []*ir.Var{iV}, []ir.Type{typeTy}, &ir.Seq{Stmts: []ir.Stmt{
+		chain,
+		&ir.Unreachable{},
+	}})
 }
 
 // fillReflectCtorByElemID replaces a body-less runtime helper that maps an

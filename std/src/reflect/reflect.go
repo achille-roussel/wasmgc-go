@@ -802,14 +802,20 @@ func (v Value) MapRange() *MapIter {
 	}
 	data := v.dataWord()
 	keys, vals := runtime.ReflectMapPairs(data)
-	extra := runtime.ReflectExtra(v.typ.rt)
+	kt := asRtype(v.typ.Key())
+	vt := asRtype(v.typ.Elem())
+	if v.typ.rt != nil {
+		extra := runtime.ReflectExtra(v.typ.rt)
+		kt = wrap(runtime.ReflectMapKey(extra))
+		vt = wrap(runtime.ReflectMapElem(extra))
+	}
 	return &MapIter{
 		data:     data,
 		clearSeq: runtime.ReflectMapClearSeq(data),
 		keys:     keys,
 		vals:     vals,
-		kt:       wrap(runtime.ReflectMapKey(extra)),
-		vt:       wrap(runtime.ReflectMapElem(extra)),
+		kt:       kt,
+		vt:       vt,
 		i:        -1,
 	}
 }
@@ -835,12 +841,18 @@ func (v Value) MapIndex(key Value) Value {
 	if !ok {
 		return Value{}
 	}
-	extra := runtime.ReflectExtra(v.typ.rt)
-	et := wrap(runtime.ReflectMapElem(extra))
+	et := asRtype(v.typ.Elem())
+	if v.typ.rt != nil {
+		extra := runtime.ReflectExtra(v.typ.rt)
+		et = wrap(runtime.ReflectMapElem(extra))
+	}
 	// Interface elems store the $go.iface itself (not ReflectData unwrap) so
 	// Elem/DeepEqual see Kind Interface — MapRange must match.
-	if et.Kind() == Interface {
+	if et != nil && et.Kind() == Interface {
 		return Value{typ: et, data: runtime.ReflectPackAny(val)}
+	}
+	if et != nil && et.rt == nil {
+		return valueFromAny(val, et)
 	}
 	return Value{typ: et, data: runtime.ReflectData(val)}
 }
@@ -1207,6 +1219,7 @@ func (v Value) OverflowComplex(x complex128) bool { return false }
 func (v Value) OverflowFloat(x float64) bool      { return false }
 func (v Value) OverflowInt(x int64) bool          { return false }
 func (v Value) OverflowUint(x uint64) bool        { return false }
+
 // Convert returns the value v converted to type t.
 // Panics if the conversion is not allowed. Enough for integer/unsigned
 // and same-type conversions used by GOROOT fixedbugs (issue19113).
@@ -1298,8 +1311,44 @@ func convertFloat(v Value) float64 {
 	}
 	panic("reflect: Convert of " + v.Kind().String() + " to float")
 }
-func (v Value) Slice(i, j int) Value              { return Value{} }
-func (v Value) Slice3(i, j, k int) Value          { return Value{} }
+func (v Value) Slice(i, j int) Value {
+	return v.Slice3(i, j, -1)
+}
+func (v Value) Slice3(i, j, k int) Value {
+	switch v.Kind() {
+	case Array:
+		if !v.CanAddr() {
+			panic("reflect: slice of unaddressable array")
+		}
+		if k < 0 {
+			k = v.Len()
+		}
+	case Slice:
+		if k < 0 {
+			k = v.Cap()
+		}
+	default:
+		panic("reflect: call of Slice on " + v.Kind().String())
+	}
+	if i < 0 || j < i || k < j {
+		panic("reflect: slice index out of bounds")
+	}
+	st := SliceOf(v.Type().Elem())
+	if v.Kind() == Slice && v.IsNil() {
+		return Zero(st)
+	}
+	// Compiled slices and arrays share the backing array, matching gc.
+	if v.typ != nil && v.typ.rt != nil {
+		if data := runtime.ReflectSlice3(v.typ.rt, v.dataWord(), i, j, k); data != nil || j == i {
+			return Value{typ: asRtype(st), data: data}
+		}
+	}
+	out := MakeSlice(st, j-i, k-i)
+	for n := 0; n < j-i; n++ {
+		out.Index(n).Set(v.Index(i + n))
+	}
+	return out
+}
 func (v Value) FieldByIndex(index []int) Value {
 	v2 := v
 	for _, i := range index {
@@ -1412,8 +1461,8 @@ func makeFuncCallAny(impl *makeFuncImpl) any {
 	}
 	outs := impl.fn(nil)
 	nout := 0
-	if impl.typ != nil && impl.typ.rt != nil {
-		nout = runtime.ReflectFuncNumOut(runtime.ReflectExtra(impl.typ.rt))
+	if impl.typ != nil {
+		nout = impl.typ.NumOut()
 	}
 	// rtype.NumOut is still a stub (0); prefer ReflectFuncNumOut when Extra
 	// is populated, else accept len(outs) and still reject invalid Values.
@@ -1439,7 +1488,7 @@ func (v Value) SetMapIndex(key, elem Value) {
 		panic("reflect: SetMapIndex of non-map type")
 	}
 	if !elem.IsValid() {
-		// delete — not required for json exit; no-op for now
+		runtime.ReflectMapDelete(v.dataWord(), mapIndexSnapshot(key))
 		return
 	}
 	runtime.ReflectMapAssign(v.dataWord(), mapIndexSnapshot(key), mapIndexSnapshot(elem))
@@ -1466,6 +1515,9 @@ func mapIndexSnapshot(v Value) any {
 			for i := 0; i < n; i++ {
 				dst.Index(i).Set(v.Index(i))
 			}
+		}
+		if v.typ == nil || v.typ.rt == nil {
+			return dst.Interface()
 		}
 		return runtime.ReflectIface(v.typ.rt, dst.dataWord())
 	}
@@ -1538,6 +1590,7 @@ func (v Value) Clear() {
 		runtime.ReflectMapClear(v.dataWord())
 	}
 }
+
 // IsZero reports whether v is the zero value for its type.
 // Panics if v is the zero Value (IsValid is false), matching upstream.
 func (v Value) IsZero() bool {
@@ -1637,6 +1690,9 @@ func mapIterBox(typ *rtype, x any) Value {
 		}
 		return Value{typ: typ, data: runtime.ReflectPackAny(x)}
 	}
+	if typ.rt == nil {
+		return valueFromAny(x, typ)
+	}
 	return Value{typ: typ, data: runtime.ReflectData(x)}
 }
 
@@ -1699,50 +1755,151 @@ func ValueOf(i any) Value {
 
 func PointerTo(t Type) Type {
 	r := asRtype(t)
-	if r == nil || r.rt == nil {
-		return t
+	if r == nil {
+		panic("reflect: PointerTo of nil Type")
 	}
-	return wrap(runtime.ReflectPointerTo(r.rt))
+	if r.rt != nil {
+		if p := runtime.ReflectPointerTo(r.rt); p != nil {
+			return wrap(p)
+		}
+	}
+	if m := matchCompiled(func(c *rtype) bool {
+		return c.Kind() == Pointer && c.Name() == "" && typeEq(c.Elem(), t)
+	}); m != nil {
+		return m
+	}
+	return internDyn(&dynType{kind: Pointer, str: "*" + t.String(), elem: t})
 }
 func PtrTo(t Type) Type { return PointerTo(t) }
 func SliceOf(t Type) Type {
 	r := asRtype(t)
-	if r == nil || r.rt == nil {
-		return t
+	if r == nil {
+		panic("reflect: SliceOf of nil Type")
 	}
-	return wrap(runtime.ReflectSliceOf(r.rt))
+	if r.rt != nil {
+		if s := runtime.ReflectSliceOf(r.rt); s != nil {
+			return wrap(s)
+		}
+	}
+	if m := matchCompiled(func(c *rtype) bool {
+		return c.Kind() == Slice && c.Name() == "" && typeEq(c.Elem(), t)
+	}); m != nil {
+		return m
+	}
+	return internDyn(&dynType{kind: Slice, str: "[]" + t.String(), elem: t})
 }
 func ArrayOf(n int, t Type) Type {
 	r := asRtype(t)
-	if r == nil || r.rt == nil || n < 0 {
-		return t
+	if r == nil {
+		panic("reflect: ArrayOf of nil Type")
 	}
-	if a := runtime.ReflectArrayOf(n, r.rt); a != nil {
-		return wrap(a)
+	if n < 0 {
+		panic("reflect: ArrayOf with negative length")
 	}
-	// [n]T not in this program's type universe (docs/design/05).
-	return &rtype{kind: uint8(Array), str: "array"}
+	if r.rt != nil {
+		if a := runtime.ReflectArrayOf(n, r.rt); a != nil {
+			return wrap(a)
+		}
+	}
+	if m := matchCompiled(func(c *rtype) bool {
+		return c.Kind() == Array && c.Name() == "" && c.Len() == n && typeEq(c.Elem(), t)
+	}); m != nil {
+		return m
+	}
+	return internDyn(&dynType{kind: Array, str: "[" + itoa(n) + "]" + t.String(), elem: t, n: n})
 }
 func MapOf(key, elem Type) Type {
 	k := asRtype(key)
 	e := asRtype(elem)
-	if k != nil && k.rt != nil && e != nil && e.Kind() == Struct && e.NumField() == 0 {
-		return wrap(runtime.ReflectMapOfEmpty(k.rt))
+	if k == nil || e == nil {
+		panic("reflect: MapOf of nil Type")
 	}
-	return &rtype{kind: uint8(Map), str: "map"}
+	if !comparableKey(key) {
+		panic("reflect: MapOf of uncomparable type " + key.String())
+	}
+	if k.rt != nil && e.Kind() == Struct && e.NumField() == 0 {
+		if m := runtime.ReflectMapOfEmpty(k.rt); m != nil {
+			return wrap(m)
+		}
+	}
+	if m := matchCompiled(func(c *rtype) bool {
+		return c.Kind() == Map && c.Name() == "" && typeEq(c.Key(), key) && typeEq(c.Elem(), elem)
+	}); m != nil {
+		return m
+	}
+	return internDyn(&dynType{kind: Map, str: "map[" + key.String() + "]" + elem.String(), key: key, elem: elem})
 }
-func ChanOf(dir ChanDir, t Type) Type { return t }
+func ChanOf(dir ChanDir, t Type) Type {
+	if t == nil {
+		panic("reflect: ChanOf of nil Type")
+	}
+	if dir != RecvDir && dir != SendDir && dir != BothDir {
+		panic("reflect: ChanOf of invalid ChanDir")
+	}
+	// Uniform runtime channels are hchan values, not typed $go.chan.T.
+	return internDyn(&dynType{kind: Chan, str: chanString(dir, t), elem: t, dir: dir})
+}
 func StructOf(fields []StructField) Type {
-	return &rtype{kind: uint8(Struct), str: "struct"}
+	fs := copyFields(fields)
+	for i, f := range fs {
+		if f.Name == "" {
+			panic("reflect.StructOf: field " + itoa(i) + " has no name")
+		}
+		if f.Type == nil {
+			panic("reflect.StructOf: field " + f.Name + " has no type")
+		}
+		if f.Name != "_" {
+			for j := 0; j < i; j++ {
+				if fs[j].Name == f.Name {
+					panic("reflect.StructOf: duplicate field " + f.Name)
+				}
+			}
+		}
+	}
+	if m := matchCompiled(func(c *rtype) bool { return fieldsMatch(c, fs) }); m != nil {
+		return m
+	}
+	return internDyn(&dynType{kind: Struct, str: structString(fs), fields: fs})
 }
 func FuncOf(in, out []Type, variadic bool) Type {
-	return &rtype{kind: uint8(Func), str: "func"}
+	if variadic {
+		if len(in) == 0 || in[len(in)-1] == nil || in[len(in)-1].Kind() != Slice {
+			panic("reflect: FuncOf with variadic and no slice parameter")
+		}
+	}
+	if m := matchCompiled(func(c *rtype) bool {
+		if c.Kind() != Func || c.Name() != "" || c.IsVariadic() != variadic {
+			return false
+		}
+		if c.NumIn() != len(in) || c.NumOut() != len(out) {
+			return false
+		}
+		for i := range in {
+			if !typeEq(c.In(i), in[i]) {
+				return false
+			}
+		}
+		for i := range out {
+			if !typeEq(c.Out(i), out[i]) {
+				return false
+			}
+		}
+		return true
+	}); m != nil {
+		return m
+	}
+	inCopy := append([]Type(nil), in...)
+	outCopy := append([]Type(nil), out...)
+	return internDyn(&dynType{kind: Func, str: funcString(in, out, variadic), in: inCopy, out: outCopy, variadic: variadic})
 }
 func TypeFor[T any]() Type { return TypeOf((*T)(nil)).Elem() }
 
 func Zero(t Type) Value {
 	r := asRtype(t)
-	if r == nil || r.rt == nil {
+	if r == nil {
+		return Value{}
+	}
+	if r.rt == nil {
 		return Value{typ: r}
 	}
 	return Value{typ: r, data: runtime.ReflectNew(r.rt)}
@@ -1750,7 +1907,10 @@ func Zero(t Type) Value {
 
 func New(t Type) Value {
 	r := asRtype(t)
-	if r == nil || r.rt == nil {
+	if r == nil {
+		return Value{}
+	}
+	if r.rt == nil {
 		return Value{}
 	}
 	data := runtime.ReflectNew(r.rt)
@@ -1768,11 +1928,14 @@ func New(t Type) Value {
 
 func MakeSlice(typ Type, len, cap int) Value {
 	r := asRtype(typ)
-	if r == nil || r.rt == nil || typ.Kind() != Slice {
+	if r == nil || typ.Kind() != Slice {
 		panic("reflect: MakeSlice of non-slice type")
 	}
 	if len < 0 || cap < 0 || len > cap {
 		panic("reflect: MakeSlice of negative length or capacity less than length")
+	}
+	if r.rt == nil {
+		panic("reflect: MakeSlice of non-slice type")
 	}
 	data := runtime.ReflectMakeSlice(r.rt, len, cap)
 	return Value{typ: r, data: data, flag: flagAddr}
@@ -1849,12 +2012,10 @@ func deepValueEqual(v1, v2 Value, depth int) bool {
 	if v1.Kind() != v2.Kind() {
 		return false
 	}
-	// Same concrete descriptor when both are available.
+	// Same concrete descriptor when both are available (interned *rtype).
 	r1, r2 := asRtype(v1.Type()), asRtype(v2.Type())
-	if r1 != nil && r2 != nil && r1.rt != nil && r2.rt != nil {
-		if r1.rt != r2.rt {
-			return false
-		}
+	if r1 != nil && r2 != nil && r1 != r2 {
+		return false
 	}
 
 	switch v1.Kind() {
@@ -1958,6 +2119,8 @@ func deepValueEqual(v1, v2 Value, depth int) bool {
 }
 
 // rtype implements Type. When rt != nil it is backed by $go.type.
+// Minted types (StructOf/ArrayOf/…) keep their shape in dynCacheInfo, not
+// on rtype, so programs that only use compiled types do not pull dynType.
 type rtype struct {
 	rt   *runtime.Rtype
 	kind uint8
@@ -2265,11 +2428,18 @@ func (t *rtype) MethodByName(name string) (Method, bool) {
 
 // NumIn/In/Out are stubs in source so fmt.Println's reflect.Type itab stays
 // small. desc.fillReflectFuncTypeMethods rewrites them to call ReflectFunc*
-// when NumIn/In are actually used (issue19113).
-func (t *rtype) NumIn() int     { return 0 }
-func (t *rtype) NumOut() int    { return 0 }
-func (t *rtype) In(i int) Type  { return nil }
-func (t *rtype) Out(i int) Type { return nil }
+// when NumIn/In are actually used (issue19113), and to dyn helpers when a
+// dynamic constructor is live.
+func (t *rtype) NumIn() int  { return 0 }
+func (t *rtype) NumOut() int { return 0 }
+func (t *rtype) In(i int) Type {
+	_ = i
+	return nil
+}
+func (t *rtype) Out(i int) Type {
+	_ = i
+	return nil
+}
 func (t *rtype) Implements(u Type) bool {
 	if t == nil || u == nil {
 		return false
@@ -2316,9 +2486,9 @@ func (t *rtype) Comparable() bool {
 	}
 	return true
 }
-func (t *rtype) Size() uintptr     { return 0 }
-func (t *rtype) Align() int        { return 0 }
-func (t *rtype) FieldAlign() int   { return 0 }
+func (t *rtype) Size() uintptr   { return 0 }
+func (t *rtype) Align() int      { return 0 }
+func (t *rtype) FieldAlign() int { return 0 }
 func (t *rtype) NumMethod() int {
 	if t == nil || t.rt == nil {
 		return 0
@@ -2344,7 +2514,7 @@ func (t *rtype) Method(i int) Method {
 }
 
 func (t *rtype) IsVariadic() bool { return false }
-func (t *rtype) ChanDir() ChanDir  { return BothDir }
+func (t *rtype) ChanDir() ChanDir { return BothDir }
 
 // itoa is a tiny strconv-free decimal converter for Type.String.
 func itoa(n int) string {

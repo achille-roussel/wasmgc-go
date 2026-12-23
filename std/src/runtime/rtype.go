@@ -297,6 +297,12 @@ func ReflectMakeMap() unsafe.Pointer {
 	return unsafe.Pointer(makemap(0))
 }
 
+// ReflectTypeCount / ReflectTypeAt enumerate compiled $go.type descriptors so
+// reflect.StructOf and friends can reuse a native type when the shape matches.
+// Body-less: desc fills when a dynamic constructor is live.
+func ReflectTypeCount() int
+func ReflectTypeAt(i int) *Rtype
+
 // ReflectMapAssign inserts or updates key→val in the map data word.
 func ReflectMapAssign(data unsafe.Pointer, key, val any) {
 	if data == nil {
@@ -304,6 +310,15 @@ func ReflectMapAssign(data unsafe.Pointer, key, val any) {
 	}
 	mapAssign((*hmap)(data), key, val)
 }
+
+// ReflectMapDelete removes key from the map data word. A nil map is a no-op.
+func ReflectMapDelete(data unsafe.Pointer, key any) {
+	mapDelete((*hmap)(data), key)
+}
+
+// ReflectSlice3 returns s[i:j:k] sharing the backing array. t is the source
+// slice or array descriptor. Body-less: desc fills when Value.Slice is live.
+func ReflectSlice3(t *Rtype, data unsafe.Pointer, i, j, k int) unsafe.Pointer
 
 // ReflectMapAccess looks up key in the map data word.
 func ReflectMapAccess(data unsafe.Pointer, key any) (any, bool) {

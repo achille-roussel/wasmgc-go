@@ -160,7 +160,7 @@ func MergeSkipFile(path string, additions []SkipEntry) error {
 	b.WriteString("# A skip without a reason fails CI. Growing this list fails CI unless\n")
 	b.WriteString("# skip_bump.txt holds a one-line reviewed justification.\n")
 	b.WriteString("#\n")
-	b.WriteString("# Stdlib (encoding/json, gob) StructOf skips live under stdlib/ — see README.\n\n")
+	b.WriteString("# Stdlib StructOf skips, if a package still needs one, live under stdlib/ — see README.\n\n")
 	for _, e := range existing {
 		b.WriteString(FormatSkipLine(e.Name, e.Reason))
 		b.WriteByte('\n')

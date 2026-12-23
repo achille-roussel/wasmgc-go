@@ -1,5 +1,7 @@
 package runtime
 
+import "unsafe"
+
 // selectGo implements the select algorithm (04). Not a 1 ms poll.
 //
 // 1. Shuffle cases with fastrand.
@@ -14,6 +16,26 @@ package runtime
 // selectGo runs the algorithm. Returns the winning case index and, for a
 // receive win, the received value and ok. The lowerer binds assign-form
 // recv cases from those return values (reliable across park).
+// ReflectSelect runs selectGo over uniform any channels for reflect.Select.
+// dirs: 0 recv, 1 send, 2 default. chans/sends are parallel to dirs.
+func ReflectSelect(dirs []int, chans []unsafe.Pointer, sends []any) (chosen int, recv any, recvOK bool) {
+	n := len(dirs)
+	cases := make([]scase, n)
+	ops := defaultChanOps()
+	for i := 0; i < n; i++ {
+		cases[i].kind = int32(dirs[i])
+		cases[i].ops = ops
+		if i < len(chans) && chans[i] != nil {
+			cases[i].c = (*hchan)(chans[i])
+		}
+		if i < len(sends) {
+			cases[i].elem = sends[i]
+		}
+	}
+	c, r, ok := selectGo(cases)
+	return int(c), r, ok
+}
+
 func selectGo(cases []scase) (chosen int32, recv any, recvOK bool) {
 	n := int32(len(cases))
 	if n == 0 {

@@ -5,7 +5,6 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
-	"strings"
 	"testing"
 )
 
@@ -106,14 +105,8 @@ func f() {
 `
 	fset, info, files := typeCheckReflect(t, src)
 	diags := CheckReflectConstructors(fset, info, files, nil)
-	if len(diags) == 0 {
-		t.Fatal("expected StructOf diagnostic")
-	}
-	if !strings.Contains(diags[0].Message, "reflect.StructOf result is not a Wasm type") {
-		t.Fatalf("message: %q", diags[0].Message)
-	}
-	if !strings.Contains(diags[0].Message, "field list is not a constant") {
-		t.Fatalf("message: %q", diags[0].Message)
+	if len(diags) != 0 {
+		t.Fatalf("dynamic StructOf should be accepted: %v", diags)
 	}
 }
 
@@ -166,17 +159,8 @@ func f() {
 `
 	fset, info, files := typeCheckReflect(t, src)
 	diags := CheckReflectConstructors(fset, info, files, nil)
-	if len(diags) == 0 {
-		t.Fatal("expected SliceOf(SliceOf(...)) diagnostic")
-	}
-	found := false
-	for _, d := range diags {
-		if strings.Contains(d.Message, "reflect.SliceOf result is not a Wasm type") {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("diagnostics: %v", diags)
+	if len(diags) != 0 {
+		t.Fatalf("dynamic SliceOf(SliceOf) should be accepted: %v", diags)
 	}
 }
 
@@ -208,10 +192,7 @@ func f() {
 `
 	fset, info, files := typeCheckReflect(t, src)
 	diags := CheckReflectConstructors(fset, info, files, nil)
-	if len(diags) == 0 {
-		t.Fatal("expected MapOf diagnostic for map[int]string mint")
-	}
-	if !strings.Contains(diags[0].Message, "reflect.MapOf result is not a Wasm type") {
-		t.Fatalf("message: %q", diags[0].Message)
+	if len(diags) != 0 {
+		t.Fatalf("dynamic MapOf should be accepted: %v", diags)
 	}
 }

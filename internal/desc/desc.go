@@ -69,6 +69,15 @@ func Populate(mod *ir.Module, prog *load.Program) error {
 		assertItabs:      map[string]bool{},
 	}
 	g.ensurePreludeShapes()
+	// Stub generic dyn containers before scan so fmt hello does not seed
+	// dynVal/dynBox descriptors from Field/TypeOf helper bodies.
+	// A later Populate restores the saved bodies if a constructor became
+	// reachable after RuntimeOps.
+	if g.needsDynReflect() {
+		g.restoreDynHelpers()
+	} else {
+		g.stubUnusedDynReflect()
+	}
 	g.scanModule()
 	if prog != nil {
 		g.collectFromProgram()
@@ -141,6 +150,9 @@ type gen struct {
 	// cached needsFuncParamAPI (NumIn/In reachable via real call).
 	funcParamAPI    bool
 	funcParamAPISet bool
+	// cached needsDynReflect (StructOf/SliceOf/… call-reachable).
+	dynReflect    bool
+	dynReflectSet bool
 	// reachableFuncs / callsFunc caches: both walk the whole call graph;
 	// emitAll invokes them per-type (slice Cap/SetLen, struct Addr, …).
 	reachableCache map[string]bool
