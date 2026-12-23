@@ -37,7 +37,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `usage: wasmgc-go <command> [arguments]
 
 commands:
-  build [-o out] [-target node|browser] [-tags a,b] [-names] [-vet-fail] [package]
+  build [-o out] [-target node|browser] [-tags a,b] [-names] [-size] [-vet-fail] [package]
   run   [-tags a,b] [-vet-fail] [package] [-- args]
   test  [-v] [-short] [-run regexp] [-tags a,b] [packages…]
   dump-ir [-o file] [-tags a,b] [package]

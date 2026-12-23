@@ -1871,31 +1871,31 @@ func (g *gen) fillReflectImplements() {
 		seen[p] = true
 		pairs = append(pairs, p)
 	}
-	addIDs := func(tid, uid int32) {
-		if tid < 0 || uid < 0 {
-			return
-		}
-		p := pair{tid: tid, uid: uid}
-		if seen[p] {
-			return
-		}
-		seen[p] = true
-		pairs = append(pairs, p)
-	}
 	for _, it := range g.itabs {
 		if it == nil {
 			continue
 		}
 		add(it.concKey, it.ifaceKey)
 	}
-	// Also go/types Implements for live concretes × assert targets, including
-	// *T — json discovers Marshaler via t.Implements / PointerTo(t).Implements
-	// without a prior static iface.make of the test concrete.
-	for ifaceKey := range g.asserts {
-		if ifaceKey == "any" || ifaceKey == "interface{}" {
+	// go/types Implements for live concretes × every non-empty interface in
+	// the descriptor set (assert targets and TypeFor'd ifaces). Including *T
+	// covers json t.Implements / PointerTo(t).Implements without a prior
+	// static iface.make. Avoid the old all-types × all-ifaces cross product:
+	// that inflated ReflectImplements to ~11 KiB for fmt.Println("hello").
+	var ifaces []*typeRec
+	for _, tr := range g.types {
+		if tr == nil || !tr.descOK || tr.goType == nil || tr.id < 0 {
 			continue
 		}
-		iface := g.lookupIface(ifaceKey)
+		if _, ok := types.Unalias(tr.goType).Underlying().(*types.Interface); ok {
+			ifaces = append(ifaces, tr)
+		}
+	}
+	for _, ifaceRec := range ifaces {
+		if ifaceRec.key == "any" || ifaceRec.key == "interface{}" {
+			continue
+		}
+		iface, _ := types.Unalias(ifaceRec.goType).Underlying().(*types.Interface)
 		if iface == nil || iface.Empty() {
 			continue
 		}
@@ -1905,7 +1905,7 @@ func (g *gen) fillReflectImplements() {
 				continue
 			}
 			if g.implementsForItab(tr.goType, iface) {
-				add(concKey, ifaceKey)
+				add(concKey, ifaceRec.key)
 			}
 			if _, isPtr := types.Unalias(tr.goType).(*types.Pointer); !isPtr {
 				pt := types.NewPointer(tr.goType)
@@ -1916,34 +1916,10 @@ func (g *gen) fillReflectImplements() {
 						ptr.goType = pt
 					}
 					if g.implementsForItab(pt, iface) {
-						add(pk, ifaceKey)
+						add(pk, ifaceRec.key)
 					}
 				}
 			}
-		}
-	}
-	// Universe method-set pairs (including iface→iface with equal methods).
-	var ifaces []*typeRec
-	var all []*typeRec
-	for _, tr := range g.types {
-		if tr == nil || !tr.descOK || tr.goType == nil || tr.id < 0 {
-			continue
-		}
-		all = append(all, tr)
-		if _, ok := types.Unalias(tr.goType).Underlying().(*types.Interface); ok {
-			ifaces = append(ifaces, tr)
-		}
-	}
-	for _, ifaceRec := range ifaces {
-		iface, _ := types.Unalias(ifaceRec.goType).Underlying().(*types.Interface)
-		if iface == nil {
-			continue
-		}
-		for _, tr := range all {
-			if !g.implementsForItab(tr.goType, iface) {
-				continue
-			}
-			addIDs(tr.id, ifaceRec.id)
 		}
 	}
 	// Stable order for deterministic IR.

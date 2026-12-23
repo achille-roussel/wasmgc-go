@@ -14,11 +14,14 @@ func PruneDeadFmtTypeCases(m *Module) {
 		return
 	}
 	boxed := map[string]bool{}
-	for _, g := range m.Globals {
-		const p = "$go.itab.any.@."
-		if strings.HasPrefix(g.Name, p) {
-			boxed[strings.TrimPrefix(g.Name, p)] = true
-		}
+	const p = "$go.itab.any.@."
+	// Only itabs that export-reachability would keep (same graph as
+	// PruneUnreachable). Counting every $go.itab.any.@.* global includes
+	// dead fmt.Scan/time bodies and kept fmtFloat in Println("hello"); using
+	// AssertItabs alone misses Stringer methods reached only via itab RefFunc
+	// (abi/idata Sprintf("%g")).
+	for name := range liveAnyItabGlobals(m) {
+		boxed[strings.TrimPrefix(name, p)] = true
 	}
 	// Always keep string/bool arms — Println paths and nil formatting use them.
 	boxed["string"] = true
@@ -89,7 +92,9 @@ func markBoxedStructFieldTypes(m *Module, boxed map[string]bool) {
 			continue
 		}
 		seen[key] = true
-		td := m.LookupType("$go.struct." + key)
+		// *T boxes still need T's fields (Println of *Struct via Interface).
+		structKey := strings.TrimPrefix(key, "*")
+		td := m.LookupType("$go.struct." + structKey)
 		if td == nil || td.Kind != TypeStruct {
 			continue
 		}
