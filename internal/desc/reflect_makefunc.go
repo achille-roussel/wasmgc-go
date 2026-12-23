@@ -80,6 +80,139 @@ func (g *gen) fillFatPtrBaseIndex() {
 	g.replaceBody(name, []*ir.Var{data}, []ir.Type{anyT, ir.TypeI32, ir.TypeI32}, body)
 }
 
+// ensureFatPtrEqForMapKeys emits $go.fatPtrEq when a live map key type is a
+// fat pointer or a struct/array that embeds one (map access uses iface.eq).
+func (g *gen) ensureFatPtrEqForMapKeys() {
+	for _, tr := range g.types {
+		if tr == nil || tr.goType == nil {
+			continue
+		}
+		m, ok := types.Unalias(tr.goType).Underlying().(*types.Map)
+		if !ok {
+			continue
+		}
+		if typeNeedsFatPtrEq(m.Key()) {
+			g.ensureFatPtrEqFunc()
+			return
+		}
+	}
+}
+
+func typeNeedsFatPtrEq(t types.Type) bool {
+	t = types.Unalias(t)
+	switch u := t.(type) {
+	case *types.Pointer:
+		return !isObjectPointerApprox(u)
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if u.Field(i).Name() == "_" {
+				continue
+			}
+			if typeNeedsFatPtrEq(u.Field(i).Type()) {
+				return true
+			}
+		}
+	case *types.Array:
+		return typeNeedsFatPtrEq(u.Elem())
+	case *types.Named:
+		return typeNeedsFatPtrEq(u.Underlying())
+	}
+	return false
+}
+
+// ensureFatPtrEqFunc emits $go.fatPtrEq(a, b) → i32. Fat $go.ptr.* values
+// compare by base ref.eq ∧ index i32.eq (with both-null → 1); plain object
+// pointers fall back to ref.eq. Used by iface.eq / map keys / struct fields.
+func (g *gen) ensureFatPtrEqFunc() string {
+	const name = "$go.fatPtrEq"
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	g.ensureFatPtrRefTypes()
+	g.ensureFatPtrScalarTypes()
+	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+	eqT := &ir.Ref{Null: true, Heap: ir.HeapEq}
+	a := &ir.Var{Name: "a", Typ: anyT}
+	b := &ir.Var{Name: "b", Typ: anyT}
+	zero := &ir.Const{Op: ir.OpI32Const, I64: 0}
+	one := &ir.Const{Op: ir.OpI32Const, I64: 1}
+	refEq := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpRefEq, Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{&ir.Name{Raw: "a", Var: a}}},
+			&ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{&ir.Name{Raw: "b", Var: b}}},
+		}}}},
+	}}
+	// Both null → equal; either null → unequal; else try fat shapes then ref.eq.
+	var chain ir.Region = refEq
+	for _, kind := range []string{"ref", "f64", "f32", "i64", "i32"} {
+		ptrTy := &ir.Ref{Named: "$go.ptr." + kind}
+		pa := &ir.Var{Name: "pa_" + kind, Typ: ptrTy}
+		pb := &ir.Var{Name: "pb_" + kind, Typ: ptrTy}
+		fieldsEq := &ir.Instr{Op: ir.OpI32And, Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpRefEq, Args: []ir.Expr{
+				&ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{
+					&ir.Instr{Op: ir.OpStructGet, Type: ptrTy, Field: "base", Args: []ir.Expr{&ir.Name{Raw: pa.Name, Var: pa}}},
+				}},
+				&ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{
+					&ir.Instr{Op: ir.OpStructGet, Type: ptrTy, Field: "base", Args: []ir.Expr{&ir.Name{Raw: pb.Name, Var: pb}}},
+				}},
+			}},
+			&ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+				&ir.Instr{Op: ir.OpStructGet, Type: ptrTy, Field: "index", Args: []ir.Expr{&ir.Name{Raw: pa.Name, Var: pa}}},
+				&ir.Instr{Op: ir.OpStructGet, Type: ptrTy, Field: "index", Args: []ir.Expr{&ir.Name{Raw: pb.Name, Var: pb}}},
+			}},
+		}}
+		chain = &ir.Seq{Stmts: []ir.Stmt{
+			&ir.VarDef{Var: pa},
+			&ir.VarDef{Var: pb},
+			&ir.If{
+				Cond: &ir.Instr{Op: ir.OpRefTest, Type: ptrTy, Args: []ir.Expr{&ir.Name{Raw: "a", Var: a}}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.If{
+						Cond: &ir.Instr{Op: ir.OpRefTest, Type: ptrTy, Args: []ir.Expr{&ir.Name{Raw: "b", Var: b}}},
+						Then: &ir.Seq{Stmts: []ir.Stmt{
+							&ir.Assign{Lhs: []ir.Dest{{Name: pa.Name, Var: pa}}, Rhs: &ir.Instr{
+								Op: ir.OpRefCast, Type: ptrTy, Args: []ir.Expr{&ir.Name{Raw: "a", Var: a}},
+							}},
+							&ir.Assign{Lhs: []ir.Dest{{Name: pb.Name, Var: pb}}, Rhs: &ir.Instr{
+								Op: ir.OpRefCast, Type: ptrTy, Args: []ir.Expr{&ir.Name{Raw: "b", Var: b}},
+							}},
+							&ir.Return{Results: []ir.Expr{fieldsEq}},
+						}},
+						Else: &ir.Seq{Stmts: []ir.Stmt{
+							&ir.Return{Results: []ir.Expr{zero}},
+						}},
+					},
+				}},
+				Else: chain,
+			},
+		}}
+	}
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "a", Var: a}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Return{Results: []ir.Expr{&ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "b", Var: b}}}}},
+			}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "b", Var: b}}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{zero}}}},
+					Else: chain,
+				},
+			}},
+		},
+		&ir.Return{Results: []ir.Expr{one}}, // unreachable; keeps validate happy
+	}}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:    name,
+		Params:  []*ir.Var{a, b},
+		Results: []ir.Type{ir.TypeI32},
+		Body:    body,
+	})
+	return name
+}
+
 // fillClosFuncPC implements runtime.ClosFuncPC: cast clos to $go.clos.named
 // and return its pc field (issue58300). Returns 0 when the named type is
 // absent or the value is not a named top-level func clos.

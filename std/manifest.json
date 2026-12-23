@@ -61,7 +61,7 @@
     },
     "sync": {
       "tier": "rewrite",
-      "notes": "M7: Mutex/WaitGroup/Once via runtime.Semacquire; M8: Pool (single-local)"
+      "notes": "Mutex/WaitGroup/Once via Semacquire; RWMutex with reader parallelism and writer priority; Pool single-local"
     },
     "internal/sync": {
       "tier": "out",
@@ -285,7 +285,7 @@
     },
     "unique": {
       "tier": "rewrite",
-      "notes": "Stub Make/Handle without upstream unsafe canon maps; enough for issue68415"
+      "notes": "Make interns comparable values per type so equal values share a Handle"
     },
     "testing/quick": {
       "tier": "overlay",
@@ -328,7 +328,7 @@
     },
     "context": {
       "tier": "rewrite",
-      "notes": "Background/TODO/WithCancel/WithValue; avoids time.Timer deps in upstream"
+      "notes": "Cancel/deadline causes, parent propagation, AfterFunc stop, timer cleanup via time.AfterFunc.Stop"
     },
     "io/ioutil": {
       "tier": "rewrite",

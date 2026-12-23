@@ -1,7 +1,9 @@
-// Package unique is a wasmgc rewrite stub for unique.Make / Handle.
-// Upstream uses internal maps and unsafe; this keeps value identity via a
-// simple heap box so GOROOT tests that only call Make can run (issue68415).
+// Package unique is a wasmgc rewrite of unique.Make / Handle.
+// Handles for equal comparable values share one canonical pointer so
+// Make(a) == Make(b) when a == b.
 package unique
+
+import "sync"
 
 // Handle is a globally unique identity for some value of type T.
 type Handle[T comparable] struct {
@@ -13,11 +15,35 @@ func (h Handle[T]) Value() T {
 	return *h.value
 }
 
-// Make returns a handle for value. Equality of handles follows value equality
-// only for the trivial cases GOROOT tests exercise (empty string, etc.); a
-// full canonicalizing map remains a follow-up.
+// maps indexes a per-type intern table. Keys are typed nil pointers
+// ((*T)(nil)), so each T gets its own map.
+var maps sync.Map
+
+type canonMap[T comparable] struct {
+	mu sync.Mutex
+	m  map[T]*T
+}
+
+// Make returns a globally unique handle for value. Handles compare equal
+// if and only if the values used to produce them compare equal.
 func Make[T comparable](value T) Handle[T] {
-	v := new(T)
-	*v = value
-	return Handle[T]{value: v}
+	key := any((*T)(nil))
+	mi, ok := maps.Load(key)
+	if !ok {
+		mi, _ = maps.LoadOrStore(key, new(canonMap[T]))
+	}
+	cm := mi.(*canonMap[T])
+	cm.mu.Lock()
+	if cm.m == nil {
+		cm.m = make(map[T]*T)
+	}
+	if p, ok := cm.m[value]; ok {
+		cm.mu.Unlock()
+		return Handle[T]{value: p}
+	}
+	p := new(T)
+	*p = value
+	cm.m[value] = p
+	cm.mu.Unlock()
+	return Handle[T]{value: p}
 }

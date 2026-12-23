@@ -1109,6 +1109,9 @@ func (g *gen) emitAll() error {
 			return err
 		}
 	}
+	// Map keys that are fat *T (or structs/arrays containing them) need
+	// $go.fatPtrEq so iface.eq / field eq match concrete pointer ==.
+	g.ensureFatPtrEqForMapKeys()
 	if err := g.fillReflectHelpers(); err != nil {
 		return err
 	}
@@ -1524,7 +1527,9 @@ func (g *gen) emitEqualFunc(tr *typeRec) error {
 		case KindArray:
 			body = g.arrayEqualBody(tr, a, b)
 		default:
-			// Pointers, chans, interfaces: identity on the data word.
+			// Pointers, chans, interfaces, unsafe.Pointer: identity on the
+			// data word. Fat *T content equality is $go.fatPtrEq, wired into
+			// iface.eq when map/struct keys need it (ensureFatPtrEqFunc).
 			eqT := &ir.Ref{Null: true, Heap: ir.HeapEq}
 			ca := &ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{&ir.Name{Raw: "a", Var: a}}}
 			cb := &ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{&ir.Name{Raw: "b", Var: b}}}
@@ -1895,8 +1900,23 @@ func (g *gen) fieldEqExpr(ft types.Type, a, b ir.Expr) ir.Expr {
 	case *types.Interface:
 		// Interface values compare by type+data (iface.eq), not iface object identity.
 		return &ir.Instr{Op: ir.OpConv, Type: ir.TypeI32, Str: "iface.eq", Args: []ir.Expr{a, b}}
+	case *types.Pointer:
+		if isObjectPointerApprox(u) {
+			eqT := &ir.Ref{Null: true, Heap: ir.HeapEq}
+			return &ir.Instr{Op: ir.OpRefEq, Args: []ir.Expr{
+				&ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{a}},
+				&ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{b}},
+			}}
+		}
+		// Fat *T: base+index, not fat-pointer object identity.
+		eqName := g.ensureFatPtrEqFunc()
+		anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
+		return &ir.Instr{Op: ir.OpCall, Func: eqName, Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{a}},
+			&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{b}},
+		}}
 	default:
-		// Pointers, slices, maps, chans: reference identity.
+		// Slices, maps, chans: reference identity.
 		eqT := &ir.Ref{Null: true, Heap: ir.HeapEq}
 		return &ir.Instr{Op: ir.OpRefEq, Args: []ir.Expr{
 			&ir.Instr{Op: ir.OpRefCast, Type: eqT, Args: []ir.Expr{a}},

@@ -1094,6 +1094,7 @@ type Timer struct {
 	f      func() // non-nil for AfterFunc timers
 	mu     sync.Mutex
 	active bool
+	parkID int32
 }
 
 // NewTimer creates a new Timer that will send the current time on its
@@ -1102,13 +1103,25 @@ func NewTimer(d Duration) *Timer {
 	c := make(chan Time) // unbuffered, matching Go 1.23 (TestChan)
 	stop := make(chan struct{})
 	t := &Timer{C: c, c: c, stop: stop, active: true}
-	go timerLoop(t, d, stop)
+	go timerLoop(t, d)
 	return t
 }
 
-func timerLoop(t *Timer, d Duration, stop <-chan struct{}) {
-	Sleep(d)
+func timerLoop(t *Timer, d Duration) {
+	id := runtime.ArmSleep(int64(d))
 	t.mu.Lock()
+	t.parkID = id
+	active := t.active
+	t.mu.Unlock()
+	if !active {
+		if id != 0 {
+			runtime.CancelSleep(id)
+		}
+		return
+	}
+	runtime.WaitSleep(id)
+	t.mu.Lock()
+	t.parkID = 0
 	if !t.active {
 		t.mu.Unlock()
 		return
@@ -1129,7 +1142,7 @@ func timerLoop(t *Timer, d Duration, stop <-chan struct{}) {
 	// until the send completes so Stop after expiry still returns true
 	// (Go 1.23 / TestChan).
 	select {
-	case <-stop:
+	case <-t.stop:
 		return
 	case t.c <- Now():
 		t.mu.Lock()
@@ -1149,6 +1162,8 @@ func (t *Timer) Stop() bool {
 		return false
 	}
 	t.active = false
+	id := t.parkID
+	t.parkID = 0
 	if t.stop != nil {
 		select {
 		case <-t.stop:
@@ -1157,6 +1172,9 @@ func (t *Timer) Stop() bool {
 		}
 	}
 	t.mu.Unlock()
+	if id != 0 {
+		runtime.CancelSleep(id)
+	}
 	// Let timerLoop observe stop before a later receive can complete the send
 	// (TestChan extra-tick; JSPI does not preempt).
 	runtime.Gosched()
@@ -1174,7 +1192,7 @@ func (t *Timer) Reset(d Duration) bool {
 	t.stop = stop
 	t.active = true
 	t.mu.Unlock()
-	go timerLoop(t, d, stop)
+	go timerLoop(t, d)
 	return active
 }
 
@@ -1185,7 +1203,7 @@ func AfterFunc(d Duration, f func()) *Timer {
 	c := make(chan Time, 1)
 	stop := make(chan struct{})
 	t := &Timer{C: c, c: c, stop: stop, f: f, active: true}
-	go timerLoop(t, d, stop)
+	go timerLoop(t, d)
 	return t
 }
 

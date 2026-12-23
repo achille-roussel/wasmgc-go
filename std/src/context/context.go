@@ -1,5 +1,5 @@
-// Package context is a wasmgc rewrite with Background/TODO/WithCancel/WithValue.
-// Upstream needs time.Timer/AfterFunc which the thin time rewrite lacks.
+// Package context is a wasmgc rewrite with cancellation causes, deadlines,
+// and AfterFunc cleanup that stops waiting goroutines and host timers.
 package context
 
 import (
@@ -54,9 +54,11 @@ type CancelCauseFunc func(cause error)
 
 type cancelCtx struct {
 	Context
-	mu   sync.Mutex
-	done chan struct{}
-	err  error
+	mu       sync.Mutex
+	done     chan struct{}
+	err      error
+	cause    error
+	onCancel func() // runs once after first cancel (e.g. stop deadline timer)
 }
 
 func (c *cancelCtx) Done() <-chan struct{} { return c.done }
@@ -67,9 +69,12 @@ func (c *cancelCtx) Err() error {
 	return c.err
 }
 
-func (c *cancelCtx) cancel(err error) {
+func (c *cancelCtx) cancel(err, cause error) {
 	if err == nil {
 		err = Canceled
+	}
+	if cause == nil {
+		cause = err
 	}
 	c.mu.Lock()
 	if c.err != nil {
@@ -77,8 +82,28 @@ func (c *cancelCtx) cancel(err error) {
 		return
 	}
 	c.err = err
+	c.cause = cause
+	fn := c.onCancel
+	c.onCancel = nil
 	close(c.done)
 	c.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func newCancelCtx(parent Context) *cancelCtx {
+	c := &cancelCtx{Context: parent, done: make(chan struct{})}
+	if done := parent.Done(); done != nil {
+		go func() {
+			select {
+			case <-done:
+				c.cancel(parent.Err(), Cause(parent))
+			case <-c.done:
+			}
+		}()
+	}
+	return c
 }
 
 // WithCancel returns a copy of parent with a new Done channel.
@@ -86,8 +111,8 @@ func WithCancel(parent Context) (ctx Context, cancel CancelFunc) {
 	if parent == nil {
 		panic("cannot create context from nil parent")
 	}
-	c := &cancelCtx{Context: parent, done: make(chan struct{})}
-	return c, func() { c.cancel(Canceled) }
+	c := newCancelCtx(parent)
+	return c, func() { c.cancel(Canceled, Canceled) }
 }
 
 // WithCancelCause is like WithCancel but sets a cause on cancel.
@@ -95,12 +120,12 @@ func WithCancelCause(parent Context) (ctx Context, cancel CancelCauseFunc) {
 	if parent == nil {
 		panic("cannot create context from nil parent")
 	}
-	c := &cancelCtx{Context: parent, done: make(chan struct{})}
+	c := newCancelCtx(parent)
 	return c, func(cause error) {
 		if cause == nil {
 			cause = Canceled
 		}
-		c.cancel(cause)
+		c.cancel(Canceled, cause)
 	}
 }
 
@@ -130,28 +155,57 @@ func WithValue(parent Context, key, val any) Context {
 type deadlineCtx struct {
 	*cancelCtx
 	deadline time.Time
+	timer    *time.Timer
 }
 
 func (c *deadlineCtx) Deadline() (time.Time, bool) { return c.deadline, true }
 
+func (c *deadlineCtx) stopTimer() {
+	c.mu.Lock()
+	t := c.timer
+	c.timer = nil
+	c.mu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
+}
+
 // WithDeadline returns a context that cancels when the deadline is reached
-// or cancel is called. Under wasmgc the timer path uses time.Sleep in a goroutine.
+// or cancel is called. Cancel stops the host timer.
 func WithDeadline(parent Context, d time.Time) (Context, CancelFunc) {
+	return WithDeadlineCause(parent, d, nil)
+}
+
+// WithDeadlineCause is like WithDeadline but records cause when the deadline fires.
+func WithDeadlineCause(parent Context, d time.Time, cause error) (Context, CancelFunc) {
 	if parent == nil {
 		panic("cannot create context from nil parent")
 	}
-	c := &cancelCtx{Context: parent, done: make(chan struct{})}
+	if cause == nil {
+		cause = DeadlineExceeded
+	}
+	c := newCancelCtx(parent)
 	dc := &deadlineCtx{cancelCtx: c, deadline: d}
-	cancel := func() { c.cancel(Canceled) }
+	// Parent cancel and the returned CancelFunc both go through c.cancel;
+	// onCancel stops the host timer so WaitSleep goroutines exit promptly.
+	c.onCancel = func() { dc.stopTimer() }
+	cancel := func() {
+		c.cancel(Canceled, Canceled)
+	}
 	dur := time.Until(d)
 	if dur <= 0 {
-		c.cancel(DeadlineExceeded)
+		c.cancel(DeadlineExceeded, cause)
 		return dc, cancel
 	}
-	go func() {
-		time.Sleep(dur)
-		c.cancel(DeadlineExceeded)
-	}()
+	c.mu.Lock()
+	if c.err != nil {
+		c.mu.Unlock()
+		return dc, cancel
+	}
+	dc.timer = time.AfterFunc(dur, func() {
+		c.cancel(DeadlineExceeded, cause)
+	})
+	c.mu.Unlock()
 	return dc, cancel
 }
 
@@ -160,51 +214,91 @@ func WithTimeout(parent Context, timeout time.Duration) (Context, CancelFunc) {
 	return WithDeadline(parent, time.Now().Add(timeout))
 }
 
-// WithTimeoutCause is like WithTimeout but records a cause (ignored under stub;
-// cancel still uses DeadlineExceeded / Canceled).
+// WithTimeoutCause is like WithTimeout but records a cause when the timeout fires.
 func WithTimeoutCause(parent Context, timeout time.Duration, cause error) (Context, CancelFunc) {
-	_ = cause
-	return WithTimeout(parent, timeout)
-}
-
-// WithDeadlineCause is like WithDeadline but records a cause (ignored under stub).
-func WithDeadlineCause(parent Context, d time.Time, cause error) (Context, CancelFunc) {
-	_ = cause
-	return WithDeadline(parent, d)
+	return WithDeadlineCause(parent, time.Now().Add(timeout), cause)
 }
 
 // Cause returns the underlying cause of ctx's cancellation, if known.
+// Walks value/deadline wrappers by type rather than Value(&cancelCtxKey).
 func Cause(ctx Context) error {
 	if ctx == nil {
 		return nil
 	}
-	return ctx.Err()
+	err := ctx.Err()
+	if err == nil {
+		return nil
+	}
+	for ctx != nil {
+		switch c := ctx.(type) {
+		case *cancelCtx:
+			c.mu.Lock()
+			cause := c.cause
+			c.mu.Unlock()
+			if cause != nil {
+				return cause
+			}
+			return err
+		case *deadlineCtx:
+			ctx = c.cancelCtx
+		case *valueCtx:
+			ctx = c.Context
+		case withoutCancelCtx:
+			return err
+		case *withoutCancelCtx:
+			return err
+		default:
+			return err
+		}
+	}
+	return err
 }
 
-// AfterFunc runs f in a new goroutine when ctx is done. If Done is nil
-// (never canceled), f never runs. Returns a stop function.
+// AfterFunc runs f in a new goroutine when ctx is done. Stopping releases
+// the waiter without leaving it blocked on Done. For a never-canceled
+// context (Done is nil), the first stop returns true (f will not run) and
+// later stops return false — matching upstream Go.
 func AfterFunc(ctx Context, f func()) (stop func() bool) {
 	done := ctx.Done()
 	if done == nil {
-		return func() bool { return false }
+		var mu sync.Mutex
+		stopped := false
+		return func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			if stopped {
+				return false
+			}
+			stopped = true
+			return true
+		}
 	}
-	stopped := false
+	stopCh := make(chan struct{})
 	var mu sync.Mutex
+	stopped := false
+	started := false
 	go func() {
-		<-done
-		mu.Lock()
-		defer mu.Unlock()
-		if !stopped {
+		select {
+		case <-done:
+			mu.Lock()
+			if stopped {
+				mu.Unlock()
+				return
+			}
+			started = true
+			mu.Unlock()
 			f()
+		case <-stopCh:
 		}
 	}()
 	return func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		if stopped {
+		if stopped || started {
 			return false
 		}
 		stopped = true
+		close(stopCh)
 		return true
 	}
 }
