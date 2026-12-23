@@ -2,7 +2,7 @@
 
 Audit of the packages this tree rewrites (`std/src`) and the overlays it applies on top of go1.27.4 (`std/overlay`). Compared against go1.27.4. Ranked by how likely a real program is to hit the gap, with silently wrong results first.
 
-This document is the inventory after real `runtime.Goexit`, IANA time zones, a browser host, a `net/http` client that sends bodies and headers, reports status, and streams the response, `os` file I/O plus a process environment, `unique.Make` interning, context cancellation causes with timer cleanup, a real `sync.RWMutex`, and dynamic `reflect` types (`StructOf`, `ArrayOf`, `SliceOf`, `PointerTo`, `MapOf`, `ChanOf`, `FuncOf`) with matching runtime values. Those are no longer gaps.
+This document is the inventory after PRs #87–#93 (browser host, streamed `net/http` + `httptest`, `os` file I/O and environment, `unique`/`context` causes/`sync.RWMutex`, dynamic `reflect` types, compiler/GOROOT polish) plus the correctness pass that followed: select recv of struct/array channel values, `reflect.New` on nested arrays, body-read cancel remapped to `context` errors, `httptest.ResponseRecorder.Body` as `*bytes.Buffer`, `reflect.Append`/`AppendSlice` capacity reuse, 64-bit `FileInfo.Size`, and incremental `File.ReadDir(n)`. Those are no longer gaps.
 
 ## How to read the ranking
 
@@ -22,7 +22,7 @@ This document is the inventory after real `runtime.Goexit`, IANA time zones, a b
 
 ### net/http and net/http/httptest
 
-Present client surface: `Get`, `Head`, `Post`, `PostForm`, `Do`, `Client` (`Timeout`), `NewRequest` / `NewRequestWithContext`, `Request`, `Response` (`Status`, `StatusCode`, `Proto`, `Header`, streamed `Body`), `Header` as `map[string][]string` with canonical keys, `MaxBytesReader`, `ListenAndServe` (always `ErrUnsupported`), and in-process `httptest` (`NewServer`, `NewRequest`, `ResponseRecorder`). Request `Context` cancellation and `Client.Timeout` abort the `fetch` through `AbortController`. Response bodies are read from the `ReadableStream`; `Close` cancels the reader.
+Present client surface: `Get`, `Head`, `Post`, `PostForm`, `Do`, `Client` (`Timeout`), `NewRequest` / `NewRequestWithContext`, `Request`, `Response` (`Status`, `StatusCode`, `Proto`, `Header`, streamed `Body`), `Header` as `map[string][]string` with canonical keys, `MaxBytesReader`, `ListenAndServe` (always `ErrUnsupported`), and in-process `httptest` (`NewServer`, `NewRequest`, `ResponseRecorder` with `Body *bytes.Buffer`). Request `Context` cancellation and `Client.Timeout` abort the `fetch` through `AbortController`. Response bodies are read from the `ReadableStream`; `Close` cancels the reader. When the request context is canceled or times out while reading `resp.Body`, the read error is `context.Canceled` / `context.DeadlineExceeded` (so `errors.Is` works), not a raw JS `AbortError` string.
 
 Silent or incomplete:
 
@@ -35,21 +35,20 @@ Missing exported API: see the `net/http` and `net/http/httptest` lists below.
 
 ### os and os/exec
 
-Present on Node: host file operations (`Open`, `Create`, `OpenFile`, `File.Read`/`Write`/`Seek`/`Stat`/`Close`/`ReadDir`, `Stat`, `Lstat`, `ReadDir`, `ReadFile`, `WriteFile`, `Mkdir`, `MkdirAll`, `Remove`, `RemoveAll`, `Rename`, `Getwd`, `Chdir`, `TempDir`, `MkdirTemp`, `CreateTemp`), `Stdin.Read`, and the environment (`Getenv`, `LookupEnv`, `Setenv`, `Unsetenv`, `Clearenv`, `Environ`). Errors are `*PathError` values that unwrap to `syscall.Errno`. `errors.Is` matches `ErrNotExist`, `ErrExist`, and `ErrPermission` (`EACCES` and `EPERM`).
+Present on Node: host file operations (`Open`, `Create`, `OpenFile`, `File.Read`/`Write`/`Seek`/`Stat`/`Close`/`ReadDir`, `Stat`, `Lstat`, `ReadDir`, `ReadFile`, `WriteFile`, `Mkdir`, `MkdirAll`, `Remove`, `RemoveAll`, `Rename`, `Getwd`, `Chdir`, `TempDir`, `MkdirTemp`, `CreateTemp`), `Stdin.Read`, and the environment (`Getenv`, `LookupEnv`, `Setenv`, `Unsetenv`, `Clearenv`, `Environ`). Errors are `*PathError` values that unwrap to `syscall.Errno`. `errors.Is` matches `ErrNotExist`, `ErrExist`, and `ErrPermission` (`EACCES` and `EPERM`). `FileInfo.Size` is a full `int64` (host glue no longer truncates with `| 0`). `File.ReadDir(n)` / `Readdir(n)` return up to `n` entries per call when `n > 0`, with `io.EOF` when exhausted.
 
 Browsers have no host filesystem. File operations return `ENOSYS`. `OpenFile("/dev/null")` still opens a discard sink. The browser environment starts empty; `Setenv` and the other mutators work on that store.
 
 Silent or incomplete:
 
 - `syscall.Read` still returns `ENOSYS`. `os.Stdin.Read` is the stdin path.
-- Directory reads return the whole listing; a positive `n` on `File.Readdir` / `ReadDir` is ignored.
 - `Chmod`, `Chtimes`, `Symlink`, and `Link` are still missing.
 
 `os/exec` typechecks `Command` and then every `Run`/`Start`/`Output`/`CombinedOutput`/`LookPath` fails. `CommandContext` and `ExitError` are missing.
 
 ### runtime
 
-Real for this PR: `Goexit`.
+Real: `Goexit` (landed with IANA zones in #86). Compiler finalizer / map-literal / select-value polish continues in later PRs.
 
 Still stubbed or constant:
 
@@ -66,7 +65,7 @@ Still stubbed or constant:
 
 ### reflect
 
-`StructOf`, `ArrayOf`, `SliceOf`, `PointerTo`, `MapOf`, `ChanOf`, and `FuncOf` intern canonical `reflect.Type` descriptors. Equal dynamic types satisfy `t1 == t2`. When the same shape already exists in the compiled module, the constructor reuses that Wasm-GC descriptor so `v.Interface().(struct{ X int })` works. Brand-new struct, array, and slice shapes are backed by a generic `[]any` container. `MapOf` uses the uniform runtime map. `ChanOf` / `MakeChan` / `Send` / `Recv` / `Select` use the uniform runtime channel. `FuncOf` + `MakeFunc` support `Value.Call` for any signature; typed `Interface().(func(...))` works for signatures that already have trampolines. `NewAt` and `SliceAt` panic: Wasm GC has no linear address space for GC objects. Several `Type` methods used by `fmt` stay stubs in source and are rewritten by the compiler when reachable.
+`StructOf`, `ArrayOf`, `SliceOf`, `PointerTo`, `MapOf`, `ChanOf`, and `FuncOf` intern canonical `reflect.Type` descriptors. Equal dynamic types satisfy `t1 == t2`. When the same shape already exists in the compiled module, the constructor reuses that Wasm-GC descriptor so `v.Interface().(struct{ X int })` works. Brand-new struct, array, and slice shapes are backed by a generic `[]any` container. `MapOf` uses the uniform runtime map. `ChanOf` / `MakeChan` / `Send` / `Recv` / `Select` use the uniform runtime channel. `FuncOf` + `MakeFunc` support `Value.Call` for any signature; typed `Interface().(func(...))` works for signatures that already have trampolines. `reflect.New` on nested arrays (for example `[3][2]int`) allocates real zeroed inner arrays so `Elem().Set` / `Index` round-trip. `Append` / `AppendSlice` reuse spare slice capacity when available. `NewAt` and `SliceAt` panic: Wasm GC has no linear address space for GC objects. Several `Type` methods used by `fmt` stay stubs in source and are rewritten by the compiler when reachable.
 
 ### sync and context
 
@@ -725,13 +724,12 @@ None.
 - `var ErrDot`
 - `var ErrWaitDelay`
 
-### reflect missing 3 / upstream 76 / ours 73
+### reflect missing 2 / upstream 76 / ours 74
 
 `NewAt` and `SliceAt` are exported and panic: Wasm GC has no linear address for a GC object.
 
-3 missing:
+2 missing:
 
-- `func AppendSlice`
 - `func Swapper`
 - `func VisibleFields`
 
