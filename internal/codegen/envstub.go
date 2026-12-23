@@ -506,9 +506,10 @@ func (g *gen) bodyHostReadFile() wasm.Code {
 	enc.Return()
 	enc.End()
 
-	// Grow for file bytes (overwrite path buffer at 0). Cap at 10 MiB.
+	// Grow for file bytes (overwrite path buffer at 0). Cap at 10 MiB + 1
+	// so time.readFile can observe an oversized payload and report it.
 	enc.LocalGet(locN)
-	enc.I32Const(10 << 20)
+	enc.I32Const((10 << 20) + 1)
 	enc.I32GtU()
 	enc.If(wasm.BlockEmpty())
 	enc.RefNull(wasm.TypeIndexHeap(sliceIdx))

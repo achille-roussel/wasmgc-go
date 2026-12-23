@@ -917,7 +917,67 @@ func TestM9OsWriteE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
 	}
-	runM8(t, "m9_os_write", "1\n", 0)
+	runM8(t, "m9_os_write", "0\n", 0)
+}
+
+func TestOsEnvE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runOsProgram(t, "os_env", "ok\n", []string{"WASMGC_OS_ENV=from-host"}, nil)
+}
+
+func TestOsFsE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runOsProgram(t, "os_fs", "ok\n", nil, nil)
+}
+
+func TestOsStdinE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runOsProgram(t, "os_stdin", "piped-stdin-ok\n", nil, []byte("piped-stdin-ok\n"))
+}
+
+// runOsProgram builds and runs a testdata program with optional extra env and stdin.
+func runOsProgram(t *testing.T, name, wantStdout string, extraEnv []string, stdin []byte) {
+	t.Helper()
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	dir := t.TempDir()
+	srcDir := filepath.Join("testdata", name)
+	for _, n := range []string{"main.go", "go.mod"} {
+		data, err := os.ReadFile(filepath.Join(srcDir, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, n), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exe := buildDriver(t)
+	goroot := materializeGOROOT(t, exe)
+	cmd := exec.Command(exe, "run", "-goroot", goroot, ".")
+	cmd.Dir = dir
+	env := os.Environ()
+	env = append(env, "PATH="+jspiNodePATH())
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run %s: %v\nstdout=%q stderr=%q", name, err, stdout.String(), stderr.String())
+	}
+	if stdout.String() != wantStdout {
+		t.Fatalf("%s stdout %q, want %q\nstderr=%q", name, stdout.String(), wantStdout, stderr.String())
+	}
 }
 
 func TestM9ReflectTagE2E(t *testing.T) {

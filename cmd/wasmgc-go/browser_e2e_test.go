@@ -97,6 +97,18 @@ func TestBrowserE2E(t *testing.T) {
 			t.Fatalf("http client: %+v\nwant:\n%s", got, httpClientWant)
 		}
 	})
+	t.Run("os_env", func(t *testing.T) {
+		got := runBrowserProgram(t, chrome, exe, goroot, "browser_os_env", "", nil)
+		if got.Code != 0 || got.Stdout != "ok\n" {
+			t.Fatalf("os env: %+v", got)
+		}
+	})
+	t.Run("os_fs", func(t *testing.T) {
+		got := runBrowserProgram(t, chrome, exe, goroot, "browser_os_fs", "", nil)
+		if got.Code != 0 || got.Stdout != "ok\n" {
+			t.Fatalf("os fs ENOSYS: %+v", got)
+		}
+	})
 
 	for _, tz := range []string{"Europe/Paris", "Asia/Taipei"} {
 		tz := tz
