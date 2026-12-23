@@ -773,6 +773,13 @@ func kindsFromBoxed(m *Module, boxed map[string]bool) map[int64]bool {
 	if hasStruct {
 		live[kindStruct] = true
 	}
+	// Array/slice %s/%q/%x/%X paths check elem.Kind()==Uint8 before
+	// fmtBytes. That i32.eq shares the kind-arm shape; blanking Uint8
+	// when only [N]byteFormatter (named byte) is boxed broke %s→string
+	// (fmt_array_formatter e2e).
+	if hasSlice || hasArray {
+		live[kindUint8] = true
+	}
 	live[kindUnsafePtr] = boxed["unsafe.Pointer"]
 	return live
 }
