@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1344,9 +1345,50 @@ func runHostTZMode(t *testing.T, mode, tz string, forceHost bool) {
 	}
 
 	wasmOut := runWasmTZProgram(t, "time_host_tz", hostArgs, tz, forceHost)
-	if wasmOut != string(hostOut) {
-		t.Fatalf("Intl host-tz mismatch\nwasm:\n%s\nhost:\n%s", wasmOut, hostOut)
+	if err := compareHostTZSpan(string(hostOut), wasmOut); err != nil {
+		t.Fatalf("Intl host-tz mismatch: %v\nwasm:\n%s\nhost:\n%s", err, wasmOut, hostOut)
 	}
+}
+
+func TestCompareHostTZSpanDublin(t *testing.T) {
+	host := "Europe/Dublin 2016-01-15T12:00:00Z 0 dst=true\nEurope/Paris 2016-07-15T12:00:00Z 7200 dst=true\n"
+	got := "Europe/Dublin 2016-01-15T12:00:00Z 0 dst=false\nEurope/Paris 2016-07-15T12:00:00Z 7200 dst=true\n"
+	if err := compareHostTZSpan(host, got); err != nil {
+		t.Fatalf("Dublin IsDST may differ: %v", err)
+	}
+	bad := "Europe/Dublin 2016-01-15T12:00:00Z 3600 dst=false\nEurope/Paris 2016-07-15T12:00:00Z 7200 dst=true\n"
+	if err := compareHostTZSpan(host, bad); err == nil {
+		t.Fatal("want offset mismatch for Dublin")
+	}
+}
+
+// compareHostTZSpan compares time_host_tz "check" output. Offsets must match
+// for every zone. IsDST must match except Europe/Dublin, where Intl cannot
+// expose IANA's negative-DST bit (see docs/stdlib-gaps.md).
+func compareHostTZSpan(host, got string) error {
+	hostLines := strings.Split(strings.TrimSpace(host), "\n")
+	gotLines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(hostLines) != len(gotLines) {
+		return fmt.Errorf("line count host %d got %d", len(hostLines), len(gotLines))
+	}
+	for i := range hostLines {
+		hf := strings.Fields(hostLines[i])
+		gf := strings.Fields(gotLines[i])
+		// zone instant offset dst=...
+		if len(hf) < 4 || len(gf) < 4 {
+			return fmt.Errorf("line %d: host %q got %q", i, hostLines[i], gotLines[i])
+		}
+		if hf[0] != gf[0] || hf[1] != gf[1] || hf[2] != gf[2] {
+			return fmt.Errorf("line %d: host %q got %q", i, hostLines[i], gotLines[i])
+		}
+		if hf[0] == "Europe/Dublin" {
+			continue
+		}
+		if hf[3] != gf[3] {
+			return fmt.Errorf("line %d IsDST: host %q got %q", i, hostLines[i], gotLines[i])
+		}
+	}
+	return nil
 }
 
 func runWasmTZProgram(t *testing.T, name string, args []string, tz string, forceHost bool) string {

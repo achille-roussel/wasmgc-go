@@ -7,7 +7,10 @@ import (
 )
 
 // Exercises the Intl host-zone path (WASMGC_HOST_TZ) against fixed instants.
-// Abbreviations may differ from Go; offsets and IsDST must match for these zones.
+// Abbreviations may differ from Go. Offsets must match host Go for every zone.
+// IsDST must match for ordinary DST / permanent-shift zones; Europe/Dublin's
+// IANA negative-DST bit is not exposed by Intl, so tests compare offsets only
+// for Dublin (import time/tzdata for exact IANA IsDST).
 
 func main() {
 	mode := "check"

@@ -112,8 +112,8 @@ func TestBrowserE2E(t *testing.T) {
 			t.Fatalf("host_tz exit %d stderr=%q stdout=%q", got.Code, got.Stderr, got.Stdout)
 		}
 		host := hostProgramOutput(t, "time_host_tz", []string{"check"}, "")
-		if got.Stdout != host {
-			t.Fatalf("browser Intl vs host\nbrowser:\n%s\nhost:\n%s", got.Stdout, host)
+		if err := compareHostTZSpan(host, got.Stdout); err != nil {
+			t.Fatalf("browser Intl vs host: %v\nbrowser:\n%s\nhost:\n%s", err, got.Stdout, host)
 		}
 	})
 
