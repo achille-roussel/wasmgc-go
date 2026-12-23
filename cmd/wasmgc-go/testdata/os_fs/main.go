@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"syscall"
@@ -110,6 +111,36 @@ func main() {
 	df.Close()
 	if err != nil || len(dents) != 3 {
 		fail("File.ReadDir")
+	}
+
+	df2, err := os.Open(dir)
+	if err != nil {
+		fail("Open dir2")
+	}
+	part1, err := df2.ReadDir(1)
+	if err != nil || len(part1) != 1 || part1[0].Name() != "file.txt" {
+		fail("ReadDir n=1 first")
+	}
+	part2, err := df2.ReadDir(2)
+	if err != nil || len(part2) != 2 {
+		fail("ReadDir n=2 next")
+	}
+	_, err = df2.ReadDir(1)
+	df2.Close()
+	if err != io.EOF {
+		fail("ReadDir EOF")
+	}
+
+	// Large sparse file prepared by the host test (Seek/Write offsets are
+	// still i32 on the host bridge). Size must not truncate at 32 bits.
+	big := os.Getenv("WASMGC_BIG")
+	if big == "" {
+		fail("missing WASMGC_BIG")
+	}
+	const wantBig int64 = 1<<31 + 101 // past signed 32-bit max
+	bst, err := os.Stat(big)
+	if err != nil || bst.Size() != wantBig {
+		fail("Stat big size")
 	}
 
 	renamed := dir + "/renamed.txt"

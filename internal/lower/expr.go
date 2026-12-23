@@ -145,12 +145,16 @@ func (fl *funcLower) ident(e *ast.Ident, want ir.Type) (ir.Expr, []ir.Stmt, erro
 	if err != nil {
 		return nil, nil, err
 	}
-	if obj := fl.info.Uses[e]; obj != nil {
-		if fl.cells != nil {
-			if _, boxed := fl.cells[obj]; boxed {
-				ex, err := fl.readVar(obj)
-				return ex, nil, err
-			}
+	// Uses first, then Defs: select `case v := <-ch` binds through assignValueCopy
+	// while the Ident is still a Def (issue: struct/array select recv zeros).
+	obj := fl.info.Uses[e]
+	if obj == nil {
+		obj = fl.info.Defs[e]
+	}
+	if obj != nil && fl.cells != nil {
+		if _, boxed := fl.cells[obj]; boxed {
+			ex, err := fl.readVar(obj)
+			return ex, nil, err
 		}
 	}
 	ex := ir.Expr(fl.useVar(v))

@@ -3,6 +3,7 @@ package desc
 import (
 	"go/types"
 	"strconv"
+	"strings"
 
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
 )
@@ -1060,6 +1061,24 @@ func (g *gen) zeroValueExpr(tr *typeRec) ir.Expr {
 				},
 			}
 		}
+		// array.new_default fills ref slots with null. Nested arrays/structs
+		// need a fresh Go-zero per index (reflect.New([3][2]int) + Set).
+		// Do not use isStruct here: it unwraps *T and would wrongly fill
+		// [N]*Struct arrays (null elems are correct for pointers).
+		elem := types.Unalias(a.Elem())
+		_, elemIsStruct := elem.Underlying().(*types.Struct)
+		if isArray(elem) || elemIsStruct {
+			elemIR, err := mapTypeApprox(elem)
+			if err == nil {
+				fn := g.ensureZeroArrayFunc(arrName, elem, elemIR)
+				return &ir.Instr{
+					Op:   ir.OpCall,
+					Func: fn,
+					Args: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: n}},
+					Type: aty,
+				}
+			}
+		}
 		return &ir.Instr{
 			Op:   ir.OpArrayNewDefault,
 			Type: aty,
@@ -1085,6 +1104,117 @@ func (g *gen) zeroValueExpr(tr *typeRec) ir.Expr {
 		}
 	}
 	return nil
+}
+
+// ensureZeroArrayFunc builds [n]T with a fresh Go-zero element in every slot.
+// array.new(z, n) would alias one mutable nested array/struct across indices.
+func (g *gen) ensureZeroArrayFunc(arrName string, elemGo types.Type, elemIR ir.Type) string {
+	name := "$go.zeroArray." + strings.TrimPrefix(arrName, "$")
+	if g.mod.LookupFunc(name) != nil {
+		return name
+	}
+	aty := &ir.Ref{Named: arrName}
+	nVar := &ir.Var{Name: "n", Typ: ir.TypeI32}
+	aVar := &ir.Var{Name: "a", Typ: aty}
+	iVar := &ir.Var{Name: "i", Typ: ir.TypeI32}
+	mkZero := func() ir.Expr {
+		if tr := g.types[TypeKey(elemGo)]; tr != nil {
+			if z := g.zeroValueExpr(tr); z != nil {
+				return z
+			}
+		}
+		// Nested array without a typeRec yet: recurse via arrayIRName.
+		if isArray(elemGo) {
+			elemArrName := g.arrayIRName(&typeRec{goType: elemGo, kind: KindArray})
+			if elemArrName != "" {
+				if a, ok := elemGo.Underlying().(*types.Array); ok {
+					en := a.Len()
+					if en < 0 {
+						en = 0
+					}
+					ie := types.Unalias(a.Elem())
+					_, ieStruct := ie.Underlying().(*types.Struct)
+					if isArray(ie) || ieStruct {
+						innerIR, err := mapTypeApprox(ie)
+						if err == nil {
+							fn := g.ensureZeroArrayFunc(elemArrName, ie, innerIR)
+							return &ir.Instr{
+								Op:   ir.OpCall,
+								Func: fn,
+								Args: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: en}},
+								Type: &ir.Ref{Named: elemArrName},
+							}
+						}
+					}
+					return &ir.Instr{
+						Op:   ir.OpArrayNewDefault,
+						Type: &ir.Ref{Named: elemArrName},
+						Args: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: en}},
+					}
+				}
+			}
+		}
+		if _, ok := types.Unalias(elemGo).Underlying().(*types.Struct); ok {
+			if r, ok := elemIR.(*ir.Ref); ok && r.Named != "" {
+				if td := g.mod.LookupType(r.Named); td != nil && td.Kind == ir.TypeStruct {
+					return g.structZeroIR(td, r, map[string]bool{})
+				}
+			}
+		}
+		// Pointers / interfaces: typed null matching the array element type.
+		if r, ok := elemIR.(*ir.Ref); ok {
+			return &ir.Instr{Op: ir.OpRefNull, Type: r}
+		}
+		return &ir.Instr{Op: ir.OpRefNull, Type: elemIR}
+	}
+	loopL := "zeroArrL." + strings.TrimPrefix(arrName, "$")
+	breakL := "zeroArrB." + strings.TrimPrefix(arrName, "$")
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: aVar},
+		&ir.VarDef{Var: iVar},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "a", Var: aVar}}, Rhs: &ir.Instr{
+			Op:   ir.OpArrayNewDefault,
+			Type: aty,
+			Args: []ir.Expr{&ir.Name{Raw: "n", Var: nVar}},
+		}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "i", Var: iVar}}, Rhs: &ir.Const{Op: ir.OpI32Const, I64: 0}},
+		&ir.Block{Name: breakL, Body: &ir.Loop{
+			Name: loopL,
+			Body: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{
+						&ir.Name{Raw: "i", Var: iVar},
+						&ir.Name{Raw: "n", Var: nVar},
+					}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Br{Label: breakL}}},
+				},
+				&ir.ExprStmt{X: &ir.Instr{
+					Op:   ir.OpArraySet,
+					Type: aty,
+					Args: []ir.Expr{
+						&ir.Name{Raw: "a", Var: aVar},
+						&ir.Name{Raw: "i", Var: iVar},
+						mkZero(),
+					},
+				}},
+				&ir.Assign{Lhs: []ir.Dest{{Name: "i", Var: iVar}}, Rhs: &ir.Instr{
+					Op: ir.OpI32Add, Args: []ir.Expr{
+						&ir.Name{Raw: "i", Var: iVar},
+						&ir.Const{Op: ir.OpI32Const, I64: 1},
+					},
+				}},
+				&ir.Br{Label: loopL},
+			}},
+		}},
+		&ir.Return{Results: []ir.Expr{&ir.Name{Raw: "a", Var: aVar}}},
+	}}
+	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+		Name:    name,
+		Params:  []*ir.Var{nVar},
+		Results: []ir.Type{aty},
+		Body:    body,
+	})
+	return name
 }
 
 func (g *gen) structZeroIR(td *ir.TypeDef, t ir.Type, seen map[string]bool) ir.Expr {

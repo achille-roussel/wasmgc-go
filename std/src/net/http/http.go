@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"syscall/js"
 	"time"
@@ -99,19 +100,21 @@ func NewBodyFromBytes(b []byte) *Body {
 // Fetch handles live in package slices so Body stays a plain Go struct.
 // js.Value is externref; keeping it off Body avoids reflect walking those slots.
 var (
-	bodyJSMu    sync.Mutex
-	bodyReaders []js.Value
-	bodyAborts  []js.Value
-	bodyStops   []func() bool
-	bodyCancels []context.CancelFunc
+	bodyJSMu     sync.Mutex
+	bodyReaders  []js.Value
+	bodyAborts   []js.Value
+	bodyStops    []func() bool
+	bodyCancels  []context.CancelFunc
+	bodyContexts []context.Context
 )
 
-func registerBodyJS(reader, abort js.Value, stop func() bool, cancel context.CancelFunc) int {
+func registerBodyJS(reader, abort js.Value, stop func() bool, cancel context.CancelFunc, ctx context.Context) int {
 	bodyJSMu.Lock()
 	bodyReaders = append(bodyReaders, reader)
 	bodyAborts = append(bodyAborts, abort)
 	bodyStops = append(bodyStops, stop)
 	bodyCancels = append(bodyCancels, cancel)
+	bodyContexts = append(bodyContexts, ctx)
 	id := len(bodyReaders)
 	bodyJSMu.Unlock()
 	return id
@@ -188,7 +191,7 @@ func (b *Body) Read(p []byte) (int, error) {
 func (b *Body) pull(reader js.Value) error {
 	result, err := js.Await(reader.Call("read"))
 	if err != nil {
-		return err
+		return b.mapStreamErr(err)
 	}
 	if result.Get("done").Bool() {
 		b.mem = nil
@@ -205,6 +208,31 @@ func (b *Body) pull(reader js.Value) error {
 	b.mem = buf
 	b.off = 0
 	return nil
+}
+
+// mapStreamErr remaps JS AbortError from AbortController to the request's
+// context error so errors.Is(err, context.Canceled/DeadlineExceeded) works.
+func (b *Body) mapStreamErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "AbortError") && !strings.Contains(msg, "The operation was aborted") {
+		return err
+	}
+	bodyJSMu.Lock()
+	i := bodyJSIndex(b.jsid)
+	var ctx context.Context
+	if i >= 0 && i < len(bodyContexts) {
+		ctx = bodyContexts[i]
+	}
+	bodyJSMu.Unlock()
+	if ctx != nil {
+		if e := ctx.Err(); e != nil {
+			return e
+		}
+	}
+	return err
 }
 
 func (b *Body) Close() error {
@@ -226,6 +254,9 @@ func (b *Body) Close() error {
 		bodyAborts[i] = js.Value{}
 		bodyStops[i] = nil
 		bodyCancels[i] = nil
+		if i < len(bodyContexts) {
+			bodyContexts[i] = nil
+		}
 	}
 	bodyJSMu.Unlock()
 	if i >= 0 {
@@ -532,7 +563,7 @@ func fetchDo(ctx context.Context, timeoutCancel context.CancelFunc, req *Request
 			reader = rb.Call("getReader")
 		}
 	}
-	body := &Body{jsid: registerBodyJS(reader, ac, stop, timeoutCancel)}
+	body := &Body{jsid: registerBodyJS(reader, ac, stop, timeoutCancel, ctx)}
 
 	proto := "HTTP/1.1"
 	return &Response{

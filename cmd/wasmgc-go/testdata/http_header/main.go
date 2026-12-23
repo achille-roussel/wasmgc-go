@@ -43,7 +43,7 @@ func main() {
 		println("handler", r.Method, r.URL, string(buf[:n]), join(r.Header.Values("X-Req")))
 		_, _ = w.Write([]byte("created"))
 	}).ServeHTTP(rec, req)
-	println("rec", rec.Code, rec.Header().Get("X-Resp"), join(rec.Header().Values("X-Multi")), string(rec.Body))
+	println("rec", rec.Code, rec.Header().Get("X-Resp"), join(rec.Header().Values("X-Multi")), rec.Body.String())
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Echo-Method", r.Method)

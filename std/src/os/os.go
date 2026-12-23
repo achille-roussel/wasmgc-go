@@ -86,6 +86,11 @@ type fileMeta struct {
 	file   *File
 	offset int64
 	flags  int
+	// dirPos is the next index for incremental File.ReadDir(n > 0).
+	dirPos int
+	// dirCache holds the full listing once ReadDir has loaded it.
+	dirCache []DirEntry
+	dirEOF   bool
 }
 
 var fileMetas []*fileMeta
@@ -316,16 +321,9 @@ func (f *File) Readdirnames(n int) ([]string, error) {
 
 // Readdir reads directory entries as FileInfo values.
 func (f *File) Readdir(n int) ([]FileInfo, error) {
-	_ = n
-	if f == nil {
-		return nil, ErrInvalid
-	}
-	if metaOf(f).flags&flagClosed != 0 {
-		return nil, ErrClosed
-	}
-	ents, err := hostReadDir(f.name)
+	ents, err := f.ReadDir(n)
 	if err != nil {
-		return nil, &PathError{Op: "readdir", Path: f.name, Err: err}
+		return nil, err
 	}
 	out := make([]FileInfo, 0, len(ents))
 	for i := 0; i < len(ents); i++ {
@@ -338,20 +336,49 @@ func (f *File) Readdir(n int) ([]FileInfo, error) {
 	return out, nil
 }
 
-// ReadDir reads the directory and returns its entries sorted by name.
+// ReadDir reads the directory and returns up to n entries sorted by name.
+// When n > 0, at most n entries are returned per call; a subsequent call
+// continues where the previous left off. io.EOF is returned when exhausted.
+// When n <= 0, the remaining entries are returned in one shot (no EOF).
 func (f *File) ReadDir(n int) ([]DirEntry, error) {
-	_ = n
 	if f == nil {
 		return nil, ErrInvalid
 	}
-	if metaOf(f).flags&flagClosed != 0 {
+	m := metaOf(f)
+	if m.flags&flagClosed != 0 {
 		return nil, ErrClosed
 	}
-	ents, err := hostReadDir(f.name)
-	if err != nil {
-		return nil, &PathError{Op: "readdir", Path: f.name, Err: err}
+	if m.dirCache == nil && !m.dirEOF {
+		ents, err := hostReadDir(f.name)
+		if err != nil {
+			return nil, &PathError{Op: "readdir", Path: f.name, Err: err}
+		}
+		m.dirCache = ents
+		m.dirPos = 0
 	}
-	return ents, nil
+	if m.dirPos >= len(m.dirCache) {
+		m.dirEOF = true
+		if n > 0 {
+			return nil, io.EOF
+		}
+		return nil, nil
+	}
+	if n <= 0 {
+		out := m.dirCache[m.dirPos:]
+		m.dirPos = len(m.dirCache)
+		m.dirEOF = true
+		return out, nil
+	}
+	end := m.dirPos + n
+	if end > len(m.dirCache) {
+		end = len(m.dirCache)
+	}
+	out := m.dirCache[m.dirPos:end]
+	m.dirPos = end
+	if m.dirPos >= len(m.dirCache) {
+		m.dirEOF = true
+	}
+	return out, nil
 }
 
 var (

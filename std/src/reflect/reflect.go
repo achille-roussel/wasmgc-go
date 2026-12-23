@@ -1958,17 +1958,45 @@ func Append(s Value, x ...Value) Value {
 	if s.Kind() != Slice {
 		panic("reflect: Append of non-slice Value")
 	}
-	// Minimal grow: allocate len+n with MakeSlice and copy via Set/Index.
 	n := len(x)
 	oldLen := s.Len()
-	out := MakeSlice(s.Type(), oldLen+n, oldLen+n)
-	for i := 0; i < oldLen; i++ {
-		out.Index(i).Set(s.Index(i))
+	newLen := oldLen + n
+	var out Value
+	if newLen <= s.Cap() {
+		// Reuse spare capacity (matches upstream reflect.Append).
+		out = s.Slice(0, newLen)
+	} else {
+		newCap := s.Cap() * 2
+		if newCap < newLen {
+			newCap = newLen
+		}
+		if newCap < 4 {
+			newCap = 4
+		}
+		out = MakeSlice(s.Type(), newLen, newCap)
+		Copy(out, s)
 	}
 	for i, e := range x {
 		out.Index(oldLen + i).Set(e)
 	}
 	return out
+}
+
+// AppendSlice appends the elements of t onto the end of s and returns the
+// resulting slice. s and t must both be slices of the same element type.
+func AppendSlice(s, t Value) Value {
+	if s.Kind() != Slice || t.Kind() != Slice {
+		panic("reflect: AppendSlice of non-slice Value")
+	}
+	if s.Type().Elem() != t.Type().Elem() {
+		panic("reflect: AppendSlice of different slice types")
+	}
+	n := t.Len()
+	xs := make([]Value, n)
+	for i := 0; i < n; i++ {
+		xs[i] = t.Index(i)
+	}
+	return Append(s, xs...)
 }
 func Copy(dst, src Value) int {
 	dk, sk := dst.Kind(), src.Kind()

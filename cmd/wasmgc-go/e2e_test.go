@@ -654,6 +654,13 @@ func TestM7SelectCommaOkE2E(t *testing.T) {
 	runM7(t, "m7_select_commaok", "7\n", "", 0)
 }
 
+func TestM7SelectValueE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM7(t, "m7_select_value", "recv 3 4\nsel 5 6\narr 7 8\nsend 9 10\nasend 11 12\n", "", 0)
+}
+
 func TestM7ChanRangeE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
@@ -931,7 +938,19 @@ func TestOsFsE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
 	}
-	runOsProgram(t, "os_fs", "ok\n", nil, nil)
+	// Sparse file past signed 32-bit: exercises FileInfo.Size without | 0.
+	bigPath := filepath.Join(t.TempDir(), "big.bin")
+	bf, err := os.Create(bigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bf.Truncate(1<<31 + 101); err != nil {
+		t.Fatal(err)
+	}
+	if err := bf.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runOsProgram(t, "os_fs", "ok\n", []string{"WASMGC_BIG=" + bigPath}, nil)
 }
 
 func TestOsStdinE2E(t *testing.T) {
@@ -1013,6 +1032,20 @@ func TestM9ReflectMakeE2E(t *testing.T) {
 		t.Fatal("expected real lowerer")
 	}
 	runM8(t, "m9_reflect_make", "7\n3\n1\n", 0)
+}
+
+func TestM9ReflectNestedArrayE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "m9_reflect_nested_array", "ok\n", 0)
+}
+
+func TestM9ReflectAppendE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "m9_reflect_append", "ok 5 8\n", 0)
 }
 
 func TestM9ReflectDynE2E(t *testing.T) {
@@ -1239,6 +1272,19 @@ func TestHTTPClientE2E(t *testing.T) {
 	}
 	url := startHTTPClientServer(t)
 	runM8Args(t, "http_client", httpClientWant, 0, []string{url})
+}
+
+// TestHTTPBodyCancelE2E: canceling the request context while reading resp.Body
+// must surface context.Canceled (not a raw JS AbortError string).
+func TestHTTPBodyCancelE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	url := startSlowStreamServer(t)
+	runM8Args(t, "http_body_cancel", "canceled\n", 0, []string{url})
 }
 
 // TestJSPITimeoutGoroutineE2E: goroutine blocked on HTTP body/JSPI with

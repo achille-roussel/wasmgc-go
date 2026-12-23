@@ -3,6 +3,7 @@
 package httptest
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -38,7 +39,7 @@ func (s *Server) Close() {
 type ResponseRecorder struct {
 	Code        int
 	HeaderMap   http.Header
-	Body        []byte
+	Body        *bytes.Buffer
 	wroteHeader bool
 }
 
@@ -47,6 +48,7 @@ func NewRecorder() *ResponseRecorder {
 	return &ResponseRecorder{
 		Code:      200,
 		HeaderMap: make(http.Header),
+		Body:      new(bytes.Buffer),
 	}
 }
 
@@ -69,8 +71,10 @@ func (rw *ResponseRecorder) Write(b []byte) (int, error) {
 	if !rw.wroteHeader {
 		rw.WriteHeader(200)
 	}
-	rw.Body = append(rw.Body, b...)
-	return len(b), nil
+	if rw.Body == nil {
+		rw.Body = new(bytes.Buffer)
+	}
+	return rw.Body.Write(b)
 }
 
 // Result returns the recorded response. Header is a snapshot of HeaderMap.
@@ -83,7 +87,10 @@ func (rw *ResponseRecorder) Result() *http.Response {
 	if t := http.StatusText(code); t != "" {
 		status += " " + t
 	}
-	body := rw.Body
+	var body []byte
+	if rw.Body != nil {
+		body = rw.Body.Bytes()
+	}
 	return &http.Response{
 		Status:        status,
 		StatusCode:    code,

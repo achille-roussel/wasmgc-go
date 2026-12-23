@@ -423,9 +423,17 @@ func (fl *funcLower) selectStmt(s *ast.SelectStmt) ([]ir.Stmt, error) {
 				if cellTy == nil {
 					continue
 				}
-				z, err := fl.zeroValue(fl.vars[obj].Typ)
-				if err != nil {
-					return nil, err
+				// Go zero (arrays/structs), not IR zeroValue — arrays need a
+				// real heap object, not ref.null (select case v := <-chan [N]T).
+				var z ir.Expr
+				var zerr error
+				if goTy := obj.Type(); goTy != nil {
+					z, zerr = fl.declZero(goTy, fl.vars[obj].Typ)
+				} else {
+					z, zerr = fl.zeroValue(fl.vars[obj].Typ)
+				}
+				if zerr != nil {
+					return nil, zerr
 				}
 				body.Stmts = append(body.Stmts, fl.assignVar(cv, &ir.Instr{
 					Op:   ir.OpStructNew,
