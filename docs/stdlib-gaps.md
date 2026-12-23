@@ -74,7 +74,7 @@ Still stubbed or constant:
 
 `sync` exports the go1.27.4 type names (`Mutex`, `RWMutex`, `WaitGroup`, `Once`, `Cond`, `Pool`, `Map`). `RWMutex` allows concurrent readers, excludes writers, and blocks new readers while a writer waits. `TryLock`, `TryRLock`, and `RLocker` match upstream. Unlock of an unlocked `RWMutex` panics. `Cond.Wait` uses the runtime semaphore and may wake spuriously. Overlay `sync.Pool` keeps a single local slot plus a victim list rather than per-P caches. Overlay `sync.Cond` drops the copy check.
 
-`context` exports the go1.27.4 names, including `AfterFunc` and `WithoutCancel`. `WithCancelCause`, `WithDeadlineCause`, and `WithTimeoutCause` record a cause that `Cause` returns (including through `WithValue` wrappers and parent cancellation). Canceling a deadline/timeout context stops the host timer. `AfterFunc`'s stop function closes its waiter so the goroutine does not stay blocked on `Done`.
+`context` exports the go1.27.4 names, including `AfterFunc` and `WithoutCancel`. `WithCancelCause`, `WithDeadlineCause`, and `WithTimeoutCause` record a cause that `Cause` returns (including through `WithValue` wrappers and parent cancellation). Canceling a deadline/timeout context — including via parent cancellation — stops the host timer so sleep goroutines exit promptly. `AfterFunc`'s stop function closes its waiter so the goroutine does not stay blocked on `Done`; on a never-canceled context the first stop returns true and later stops return false.
 
 ### time
 

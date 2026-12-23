@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"time"
 )
 
@@ -93,6 +94,41 @@ func main() {
 	pcancel()
 	if !errors.Is(context.Cause(plain), context.Canceled) {
 		fail("plain Cause default")
+	}
+
+	// AfterFunc on a never-canceled context: first stop prevents f, second is false.
+	bgStop := context.AfterFunc(context.Background(), func() { fail("Background AfterFunc ran") })
+	if !bgStop() {
+		fail("Background AfterFunc first stop")
+	}
+	if bgStop() {
+		fail("Background AfterFunc second stop")
+	}
+
+	// Parent cancel must stop derived WithTimeout timers promptly (no leaked sleepers).
+	timerParent, stopTimerParent := context.WithCancel(context.Background())
+	const nKids = 100
+	before := runtime.NumGoroutine()
+	for i := 0; i < nKids; i++ {
+		_, _ = context.WithTimeout(timerParent, time.Hour)
+	}
+	runtime.Gosched()
+	mid := runtime.NumGoroutine()
+	if mid < before+nKids {
+		fail("timeout children not armed")
+	}
+	stopTimerParent()
+	waitUntil := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitUntil) {
+		runtime.Gosched()
+		if runtime.NumGoroutine() <= before+2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	after := runtime.NumGoroutine()
+	if after > before+nKids/2 {
+		fail("parent cancel left timeout timers alive")
 	}
 
 	println("ok")

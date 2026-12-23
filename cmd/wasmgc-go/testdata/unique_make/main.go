@@ -70,5 +70,43 @@ func main() {
 		fail("named vs string must differ")
 	}
 
+	// Pointer keys: two fat pointers to the same variable must intern equal.
+	x := 1
+	p := &x
+	var q *int = &x
+	if p != q {
+		fail("concrete pointer eq")
+	}
+	up1 := unique.Make(p)
+	up2 := unique.Make(q)
+	if up1 != up2 {
+		fail("unique.Make pointer intern")
+	}
+	y := 1
+	up3 := unique.Make(&y)
+	if up1 == up3 {
+		fail("unique.Make distinct pointers")
+	}
+
+	type holder struct{ P *int }
+	cell := 7
+	hp1 := unique.Make(holder{P: &cell})
+	cellPtr := &cell
+	hp2 := unique.Make(holder{P: cellPtr})
+	if hp1 != hp2 {
+		fail("unique.Make struct-with-pointer intern")
+	}
+
+	// map[*int] must treat equal fat pointers as the same key.
+	m := make(map[*int]int)
+	m[p] = 42
+	if m[q] != 42 {
+		fail("map[*int] equal fat pointers")
+	}
+	m[q] = 99
+	if m[p] != 99 || len(m) != 1 {
+		fail("map[*int] overwrite via equal fat pointer")
+	}
+
 	println("ok")
 }

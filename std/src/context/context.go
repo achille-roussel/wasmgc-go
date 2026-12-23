@@ -54,10 +54,11 @@ type CancelCauseFunc func(cause error)
 
 type cancelCtx struct {
 	Context
-	mu    sync.Mutex
-	done  chan struct{}
-	err   error
-	cause error
+	mu       sync.Mutex
+	done     chan struct{}
+	err      error
+	cause    error
+	onCancel func() // runs once after first cancel (e.g. stop deadline timer)
 }
 
 func (c *cancelCtx) Done() <-chan struct{} { return c.done }
@@ -82,8 +83,13 @@ func (c *cancelCtx) cancel(err, cause error) {
 	}
 	c.err = err
 	c.cause = cause
+	fn := c.onCancel
+	c.onCancel = nil
 	close(c.done)
 	c.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func newCancelCtx(parent Context) *cancelCtx {
@@ -180,8 +186,10 @@ func WithDeadlineCause(parent Context, d time.Time, cause error) (Context, Cance
 	}
 	c := newCancelCtx(parent)
 	dc := &deadlineCtx{cancelCtx: c, deadline: d}
+	// Parent cancel and the returned CancelFunc both go through c.cancel;
+	// onCancel stops the host timer so WaitSleep goroutines exit promptly.
+	c.onCancel = func() { dc.stopTimer() }
 	cancel := func() {
-		dc.stopTimer()
 		c.cancel(Canceled, Canceled)
 	}
 	dur := time.Until(d)
@@ -212,9 +220,7 @@ func WithTimeoutCause(parent Context, timeout time.Duration, cause error) (Conte
 }
 
 // Cause returns the underlying cause of ctx's cancellation, if known.
-// Walks value/deadline wrappers by type: wasmgc does not yet treat two
-// any-boxed pointers to the same variable as equal, so the upstream
-// Value(&cancelCtxKey) lookup would miss.
+// Walks value/deadline wrappers by type rather than Value(&cancelCtxKey).
 func Cause(ctx Context) error {
 	if ctx == nil {
 		return nil
@@ -249,11 +255,23 @@ func Cause(ctx Context) error {
 }
 
 // AfterFunc runs f in a new goroutine when ctx is done. Stopping releases
-// the waiter without leaving it blocked on Done.
+// the waiter without leaving it blocked on Done. For a never-canceled
+// context (Done is nil), the first stop returns true (f will not run) and
+// later stops return false — matching upstream Go.
 func AfterFunc(ctx Context, f func()) (stop func() bool) {
 	done := ctx.Done()
 	if done == nil {
-		return func() bool { return false }
+		var mu sync.Mutex
+		stopped := false
+		return func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			if stopped {
+				return false
+			}
+			stopped = true
+			return true
+		}
 	}
 	stopCh := make(chan struct{})
 	var mu sync.Mutex
