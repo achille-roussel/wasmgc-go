@@ -8,6 +8,16 @@ import (
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
 )
 
+func isJSValueType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	n, ok := t.(*types.Named)
+	return ok && n.Obj() != nil && n.Obj().Pkg() != nil &&
+		n.Obj().Pkg().Path() == "syscall/js" && n.Obj().Name() == "Value"
+}
+
 // Kind-specific $extra shapes (docs/design/03, 05). Interned only when a
 // reachable type needs them so empty_main / println type sections stay small.
 
@@ -741,9 +751,12 @@ func (g *gen) emitAddrFieldFunc(tr *typeRec, st *types.Struct, wasmName string) 
 				fname = fmt.Sprintf("_%d", fi)
 			}
 			ft := f.Type()
-			// *Struct / *[N]T / map / slice / iface / chan / func: object or
-			// composite ref is already the pointer data (getField shape).
-			if isStruct(ft) || isArray(ft) {
+			// js.Value is externref; Addr cannot box it as anyref.
+			if isJSValueType(ft) {
+				then = &ir.Seq{Stmts: []ir.Stmt{nullRet}}
+			} else if isStruct(ft) || isArray(ft) {
+				// *Struct / *[N]T / map / slice / iface / chan / func: object or
+				// composite ref is already the pointer data (getField shape).
 				get := &ir.Instr{Op: ir.OpStructGet, Type: sty, Field: fname, Args: []ir.Expr{&ir.Name{Raw: "s", Var: sv}}}
 				then = &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
 					&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{get}},
@@ -1011,10 +1024,14 @@ func (g *gen) emitSetFieldFunc(tr *typeRec, st *types.Struct, wasmName string) s
 			} else if fname == "_" {
 				fname = fmt.Sprintf("_%d", fi)
 			}
-			// *scalar fields store $go.ptr.*; reflect.New returns $go.box.*.
-			// Normalize box|fat-ptr|null before struct.set (json EncodePointerString,
-			// string-option Pointer*, RefUnmarshal *Ref).
-			if boxName, ptrIR, ok := scalarPtrStoreShape(f.Type(), fieldIR); ok {
+			// js.Value is externref, which is not in the anyref hierarchy.
+			// getField already returns a null data word for that slot; Set is a no-op.
+			if isJSValueType(f.Type()) {
+				then = nop
+			} else if boxName, ptrIR, ok := scalarPtrStoreShape(f.Type(), fieldIR); ok {
+				// *scalar fields store $go.ptr.*; reflect.New returns $go.box.*.
+				// Normalize box|fat-ptr|null before struct.set (json EncodePointerString,
+				// string-option Pointer*, RefUnmarshal *Ref).
 				norm, stmts := g.normalizeBoxOrFatPtr(val, boxName, ptrIR)
 				set := &ir.ExprStmt{X: &ir.Instr{
 					Op: ir.OpStructSet, Type: sty, Field: fname,
@@ -1063,8 +1080,7 @@ func (g *gen) boxFieldToAny(ft types.Type, val ir.Expr) ir.Expr {
 	ft = types.Unalias(ft)
 	// js.Value is externref; it cannot be cast to anyref. Reflect Field(i)
 	// on a Func.Value slot returns a null data word (enough for NumField).
-	if n, ok := ft.(*types.Named); ok && n.Obj() != nil && n.Obj().Pkg() != nil &&
-		n.Obj().Pkg().Path() == "syscall/js" && n.Obj().Name() == "Value" {
+	if isJSValueType(ft) {
 		return &ir.Instr{Op: ir.OpRefNull, Type: anyT}
 	}
 	switch u := ft.Underlying().(type) {
@@ -1153,6 +1169,10 @@ func (g *gen) normalizeBoxOrFatPtr(val *ir.Var, boxName string, ptrIR ir.Type) (
 func (g *gen) unboxAnyToField(ft types.Type, val ir.Expr, fieldIR ir.Type) ir.Expr {
 	if ft != nil {
 		ft = types.Unalias(ft)
+	}
+	// js.Value is externref; anyref cannot be cast to it.
+	if isJSValueType(ft) {
+		return &ir.Instr{Op: ir.OpRefNull, Type: ir.TypeExtern}
 	}
 	if ft != nil {
 		switch u := ft.Underlying().(type) {

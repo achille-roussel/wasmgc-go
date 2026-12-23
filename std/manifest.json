@@ -39,7 +39,7 @@
     },
     "net/http": {
       "tier": "rewrite",
-      "notes": "M9: Get/Head/Post/Do via fetch; ListenAndServe ErrUnsupported"
+      "notes": "Client via fetch: bodies, all headers, status, streamed ReadableStream, Context/Timeout abort; Header map; ListenAndServe ErrUnsupported"
     },
     "net": {
       "tier": "rewrite",
@@ -304,7 +304,7 @@
     },
     "net/http/httptest": {
       "tier": "rewrite",
-      "notes": "In-process NewServer/NewRequest/NewRecorder; no listen/TLS"
+      "notes": "In-process NewServer/NewRequest/NewRecorder: method, headers, body, status; no listen/TLS"
     },
     "internal/testenv": {
       "tier": "rewrite",

@@ -19,10 +19,7 @@ println	2048
 # stdlib20: NoteElemAddr / LookupSynthAddr for bug260 %p packing deltas use
 # slice tables + host refEq (not map[unsafe.Pointer]) so fmt hello does not
 # pull map hash runtime. Stay under prior ceilings.
-# browser host zones: lazy HostZoneYear merge replaces the full dump path and
-# adds ~0.3–1 KiB to float (plus observed ±300 B codegen jitter). Raise float
-# by 2 KiB so CI does not flake on the jitter near the old 301 KiB line.
 m8_fmt_hello	250000
 m8_fmt_map	300000
-m8_fmt_float	303000
+m8_fmt_float	301000
 m8_fmt_quote	270000

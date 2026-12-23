@@ -314,7 +314,7 @@ type Func struct {
 }
 
 var (
-	funcTable  = map[int32]func(Value, []Value) any{}
+	funcTable        = map[int32]func(Value, []Value) any{}
 	funcNextID int32 = 1
 )
 
@@ -345,6 +345,35 @@ func _jsCallback(id int32) {
 	_ = fn(Undefined(), nil)
 }
 
-// CopyBytesToGo / CopyBytesToJS are deferred; HTTP Get uses Response.text().
-func CopyBytesToGo(dst []byte, src Value) int { return 0 }
-func CopyBytesToJS(dst Value, src []byte) int { return 0 }
+// CopyBytesToGo copies bytes from a JS Uint8Array (or array-like) into dst.
+func CopyBytesToGo(dst []byte, src Value) int {
+	if len(dst) == 0 || src.IsUndefined() || src.IsNull() {
+		return 0
+	}
+	n := src.Get("byteLength").Int()
+	if n == 0 {
+		n = src.Length()
+	}
+	if n > len(dst) {
+		n = len(dst)
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = byte(src.Index(i).Int())
+	}
+	return n
+}
+
+// CopyBytesToJS copies src into a JS Uint8Array (or array-like).
+func CopyBytesToJS(dst Value, src []byte) int {
+	if len(src) == 0 || dst.IsUndefined() || dst.IsNull() {
+		return 0
+	}
+	n := len(src)
+	if bl := dst.Get("byteLength").Int(); bl > 0 && bl < n {
+		n = bl
+	}
+	for i := 0; i < n; i++ {
+		dst.SetIndex(i, Float(float64(src[i])))
+	}
+	return n
+}

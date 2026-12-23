@@ -1070,6 +1070,116 @@ srv.listen(0, "127.0.0.1", () => {
 	runM8Args(t, "m9_http_get", "hello-fetch\n", 0, []string{url})
 }
 
+const httpHeaderWant = `canon X-Foo-Bar
+get text/plain text/plain
+values a,b
+del  clone a,b
+handler POST /hook payload one,two
+rec 201 one m1,m2 created
+srv 202 Accepted 202 PUT Bearer z put-body
+result 204 No Content 204 ok HTTP/1.1
+`
+
+const httpClientWant = `post 200 OK 200 HTTP/1.1 text/plain POST hello-post
+put 200 PUT abc one, two PUT hello-put
+form 200 POST A=1&B=two
+chunk 4 hell true
+stream o-stream 12
+early 4 true
+ctx canceled
+timeout true
+`
+
+// TestHTTPHeaderE2E covers Header canonicalization and httptest recorder/server.
+func TestHTTPHeaderE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "http_header", httpHeaderWant, 0)
+}
+
+// TestHTTPClientE2E posts bodies, forwards headers, streams, cancels, times out.
+func TestHTTPClientE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	url := startHTTPClientServer(t)
+	runM8Args(t, "http_client", httpClientWant, 0, []string{url})
+}
+
+func startHTTPClientServer(t *testing.T) string {
+	t.Helper()
+	node := "node"
+	for _, c := range jspiNodeCandidates() {
+		if c == "node" {
+			continue
+		}
+		if _, err := os.Stat(c); err == nil {
+			if err := exec.Command(c, "-e",
+				`try{new WebAssembly.Suspending(()=>{});process.exit(0)}catch(e){process.exit(1)}`).Run(); err == nil {
+				node = c
+				break
+			}
+		}
+	}
+	srvScript := `
+const http = require("http");
+const srv = http.createServer((req, res) => {
+  const u = req.url;
+  if (u === "/hang") { return; }
+  if (u === "/stream") {
+    res.writeHead(200, {"Content-Type":"text/plain","Content-Length":"12"});
+    res.write("hello-");
+    setTimeout(() => res.end("stream"), 20);
+    return;
+  }
+  const chunks = [];
+  req.on("data", c => chunks.push(c));
+  req.on("end", () => {
+    const body = Buffer.concat(chunks).toString();
+    res.writeHead(200, {
+      "Content-Type": "text/plain",
+      "X-Echo": req.headers["content-type"] || "",
+      "X-Method": req.method,
+      "X-Token": req.headers["x-token"] || "",
+      "X-Multi": req.headers["x-multi"] || "",
+    });
+    res.end(req.method + " " + body);
+  });
+});
+srv.listen(0, "127.0.0.1", () => {
+  const { port } = srv.address();
+  process.stdout.write("http://127.0.0.1:" + port + "\n");
+});
+`
+	srvCmd := exec.Command(node, "-e", srvScript)
+	stdoutPipe, err := srvCmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCmd.Stderr = os.Stderr
+	if err := srvCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = srvCmd.Process.Kill()
+		_, _ = srvCmd.Process.Wait()
+	})
+	urlBuf := make([]byte, 256)
+	n, err := stdoutPipe.Read(urlBuf)
+	if err != nil {
+		t.Fatalf("read server url: %v", err)
+	}
+	url := strings.TrimSpace(string(urlBuf[:n]))
+	if !strings.HasPrefix(url, "http://") {
+		t.Fatalf("bad server url %q", url)
+	}
+	return url
+}
+
 func TestM7SizeBudgets(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
