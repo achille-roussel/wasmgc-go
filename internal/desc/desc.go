@@ -954,14 +954,16 @@ func (g *gen) implementsForItab(V types.Type, iface *types.Interface) bool {
 	return true
 }
 
-// ensureElemsInB pulls Elems of arrays/slices/pointers already in B into B
-// (design 10). Fixpoint on Elem only — not on *T/[]T constructors.
-func (g *gen) ensureElemsInB() {
-	addElem := func(elem types.Type) {
-		ek := TypeKey(elem)
-		g.needTypeKey(ek)
-		if tr := g.types[ek]; tr != nil && tr.goType == nil {
-			tr.goType = elem
+// ensureArraySliceElems adds Elem and []Elem for every array type in B so
+// reflect.Value.Slice([N]T) can materialize []T without dynSlice empty slots.
+// Fixpoint on arrays only — does not run the *T/[]T/map constructor step, so
+// fmt binary size stays within budgets.
+func (g *gen) ensureArraySliceElems() {
+	add := func(t types.Type) {
+		k := TypeKey(t)
+		g.needTypeKey(k)
+		if tr := g.types[k]; tr != nil && tr.goType == nil {
+			tr.goType = t
 		}
 	}
 	for {
@@ -973,49 +975,15 @@ func (g *gen) ensureElemsInB() {
 			}
 		}
 		for _, t := range snap {
-			switch u := types.Unalias(t).Underlying().(type) {
-			case *types.Array:
-				addElem(u.Elem())
-			case *types.Slice:
-				addElem(u.Elem())
-			case *types.Pointer:
-				addElem(u.Elem())
+			u, ok := types.Unalias(t).Underlying().(*types.Array)
+			if !ok {
+				continue
 			}
+			add(u.Elem())
+			add(types.NewSlice(u.Elem()))
 		}
 		if len(g.types) == before {
 			break
-		}
-	}
-}
-
-// ensureArraySliceElems adds []Elem for every array type in B so
-// reflect.Value.Slice([N]T) can materialize []T without dynSlice empty slots.
-func (g *gen) ensureArraySliceElems() {
-	var snap []types.Type
-	for _, tr := range g.types {
-		if tr.goType != nil {
-			snap = append(snap, tr.goType)
-		}
-	}
-	for _, t := range snap {
-		u, ok := types.Unalias(t).Underlying().(*types.Array)
-		if !ok {
-			continue
-		}
-		sl := types.NewSlice(u.Elem())
-		sk := TypeKey(sl)
-		g.needTypeKey(sk)
-		if tr := g.types[sk]; tr != nil && tr.goType == nil {
-			tr.goType = sl
-		}
-		// Also ensure the elem itself is constructible (*E, []E) once.
-		elem := u.Elem()
-		for _, c := range []types.Type{types.NewPointer(elem), types.NewSlice(elem)} {
-			ck := TypeKey(c)
-			g.needTypeKey(ck)
-			if tr := g.types[ck]; tr != nil && tr.goType == nil {
-				tr.goType = c
-			}
 		}
 	}
 }
@@ -1024,16 +992,15 @@ func (g *gen) ensureArraySliceElems() {
 // *T, []T, and map[T]struct{} for every comparable T already in B.
 // See docs/design/05-unsafe-and-reflect.md (universe U = B ∪ …).
 //
-// Before the constructor step, array/slice/pointer Elems are pulled into B
-// so Slice([N][M]T) finds [][M]T via the one-step []T constructor on [M]T ∈ B.
+// After the constructor step, array Elems and []Elem are registered so
+// Slice([N][M]T) does not fall through to empty dynSlice slots.
 func (g *gen) closeUniverse() {
 	type pair struct {
 		key string
 		typ types.Type
 	}
 	empty := types.NewStruct(nil, nil)
-	g.ensureElemsInB()
-	// One constructor step over the closed B (not a fixpoint).
+	// One constructor step over B (not a fixpoint).
 	var base []pair
 	for key, tr := range g.types {
 		if tr.goType == nil {
@@ -1079,6 +1046,7 @@ func (g *gen) closeUniverse() {
 			}
 		}
 	}
+	g.ensureArraySliceElems()
 }
 
 func (g *gen) attachGoType(t types.Type) {
@@ -1171,9 +1139,7 @@ func (g *gen) emitAll() error {
 			}
 			g.discoverExtraDeps(tr)
 		}
-		// Array elems found late still need []Elem for reflect.Slice, but
-		// never re-run full closeUniverse (*T/[]T) — that grows unboundedly.
-		g.ensureElemsInB()
+		// Array elems found late still need []Elem for reflect.Slice.
 		g.ensureArraySliceElems()
 		if len(g.types) == before {
 			break
