@@ -138,6 +138,11 @@ func (v ValType) Equal(o ValType) bool {
 // Kind returns the valtype opcode (i32/i64/… or ref/refnull).
 func (v ValType) Kind() byte { return v.kind }
 
+// IsRef reports whether v is a (possibly nullable) reference type.
+func (v ValType) IsRef() bool {
+	return v.kind == TypeRef || v.kind == TypeRefNull
+}
+
 // HeapCode returns the heap-type code for ref types (0 otherwise).
 func (v ValType) HeapCode() int64 {
 	if v.kind == TypeRef || v.kind == TypeRefNull {

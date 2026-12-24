@@ -1567,7 +1567,7 @@ func TestM7SizeBudgets(t *testing.T) {
 		want int
 	}{
 		{"empty_main", 371}, // +panicObj.depth / g.deferDepth fields
-		{"println", 1391},   // float/complex print + fat-ptr scalar types
+		{"println", 1325},   // Round 5: local regroup + numeric tee / eqz peepholes
 	} {
 		dir := t.TempDir()
 		srcDir := filepath.Join("testdata", tc.name)

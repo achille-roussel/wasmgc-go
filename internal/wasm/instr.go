@@ -175,21 +175,50 @@ const (
 // BlockTypeEmpty is the empty block type (0x40).
 const BlockTypeEmpty int64 = -0x40 // encoded as single byte 0x40
 
+// Fuse markers for emit-time peepholes (local.set→tee, const0+eq→eqz).
+const (
+	fuseNone = iota
+	fuseLocalSet
+	fuseI32Const0
+	fuseI64Const0
+)
+
 // Encoder builds an instruction stream.
 type Encoder struct {
 	buf []byte
+
+	// Emit-time fusion: last local.set / i32.const 0 / i64.const 0.
+	fuseKind  int
+	fuseOpPos int    // byte offset of the fused opcode in buf
+	fuseIdx   uint32 // local index for fuseLocalSet
+
+	// teeFuseOK[i] is true when local i is a non-ref type. local.set+get →
+	// local.tee is only sound for those: WASM-GC subtyping means set+get
+	// retypes a subtype to the local's declared type, while tee leaves the
+	// operand's (narrower) type on the stack.
+	teeFuseOK []bool
 }
 
 // NewEncoder returns an empty instruction encoder.
 func NewEncoder() *Encoder { return &Encoder{} }
 
+// SetTeeFuseOK marks which local indices may fuse set+get → tee.
+// Indices with false (or out of range) never fuse — required for ref locals.
+func (e *Encoder) SetTeeFuseOK(ok []bool) {
+	e.teeFuseOK = ok
+}
+
 // Bytes returns the encoded instructions (no trailing End unless emitted).
 func (e *Encoder) Bytes() []byte { return e.buf }
 
-// Reset clears the buffer.
-func (e *Encoder) Reset() { e.buf = e.buf[:0] }
+// Reset clears the buffer (keeps teeFuseOK).
+func (e *Encoder) Reset() {
+	e.buf = e.buf[:0]
+	e.fuseKind = fuseNone
+}
 
 func (e *Encoder) op(b byte) *Encoder {
+	e.fuseKind = fuseNone
 	e.buf = append(e.buf, b)
 	return e
 }
@@ -282,12 +311,16 @@ func (e *Encoder) Loop(bt BlockType) *Encoder {
 	return e.op(OpLoop).blockType(bt)
 }
 func (e *Encoder) If(bt BlockType) *Encoder {
+	e.ElideI32Const0Ne()
 	return e.op(OpIf).blockType(bt)
 }
 func (e *Encoder) Else() *Encoder { return e.op(OpElse) }
 
-func (e *Encoder) Br(label uint32) *Encoder   { return e.op(OpBr).u32(label) }
-func (e *Encoder) BrIf(label uint32) *Encoder { return e.op(OpBrIf).u32(label) }
+func (e *Encoder) Br(label uint32) *Encoder { return e.op(OpBr).u32(label) }
+func (e *Encoder) BrIf(label uint32) *Encoder {
+	e.ElideI32Const0Ne()
+	return e.op(OpBrIf).u32(label)
+}
 
 func (e *Encoder) BrTable(labels []uint32, defaultLabel uint32) *Encoder {
 	e.op(OpBrTable)
@@ -328,11 +361,51 @@ func (e *Encoder) ThrowRef() *Encoder           { return e.op(OpThrowRef) }
 
 // --- Locals / globals ---
 
-func (e *Encoder) LocalGet(i uint32) *Encoder  { return e.op(OpLocalGet).u32(i) }
-func (e *Encoder) LocalSet(i uint32) *Encoder  { return e.op(OpLocalSet).u32(i) }
+func (e *Encoder) LocalGet(i uint32) *Encoder {
+	// local.set X; local.get X → local.tee X (leaves value on stack).
+	// Only for non-ref locals (see SetTeeFuseOK): tee preserves the operand
+	// type, while set+get retypes to the local's declared type.
+	if e.fuseKind == fuseLocalSet && e.fuseIdx == i && e.teeFuseAllowed(i) {
+		e.buf[e.fuseOpPos] = OpLocalTee
+		e.fuseKind = fuseNone
+		return e
+	}
+	return e.op(OpLocalGet).u32(i)
+}
+
+func (e *Encoder) teeFuseAllowed(i uint32) bool {
+	if e.teeFuseOK == nil {
+		// No mask: allow fuse (unit tests for numeric locals).
+		return true
+	}
+	return int(i) < len(e.teeFuseOK) && e.teeFuseOK[i]
+}
+
+func (e *Encoder) LocalSet(i uint32) *Encoder {
+	pos := len(e.buf)
+	e.op(OpLocalSet).u32(i)
+	e.fuseKind = fuseLocalSet
+	e.fuseOpPos = pos
+	e.fuseIdx = i
+	return e
+}
+
 func (e *Encoder) LocalTee(i uint32) *Encoder  { return e.op(OpLocalTee).u32(i) }
 func (e *Encoder) GlobalGet(i uint32) *Encoder { return e.op(OpGlobalGet).u32(i) }
 func (e *Encoder) GlobalSet(i uint32) *Encoder { return e.op(OpGlobalSet).u32(i) }
+
+// ElideI32Const0Ne strips a trailing `i32.const 0; i32.ne` so the compared
+// i32 remains on the stack as the if/br_if condition (nonzero is truthy).
+// Must not strip i64.const0+i64.ne — that would leave an i64 for a condition
+// that requires i32.
+func (e *Encoder) ElideI32Const0Ne() {
+	buf := e.buf
+	// i32.const 0 = 0x41 0x00; i32.ne = 0x47
+	if n := len(buf); n >= 3 && buf[n-3] == OpI32Const && buf[n-2] == 0x00 && buf[n-1] == OpI32Ne {
+		e.buf = buf[:n-3]
+		e.fuseKind = fuseNone
+	}
+}
 
 // --- Memory ---
 
@@ -377,8 +450,25 @@ func (e *Encoder) DataDrop(dataIdx uint32) *Encoder {
 
 // --- Consts / numeric ---
 
-func (e *Encoder) I32Const(v int32) *Encoder { return e.op(OpI32Const).i32(v) }
-func (e *Encoder) I64Const(v int64) *Encoder { return e.op(OpI64Const).i64(v) }
+func (e *Encoder) I32Const(v int32) *Encoder {
+	pos := len(e.buf)
+	e.op(OpI32Const).i32(v)
+	if v == 0 {
+		e.fuseKind = fuseI32Const0
+		e.fuseOpPos = pos
+	}
+	return e
+}
+
+func (e *Encoder) I64Const(v int64) *Encoder {
+	pos := len(e.buf)
+	e.op(OpI64Const).i64(v)
+	if v == 0 {
+		e.fuseKind = fuseI64Const0
+		e.fuseOpPos = pos
+	}
+	return e
+}
 
 func (e *Encoder) F32Const(v float32) *Encoder {
 	e.op(OpF32Const)
@@ -396,8 +486,17 @@ func (e *Encoder) F64Const(v float64) *Encoder {
 	return e
 }
 
-func (e *Encoder) I32Eqz() *Encoder  { return e.op(OpI32Eqz) }
-func (e *Encoder) I32Eq() *Encoder   { return e.op(OpI32Eq) }
+func (e *Encoder) I32Eqz() *Encoder { return e.op(OpI32Eqz) }
+
+func (e *Encoder) I32Eq() *Encoder {
+	// i32.const 0; i32.eq → i32.eqz
+	if e.fuseKind == fuseI32Const0 {
+		e.buf = e.buf[:e.fuseOpPos]
+		e.fuseKind = fuseNone
+		return e.op(OpI32Eqz)
+	}
+	return e.op(OpI32Eq)
+}
 func (e *Encoder) I32Ne() *Encoder   { return e.op(OpI32Ne) }
 func (e *Encoder) I32LtS() *Encoder  { return e.op(OpI32LtS) }
 func (e *Encoder) I32LtU() *Encoder  { return e.op(OpI32LtU) }
@@ -421,8 +520,17 @@ func (e *Encoder) I32Shl() *Encoder  { return e.op(OpI32Shl) }
 func (e *Encoder) I32ShrS() *Encoder { return e.op(OpI32ShrS) }
 func (e *Encoder) I32ShrU() *Encoder { return e.op(OpI32ShrU) }
 
-func (e *Encoder) I64Eqz() *Encoder  { return e.op(OpI64Eqz) }
-func (e *Encoder) I64Eq() *Encoder   { return e.op(OpI64Eq) }
+func (e *Encoder) I64Eqz() *Encoder { return e.op(OpI64Eqz) }
+
+func (e *Encoder) I64Eq() *Encoder {
+	// i64.const 0; i64.eq → i64.eqz
+	if e.fuseKind == fuseI64Const0 {
+		e.buf = e.buf[:e.fuseOpPos]
+		e.fuseKind = fuseNone
+		return e.op(OpI64Eqz)
+	}
+	return e.op(OpI64Eq)
+}
 func (e *Encoder) I64Ne() *Encoder   { return e.op(OpI64Ne) }
 func (e *Encoder) I64LtS() *Encoder  { return e.op(OpI64LtS) }
 func (e *Encoder) I64LtU() *Encoder  { return e.op(OpI64LtU) }
