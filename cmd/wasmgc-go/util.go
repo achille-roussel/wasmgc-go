@@ -99,7 +99,7 @@ func formatCompileError(cmd string, err error) string {
 	// Common load failures → actionable hints.
 	switch {
 	case strings.Contains(msg, "no Go files"):
-		return fmt.Sprintf("wasmgc-go %s: %s\nHint: pass a package directory that contains .go files (for example './examples/node-cli').", cmd, msg)
+		return fmt.Sprintf("wasmgc-go %s: %s\nHint: pass a package directory that contains .go files (for a nested module, cd into it and pass '.').", cmd, msg)
 	case strings.Contains(msg, "directory not found") || strings.Contains(msg, "no such file or directory"):
 		return fmt.Sprintf("wasmgc-go %s: package or path not found: %s\nHint: check the path exists and is a Go package (try 'ls' / 'go list').", cmd, msg)
 	case strings.Contains(msg, "not a main package") || strings.Contains(msg, "no main package"):

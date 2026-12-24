@@ -234,6 +234,9 @@ func TestCLIFormatCompileError(t *testing.T) {
 	if !strings.Contains(msg, "Hint:") || !strings.Contains(msg, "wasmgc-go build:") {
 		t.Fatalf("%s", msg)
 	}
+	if !strings.Contains(msg, "cd into it and pass '.'") {
+		t.Fatalf("hint should describe nested-module cwd, got: %s", msg)
+	}
 	msg = formatCompileError("run", errString("load: ./x: directory not found"))
 	if !strings.Contains(msg, "not found") || !strings.Contains(msg, "Hint:") {
 		t.Fatalf("%s", msg)
