@@ -87,3 +87,63 @@ func runtime.RegisterPoolCleanup(cleanup refnull any) {
 		t.Fatal("poolCleanup should be unreachable after noop prune + DCE")
 	}
 }
+
+func TestPruneEmptyInits_keepsDropOfSideEffectCall(t *testing.T) {
+	src := `low
+func export "run" main.run() {
+  call main.init.0()
+  call main.main()
+  return
+}
+
+func main.init.0() {
+  drop call main.bump2()
+  return
+}
+
+func main.bump2() i32 {
+  return 1
+}
+
+func main.main() {
+  return
+}
+`
+	m, err := Parse("test.ir", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	PruneEmptyInits(m)
+	text := Format(m)
+	if !strings.Contains(text, "call main.init.0()") {
+		t.Fatalf("init with _ = sideEffect() must stay in main.run:\n%s", text)
+	}
+}
+
+func TestPruneEmptyInits_dropsPureDropResidue(t *testing.T) {
+	src := `low
+func export "run" main.run() {
+  call pkg.init.0()
+  call main.main()
+  return
+}
+
+func pkg.init.0() {
+  drop 0
+  return
+}
+
+func main.main() {
+  return
+}
+`
+	m, err := Parse("test.ir", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	PruneEmptyInits(m)
+	text := Format(m)
+	if strings.Contains(text, "call pkg.init.0()") {
+		t.Fatalf("init with only drop of a constant should be pruned:\n%s", text)
+	}
+}

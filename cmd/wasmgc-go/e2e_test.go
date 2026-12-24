@@ -907,6 +907,76 @@ func TestFuseConst0ArrayE2E(t *testing.T) {
 	runM8(t, "fuse_const0_array", want, 0)
 }
 
+// --- Round 6: MethodByName / REFLECTMETHOD soundness ---
+
+// TestReflectMethodByNameConstE2E: MethodByName("Keep") works and Drop is
+// pruned from the compiled IR (cmd/link-style constant-name tracking).
+func TestReflectMethodByNameConstE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "reflect_methodbyname_const", "7\n", 0)
+
+	exe := buildDriver(t)
+	goroot := materializeGOROOT(t, exe)
+	dir := t.TempDir()
+	copyTestdataDir(t, "reflect_methodbyname_const", dir)
+	cmd := exec.Command(exe, "dump-ir", "-goroot", goroot, ".")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("dump-ir: %v\n%s", err, out)
+	}
+	irText := string(out)
+	if !strings.Contains(irText, "func main.T.Keep(") {
+		t.Fatal("Keep method missing from IR")
+	}
+	if strings.Contains(irText, "func main.T.Drop(") {
+		t.Fatal("Drop should be pruned from IR when only MethodByName(\"Keep\") is used")
+	}
+}
+
+// TestReflectMethodByNameDynE2E: non-constant MethodByName keeps Drop.
+func TestReflectMethodByNameDynE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "reflect_methodbyname_dyn", "7\n99\n", 0)
+}
+
+// TestReflectMethodByNameEscapeE2E: escaping MethodByName method value keeps Drop.
+func TestReflectMethodByNameEscapeE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "reflect_methodbyname_escape", "7\n99\n", 0)
+}
+
+// TestReflectMethodNumE2E: Method(i)/NumMethod enumeration keeps Drop.
+func TestReflectMethodNumE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "reflect_method_num", "2\n106\n", 0)
+}
+
+// TestReflectMethodByNameNumMethodE2E: MethodByName("Keep") plus NumMethod
+// must keep all exported methods so NumMethod returns 2, not 1.
+func TestReflectMethodByNameNumMethodE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "reflect_methodbyname_nummethod", "7\n2\n2\n99\n", 0)
+}
+
+// TestInitDropSideEffectE2E: func init() { _ = bump2() } must run.
+func TestInitDropSideEffectE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "init_drop_side_effect", "99\n", 0)
+}
+
 // copyTestdataDir copies testdata/<name> into dst, including subpackages.
 func copyTestdataDir(t *testing.T, name, dst string) {
 	t.Helper()

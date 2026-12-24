@@ -25,8 +25,15 @@ println	2048
 # for 1-byte LEB), numeric local.set+get→tee (refs excluded: GC subtyping),
 # i32/i64.const0+eq→eqz, elide i32.const0+ne before if/br_if, skip empty else.
 # hello 89→84 KiB, quote 124→117, map 132→124, float 240→224.
+# Round 6: lazy errors.errorType (drop reflectlite from Println-only);
+# Comparable without Field()/iface recursion; prune unused $go.fieldName.*;
+# MethodByName constant-string prune (resolve string temps; no MethodByName→Method
+# edge). hello 84→76 KiB, quote 117→110, map 124→121, float 224→220.
+# Soundness follow-up: keep inits whose drop operand is a call; NumMethod
+# forces keep-all. hello/map/float +tens–hundreds of bytes vs the first Round 6
+# recording; quote −60 B (jitter).
 # Headroom ~1.5 KiB (builds jitter by tens of bytes).
-m8_fmt_hello	85700
-m8_fmt_map	126000
-m8_fmt_float	225800
-m8_fmt_quote	118300
+m8_fmt_hello	79200
+m8_fmt_map	122200
+m8_fmt_float	221800
+m8_fmt_quote	111900

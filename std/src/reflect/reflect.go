@@ -884,11 +884,20 @@ func (v Value) MethodByName(name string) Value {
 	if v.typ == nil || v.typ.rt == nil {
 		return Value{}
 	}
+	// Inline Method(i) instead of calling it: a MethodByName→Method edge would
+	// make the linker treat Method(index) as reachable and keep every exported
+	// method (defeating constant-string MethodByName pruning, cmd/link style).
 	n := runtime.ReflectNumMethod(v.typ.rt)
 	for i := 0; i < n; i++ {
-		if runtime.ReflectMethodName(v.typ.rt, i) == name {
-			return v.Method(i)
+		if runtime.ReflectMethodName(v.typ.rt, i) != name {
+			continue
 		}
+		mtyp := wrap(runtime.ReflectMethodValueType(v.typ.rt, i))
+		if mtyp == nil || mtyp.rt == nil {
+			return Value{}
+		}
+		data := runtime.ReflectMethodValue(v.typ.rt, i, v.dataWord())
+		return Value{typ: mtyp, data: data}
 	}
 	return Value{}
 }
@@ -2444,12 +2453,21 @@ func (t *rtype) FieldByName(name string) (StructField, bool) {
 }
 
 func (t *rtype) MethodByName(name string) (Method, bool) {
-	n := t.NumMethod()
+	if t == nil || t.rt == nil {
+		return Method{}, false
+	}
+	// Inline Method(i) — see Value.MethodByName (constant-name prune).
+	n := runtime.ReflectNumMethod(t.rt)
 	for i := 0; i < n; i++ {
-		m := t.Method(i)
-		if m.Name == name {
-			return m, true
+		if runtime.ReflectMethodName(t.rt, i) != name {
+			continue
 		}
+		mtyp := wrap(runtime.ReflectMethodType(t.rt, i))
+		var fn Value
+		if mtyp != nil && mtyp.rt != nil {
+			fn = Value{typ: mtyp, data: runtime.ReflectMethodFunc(t.rt, i)}
+		}
+		return Method{Name: name, Type: mtyp, Func: fn, Index: i}, true
 	}
 	return Method{}, false
 }
@@ -2501,11 +2519,24 @@ func (t *rtype) Comparable() bool {
 	case Slice, Map, Func:
 		return false
 	case Array:
-		return t.Elem().Comparable()
+		// Direct *rtype recursion — Elem().Comparable() would iface-call
+		// Comparable and keep the Type itab slot live for every program.
+		if t.rt == nil {
+			return true
+		}
+		et := wrap(runtime.ReflectSliceElem(runtime.ReflectExtra(t.rt)))
+		return et != nil && et.Comparable()
 	case Struct:
-		n := t.NumField()
+		// Walk field types via ReflectStructFieldType — not Field() — so
+		// programs that only need Comparable (errors.Is) do not retain
+		// field-name / tag metadata or Type.Field bodies (fmt hello size).
+		if t.rt == nil {
+			return true
+		}
+		extra := runtime.ReflectExtra(t.rt)
+		n := runtime.ReflectStructNumField(extra)
 		for i := 0; i < n; i++ {
-			ft := t.Field(i).Type
+			ft := wrap(runtime.ReflectStructFieldType(extra, i))
 			if ft == nil || !ft.Comparable() {
 				return false
 			}

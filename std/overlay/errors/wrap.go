@@ -113,7 +113,7 @@ func As(err error, target any) bool {
 		panic("errors: target must be a non-nil pointer")
 	}
 	targetType := typ.Elem()
-	if targetType.Kind() != reflectlite.Interface && !targetType.Implements(errorType) {
+	if targetType.Kind() != reflectlite.Interface && !targetType.Implements(errorType()) {
 		panic("errors: *target must be interface or implement error")
 	}
 	return as(err, target, val, targetType)
@@ -183,7 +183,12 @@ func as(err error, target any, targetVal reflectlite.Value, targetType reflectli
 	}
 }
 
-var errorType = reflectlite.TypeOf((*error)(nil)).Elem()
+// errorType is a function (not a package var) so Println-only programs that
+// only need errors.New do not pull internal/reflectlite via init. errors.As
+// still materializes the Type on first use.
+func errorType() reflectlite.Type {
+	return reflectlite.TypeOf((*error)(nil)).Elem()
+}
 
 // AsType finds the first error in err's tree that matches the type E, and
 // if one is found, returns that error value and true. Otherwise, it
