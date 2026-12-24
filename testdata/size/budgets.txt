@@ -29,6 +29,9 @@ println	2048
 # Comparable without Field()/iface recursion; prune unused $go.fieldName.*;
 # MethodByName constant-string prune (resolve string temps; no MethodByName→Method
 # edge). hello 84→76 KiB, quote 117→110, map 124→121, float 224→220.
+# Soundness follow-up: keep inits whose drop operand is a call; NumMethod
+# forces keep-all. hello/map/float +tens–hundreds of bytes vs the first Round 6
+# recording; quote −60 B (jitter).
 # Headroom ~1.5 KiB (builds jitter by tens of bytes).
 m8_fmt_hello	79200
 m8_fmt_map	122200

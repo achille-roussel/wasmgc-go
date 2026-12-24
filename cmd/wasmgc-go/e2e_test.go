@@ -960,6 +960,23 @@ func TestReflectMethodNumE2E(t *testing.T) {
 	runM8(t, "reflect_method_num", "2\n106\n", 0)
 }
 
+// TestReflectMethodByNameNumMethodE2E: MethodByName("Keep") plus NumMethod
+// must keep all exported methods so NumMethod returns 2, not 1.
+func TestReflectMethodByNameNumMethodE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "reflect_methodbyname_nummethod", "7\n2\n2\n99\n", 0)
+}
+
+// TestInitDropSideEffectE2E: func init() { _ = bump2() } must run.
+func TestInitDropSideEffectE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "init_drop_side_effect", "99\n", 0)
+}
+
 // copyTestdataDir copies testdata/<name> into dst, including subpackages.
 func copyTestdataDir(t *testing.T, name, dst string) {
 	t.Helper()

@@ -80,6 +80,16 @@ func TestMethodNumKeepsDrop(t *testing.T) {
 	}
 }
 
+func TestMethodByNamePlusNumMethodKeepsDrop(t *testing.T) {
+	m := compileTestdata(t, "reflect_methodbyname_nummethod")
+	if m.LookupFunc("main.T.Drop") == nil {
+		t.Fatal("Drop must remain when MethodByName(\"Keep\") is combined with NumMethod")
+	}
+	if m.LookupFunc("main.T.Keep") == nil {
+		t.Fatal("Keep must remain")
+	}
+}
+
 func TestHelloDropsFieldNamesAndReflectlite(t *testing.T) {
 	m := compileTestdata(t, "m8_fmt_hello")
 	if m.LookupFunc("reflect.(*rtype).Field") != nil {

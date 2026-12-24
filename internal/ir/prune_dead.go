@@ -701,6 +701,38 @@ func PruneEmptyInits(m *Module) {
 	run.Body = dropEmptyInitCalls(run.Body, empty)
 }
 
+// dropArgsPure reports whether every operand of a drop is a constant or a
+// local/temp name (non-trapping, no side effects). Calls, div, field/index
+// loads, and other ops keep the enclosing init live.
+func dropArgsPure(in *Instr) bool {
+	if in == nil {
+		return false
+	}
+	for _, a := range in.Args {
+		if !exprPureNonTrapping(a) {
+			return false
+		}
+	}
+	return true
+}
+
+func exprPureNonTrapping(e Expr) bool {
+	switch e := e.(type) {
+	case *Const:
+		return true
+	case *Name:
+		return true
+	case *Instr:
+		// Lowering emits string.lit as *Instr rather than *Const.
+		if e.Op == OpStringLit {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func isEmptyInit(f *Func) bool {
 	if f == nil || f.Body == nil {
 		return false
@@ -716,8 +748,10 @@ func isEmptyInit(f *Func) bool {
 		case *VarDef:
 			continue
 		case *ExprStmt:
-			// Scrubbed write-only stores leave `drop N` residues; treat as empty.
-			if in, ok := s.X.(*Instr); ok && in.Op == OpDrop {
+			// Scrubbed write-only stores leave `drop` of a pure value; treat
+			// those as empty. `_ = sideEffect()` also lowers to drop(call),
+			// which must keep the init live.
+			if in, ok := s.X.(*Instr); ok && in.Op == OpDrop && dropArgsPure(in) {
 				continue
 			}
 			return false
