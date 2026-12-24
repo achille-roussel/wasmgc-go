@@ -2470,8 +2470,19 @@ func (g *gen) emitFieldNameFunc(tr *typeRec, fields []*types.Var) string {
 		})
 		return name
 	}
-	// Small structs: if-chain of stringConstExpr is still smaller than a scan loop.
-	if len(fields) < 4 {
+	// Packed u8-len encoding cannot represent names longer than 255 bytes.
+	// Fall back to the if-chain so reflect.Type.Field(i).Name stays exact
+	// (zero size penalty for normal structs, whose names are short).
+	packOK := len(fields) >= 4
+	if packOK {
+		for _, f := range fields {
+			if len(f.Name()) > 255 {
+				packOK = false
+				break
+			}
+		}
+	}
+	if !packOK {
 		var chain ir.Stmt = &ir.Return{Results: []ir.Expr{g.stringConstExpr("")}}
 		for li := len(fields) - 1; li >= 0; li-- {
 			n := fields[li].Name()
@@ -2497,9 +2508,6 @@ func (g *gen) emitFieldNameFunc(tr *typeRec, fields []*types.Var) string {
 	var blob []byte
 	for _, f := range fields {
 		n := f.Name()
-		if len(n) > 255 {
-			n = n[:255]
-		}
 		blob = append(blob, byte(len(n)))
 		blob = append(blob, n...)
 	}
