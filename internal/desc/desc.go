@@ -1177,6 +1177,7 @@ func (g *gen) emitAll() error {
 		keys = append(keys, k)
 	}
 	sortStrings(keys)
+	eqNeeded := g.structArrayEqNeeded()
 	for _, k := range keys {
 		tr := g.types[k]
 		if tr == nil || !tr.descOK {
@@ -1184,6 +1185,14 @@ func (g *gen) emitAll() error {
 		}
 		if err := g.emitTypeGlobal(tr); err != nil {
 			return err
+		}
+		// Struct/array $go.eq.* are emitted only when dispatchEq / nested
+		// field compare needs them (see eqNeeded). Scalars stay eager so
+		// direct $go.eq.* from lowering always resolve.
+		if tr.kind == KindStruct || tr.kind == KindArray {
+			if !eqNeeded[tr.key] {
+				continue
+			}
 		}
 		if err := g.emitEqualFunc(tr); err != nil {
 			return err
@@ -1195,7 +1204,7 @@ func (g *gen) emitAll() error {
 	if err := g.fillReflectHelpers(); err != nil {
 		return err
 	}
-	if err := g.emitDispatchEq(); err != nil {
+	if err := g.emitDispatchEq(eqNeeded); err != nil {
 		return err
 	}
 	// Group itabs by iface for Wasm type; also emit itabtypes for ifaces that
@@ -1662,27 +1671,238 @@ func (g *gen) stringEqualBody(a, b *ir.Var) ir.Region {
 	}}
 }
 
-// emitDispatchEq builds $go.dispatchEq(id, a, b) → call $go.eq.* by dense id.
-// iface.eq uses this for KindStruct so $go.type stays 4 fields (size budget).
-func (g *gen) emitDispatchEq() error {
-	if g.mod.LookupFunc("$go.dispatchEq") != nil {
-		return nil
+func (g *gen) hasIfaceEq() bool {
+	var found bool
+	var walkExpr func(ir.Expr)
+	var walkRegion func(ir.Region)
+	walkExpr = func(e ir.Expr) {
+		if found || e == nil {
+			return
+		}
+		in, ok := e.(*ir.Instr)
+		if !ok {
+			return
+		}
+		if (in.Op == ir.OpConv && in.Str == "iface.eq") ||
+			(in.Op == ir.OpCall && in.Func == "$go.dispatchEq") {
+			found = true
+			return
+		}
+		for _, a := range in.Args {
+			walkExpr(a)
+		}
 	}
-	need := false
-	for _, tr := range g.types {
-		if tr.kind == KindStruct || tr.kind == KindArray {
-			need = true
+	walkRegion = func(r ir.Region) {
+		if found || r == nil {
+			return
+		}
+		switch r := r.(type) {
+		case *ir.Seq:
+			for _, s := range r.Stmts {
+				switch s := s.(type) {
+				case *ir.ExprStmt:
+					walkExpr(s.X)
+				case *ir.Assign:
+					walkExpr(s.Rhs)
+				case *ir.Return:
+					for _, e := range s.Results {
+						walkExpr(e)
+					}
+				case *ir.Br:
+					walkExpr(s.Cond)
+				case ir.Region:
+					walkRegion(s)
+				}
+			}
+		case *ir.Block:
+			walkRegion(r.Body)
+		case *ir.Loop:
+			walkRegion(r.Body)
+		case *ir.If:
+			walkExpr(r.Cond)
+			walkRegion(r.Then)
+			walkRegion(r.Else)
+		case *ir.Switch:
+			walkExpr(r.Tag)
+			for _, c := range r.Cases {
+				walkRegion(c.Body)
+			}
+			walkRegion(r.Default)
+		case *ir.Try:
+			walkRegion(r.Body)
+			walkRegion(r.Handler)
+		case *ir.Dispatch:
+			for _, arm := range r.Arms {
+				walkRegion(arm)
+			}
+		}
+	}
+	for _, f := range g.mod.Funcs {
+		if f != nil {
+			walkRegion(f.Body)
+		}
+		if found {
 			break
 		}
 	}
-	if !need {
+	return found
+}
+
+// structArrayEqNeeded returns type keys whose $go.eq.* must stay live for
+// iface.eq / map-key compare. Emitting dispatchEq for every descOK struct
+// (io.teeReader, fmt.pp, …) kept ~9 KiB of unused eq helpers in fmt-float.
+func (g *gen) structArrayEqNeeded() map[string]bool {
+	need := map[string]bool{}
+	var mark func(string)
+	mark = func(key string) {
+		if key == "" || need[key] {
+			return
+		}
+		tr := g.types[key]
+		if tr == nil || (tr.kind != KindStruct && tr.kind != KindArray) {
+			return
+		}
+		need[key] = true
+		// Nested field/elem compares call $go.eq.* of constituents.
+		if tr.goType == nil {
+			return
+		}
+		switch u := tr.goType.Underlying().(type) {
+		case *types.Struct:
+			for i := 0; i < u.NumFields(); i++ {
+				f := u.Field(i)
+				if f.Name() == "_" || isZeroSizeType(f.Type()) {
+					continue
+				}
+				mark(TypeKey(f.Type()))
+			}
+		case *types.Array:
+			mark(TypeKey(u.Elem()))
+		}
+	}
+	// Boxed concretes that can appear as iface.eq dynamic types.
+	for key := range g.liveAnyConcretes {
+		mark(key)
+	}
+	// Map keys compared via iface.eq / $go.eq.*.
+	for _, tr := range g.types {
+		if tr == nil || tr.kind != KindMap || tr.goType == nil {
+			continue
+		}
+		if m, ok := tr.goType.Underlying().(*types.Map); ok {
+			mark(TypeKey(m.Key()))
+		}
+	}
+	// Direct $go.eq.* calls already in the IR (struct/array == from lowering).
+	sanToKey := map[string]string{}
+	for k := range g.types {
+		sanToKey[sanitize(k)] = k
+	}
+	var walkExpr func(ir.Expr)
+	var walkRegion func(ir.Region)
+	walkExpr = func(e ir.Expr) {
+		in, ok := e.(*ir.Instr)
+		if !ok {
+			return
+		}
+		if in.Op == ir.OpCall && strings.HasPrefix(in.Func, "$go.eq.") {
+			if k := sanToKey[strings.TrimPrefix(in.Func, "$go.eq.")]; k != "" {
+				mark(k)
+			}
+		}
+		for _, a := range in.Args {
+			walkExpr(a)
+		}
+	}
+	walkRegion = func(r ir.Region) {
+		if r == nil {
+			return
+		}
+		switch r := r.(type) {
+		case *ir.Seq:
+			for _, s := range r.Stmts {
+				switch s := s.(type) {
+				case *ir.ExprStmt:
+					walkExpr(s.X)
+				case *ir.Assign:
+					walkExpr(s.Rhs)
+				case *ir.Return:
+					for _, e := range s.Results {
+						walkExpr(e)
+					}
+				case *ir.Br:
+					walkExpr(s.Cond)
+					for _, e := range s.Args {
+						walkExpr(e)
+					}
+				case ir.Region:
+					walkRegion(s)
+				}
+			}
+		case *ir.Block:
+			walkRegion(r.Body)
+		case *ir.Loop:
+			walkRegion(r.Body)
+		case *ir.If:
+			walkExpr(r.Cond)
+			walkRegion(r.Then)
+			walkRegion(r.Else)
+		case *ir.Switch:
+			walkExpr(r.Tag)
+			for _, c := range r.Cases {
+				walkRegion(c.Body)
+			}
+			walkRegion(r.Default)
+		case *ir.Try:
+			walkRegion(r.Body)
+			walkRegion(r.Handler)
+		case *ir.Dispatch:
+			for _, arm := range r.Arms {
+				walkRegion(arm)
+			}
+		}
+	}
+	for _, f := range g.mod.Funcs {
+		if f != nil {
+			walkRegion(f.Body)
+		}
+	}
+	return need
+}
+
+// emitDispatchEq builds $go.dispatchEq(id, a, b) → call $go.eq.* by dense id.
+// iface.eq uses this for KindStruct so $go.type stays 4 fields (size budget).
+// Only types in need get arms — keeps unused descriptor structs out of the
+// call graph so DCE can drop their $go.eq.* bodies.
+func (g *gen) emitDispatchEq(need map[string]bool) error {
+	if g.mod.LookupFunc("$go.dispatchEq") != nil {
+		return nil
+	}
+	// RuntimeOps expands iface.eq before a later Populate can grow `need`.
+	// If iface.eq is already present (or still an OpConv), emit at least a
+	// stub so the expansion wires to dispatchEq instead of ref.eq fallback.
+	if len(need) == 0 && !g.hasIfaceEq() {
+		return nil
+	}
+	if len(need) == 0 {
+		id := &ir.Var{Name: "id", Typ: ir.TypeI32}
+		a := &ir.Var{Name: "a", Typ: &ir.Ref{Null: true, Heap: ir.HeapAny}}
+		b := &ir.Var{Name: "b", Typ: &ir.Ref{Null: true, Heap: ir.HeapAny}}
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name:    "$go.dispatchEq",
+			Params:  []*ir.Var{id, a, b},
+			Results: []ir.Type{ir.TypeI32},
+			Body: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}},
+			}},
+		})
 		return nil
 	}
 	id := &ir.Var{Name: "id", Typ: ir.TypeI32}
 	a := &ir.Var{Name: "a", Typ: &ir.Ref{Null: true, Heap: ir.HeapAny}}
 	b := &ir.Var{Name: "b", Typ: &ir.Ref{Null: true, Heap: ir.HeapAny}}
-	keys := make([]string, 0, len(g.types))
-	for k := range g.types {
+	keys := make([]string, 0, len(need))
+	for k := range need {
 		keys = append(keys, k)
 	}
 	sortStrings(keys)
@@ -1690,10 +1910,15 @@ func (g *gen) emitDispatchEq() error {
 	var chain ir.Stmt = &ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}}
 	for i := len(keys) - 1; i >= 0; i-- {
 		tr := g.types[keys[i]]
-		if tr.kind != KindStruct && tr.kind != KindArray {
+		if tr == nil || (tr.kind != KindStruct && tr.kind != KindArray) {
 			continue
 		}
 		eqName := "$go.eq." + sanitize(tr.key)
+		if g.mod.LookupFunc(eqName) == nil {
+			if err := g.emitEqualFunc(tr); err != nil {
+				return err
+			}
+		}
 		call := &ir.Instr{Op: ir.OpCall, Func: eqName, Args: []ir.Expr{
 			&ir.Name{Raw: "a", Var: a}, &ir.Name{Raw: "b", Var: b},
 		}}

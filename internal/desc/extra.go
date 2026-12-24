@@ -2459,23 +2459,123 @@ func (g *gen) emitFieldNameFunc(tr *typeRec, fields []*types.Var) string {
 	}
 	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
 	strTy := &ir.Ref{Named: "$go.string"}
-	var chain ir.Stmt = &ir.Return{Results: []ir.Expr{g.stringConstExpr("")}}
-	for li := len(fields) - 1; li >= 0; li-- {
-		n := fields[li].Name()
-		chain = &ir.If{
-			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
-				&ir.Name{Raw: "i", Var: idx},
-				&ir.Const{Op: ir.OpI32Const, I64: int64(li)},
+	if len(fields) == 0 {
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name:    name,
+			Params:  []*ir.Var{idx},
+			Results: []ir.Type{strTy},
+			Body: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}},
 			}},
-			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{g.stringConstExpr(n)}}}},
-			Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
-		}
+		})
+		return name
 	}
+	// Small structs: if-chain of stringConstExpr is still smaller than a scan loop.
+	if len(fields) < 4 {
+		var chain ir.Stmt = &ir.Return{Results: []ir.Expr{g.stringConstExpr("")}}
+		for li := len(fields) - 1; li >= 0; li-- {
+			n := fields[li].Name()
+			chain = &ir.If{
+				Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+					&ir.Name{Raw: "i", Var: idx},
+					&ir.Const{Op: ir.OpI32Const, I64: int64(li)},
+				}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{g.stringConstExpr(n)}}}},
+				Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
+			}
+		}
+		g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
+			Name:    name,
+			Params:  []*ir.Var{idx},
+			Results: []ir.Type{strTy},
+			Body:    &ir.Seq{Stmts: []ir.Stmt{chain, &ir.Unreachable{}}},
+		})
+		return name
+	}
+	// Pack names as consecutive u8-len + UTF-8 (same shape as assertKindNames).
+	bytesTy := &ir.Ref{Named: "$go.bytes"}
+	var blob []byte
+	for _, f := range fields {
+		n := f.Name()
+		if len(n) > 255 {
+			n = n[:255]
+		}
+		blob = append(blob, byte(len(n)))
+		blob = append(blob, n...)
+	}
+	dataName := "$go.fieldNameData." + sanitize(tr.key)
+	if g.mod.LookupData(dataName) == nil {
+		g.mod.Data = append(g.mod.Data, &ir.Data{Name: dataName, Bytes: blob})
+	}
+	blobV := &ir.Var{Name: "blob", Typ: bytesTy}
+	off := &ir.Var{Name: "off", Typ: ir.TypeI32}
+	j := &ir.Var{Name: "j", Typ: ir.TypeI32}
+	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
+	loadU8 := func(at ir.Expr) ir.Expr {
+		return &ir.Instr{Op: ir.OpArrayGetU, Type: bytesTy, Args: []ir.Expr{
+			&ir.Name{Raw: "blob", Var: blobV}, at,
+		}}
+	}
+	loopBody := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.Br{Label: "$fn.break", Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{
+			&ir.Name{Raw: "j", Var: j},
+			&ir.Name{Raw: "i", Var: idx},
+		}}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "n", Var: n}}, Rhs: loadU8(&ir.Name{Raw: "off", Var: off})},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "off", Var: off}}, Rhs: &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+			&ir.Name{Raw: "off", Var: off},
+			&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+				&ir.Const{Op: ir.OpI32Const, I64: 1},
+				&ir.Name{Raw: "n", Var: n},
+			}},
+		}}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "j", Var: j}}, Rhs: &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+			&ir.Name{Raw: "j", Var: j},
+			&ir.Const{Op: ir.OpI32Const, I64: 1},
+		}}},
+		&ir.Br{Label: "$fn.loop"},
+	}}
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: blobV},
+		&ir.VarDef{Var: off},
+		&ir.VarDef{Var: j},
+		&ir.VarDef{Var: n},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{
+				&ir.Name{Raw: "i", Var: idx},
+				&ir.Const{Op: ir.OpI32Const, I64: int64(len(fields))},
+			}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}},
+			}},
+		},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "blob", Var: blobV}}, Rhs: &ir.Instr{
+			Op: ir.OpArrayNewData, Type: bytesTy, Data: dataName,
+		}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "off", Var: off}}, Rhs: &ir.Const{Op: ir.OpI32Const, I64: 0}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "j", Var: j}}, Rhs: &ir.Const{Op: ir.OpI32Const, I64: 0}},
+		&ir.Block{Name: "$fn.break", Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Loop{Name: "$fn.loop", Body: loopBody},
+		}}},
+		&ir.Assign{Lhs: []ir.Dest{{Name: "n", Var: n}}, Rhs: loadU8(&ir.Name{Raw: "off", Var: off})},
+		&ir.Return{Results: []ir.Expr{&ir.Instr{
+			Op:   ir.OpStructNew,
+			Type: strTy,
+			Args: []ir.Expr{
+				&ir.Name{Raw: "blob", Var: blobV},
+				&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
+					&ir.Name{Raw: "off", Var: off},
+					&ir.Const{Op: ir.OpI32Const, I64: 1},
+				}},
+				&ir.Name{Raw: "n", Var: n},
+			},
+		}}},
+	}}
 	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
 		Name:    name,
 		Params:  []*ir.Var{idx},
 		Results: []ir.Type{strTy},
-		Body:    &ir.Seq{Stmts: []ir.Stmt{chain, &ir.Unreachable{}}},
+		Body:    body,
 	})
 	return name
 }
