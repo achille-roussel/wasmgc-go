@@ -57,8 +57,10 @@ func (fl *funcLower) assignValueCopy(lhs ast.Expr, rhs ir.Expr, goTy types.Type)
 	rhsV := fl.newScratch("vcr", irTy)
 	stmts = append(stmts, fl.assignVar(rhsV, rhs))
 
-	// Function locals of struct/array type are zero-initialized to an
-	// allocated object, so assignment can copy in place with no null check.
+	// Function locals of struct/array type are usually prologue-zeroed so
+	// assignment can copy in place. Round 7 DA may skip that alloc when the
+	// local is wholly assigned before any read — then reseat a fresh object
+	// (same as the null-destination path below).
 	if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
 		obj := fl.info.Uses[id]
 		if obj == nil {
@@ -67,11 +69,20 @@ func (fl *funcLower) assignValueCopy(lhs ast.Expr, rhs ir.Expr, goTy types.Type)
 		if obj != nil {
 			_, captured := fl.cells[obj]
 			if v := fl.vars[obj]; v != nil && !captured {
-				stmts = append(stmts, fl.callValueCopy(copyName, fl.useVar(v), fl.useVar(rhsV)))
-				// Late capture (SetFinalizer rewrite of s[0]) syncs plain→cell
-				// only when dirty (issue46725).
+				cloned, cloneStmts, err := fl.cloneValue(fl.useVar(rhsV), goTy)
+				if err != nil {
+					return nil, err
+				}
+				reseat := append(cloneStmts, fl.assignVar(v, cloned))
+				reseat = append(reseat, fl.maybeSetRootAfterAssign(obj, fl.useVar(v))...)
+				stmts = append(stmts, &ir.If{
+					Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{fl.useVar(v)}},
+					Then: &ir.Seq{Stmts: reseat},
+					Else: &ir.Seq{Stmts: append([]ir.Stmt{
+						fl.callValueCopy(copyName, fl.useVar(v), fl.useVar(rhsV)),
+					}, fl.maybeSetRootAfterAssign(obj, fl.useVar(v))...)},
+				})
 				fl.markPlainDirty(obj)
-				stmts = append(stmts, fl.maybeSetRootAfterAssign(obj, fl.useVar(v))...)
 				return stmts, nil
 			}
 		}

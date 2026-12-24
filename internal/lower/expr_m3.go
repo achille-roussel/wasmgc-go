@@ -608,14 +608,21 @@ func (fl *funcLower) selector(e *ast.SelectorExpr, want ir.Type) (ir.Expr, []ir.
 		xt := fl.typeOf(e.X)
 		// p.f on nil *struct (or *T with struct fields) must panic (issue23837).
 		if xt != nil && isPointer(xt) && isObjectPointer(xt) {
-			ptrTy, err := fl.mapType(xt)
-			if err != nil {
-				return nil, nil, err
+			obj := fl.exprObject(e.X)
+			skipNil := fl.maybeSkipNilCheck(obj)
+			if !ptrBaseIsLocalName(base) {
+				ptrTy, err := fl.mapType(xt)
+				if err != nil {
+					return nil, nil, err
+				}
+				pv := fl.newScratch("pf", ptrTy)
+				stmts = append(stmts, fl.assignVar(pv, base))
+				base = fl.useVar(pv)
 			}
-			pv := fl.newVar("pf", ptrTy)
-			stmts = append(stmts, fl.assignVar(pv, base))
-			stmts = append(stmts, fl.panicIfNilRef(fl.useVar(pv)))
-			base = fl.useVar(pv)
+			if !skipNil {
+				stmts = append(stmts, fl.panicIfNilRef(base))
+				fl.noteNilCheck(obj)
+			}
 			if p, ok := types.Unalias(xt).(*types.Pointer); ok {
 				xt = p.Elem()
 			}
@@ -710,47 +717,27 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 	}
 	// issue29504: bounds-check panics must report the '[' token's //line.
 	frameAtLbrack := fl.setFramePosAt(e.Lbrack)
+	skipBounds := fl.bceAllowsIndex(e.X, e.Index) ||
+		(xt != nil && (isArray(xt) || isPtrToArray(xt)) && constIndexInArray(fl, e.Index, xt))
 	panicIdx := func(lenEx ir.Expr) []ir.Stmt {
+		if skipBounds {
+			return nil
+		}
 		inject := func(stmts []ir.Stmt) []ir.Stmt {
 			if frameAtLbrack == nil || len(stmts) == 0 {
 				return stmts
 			}
-			// Prepend setFramePos into each Then of the top-level If(s).
 			out := make([]ir.Stmt, len(stmts))
-			for i, s := range stmts {
-				iff, ok := s.(*ir.If)
-				if !ok {
-					out[i] = s
-					continue
-				}
-				then, _ := iff.Then.(*ir.Seq)
-				if then == nil {
-					out[i] = s
-					continue
-				}
-				body := append([]ir.Stmt{frameAtLbrack}, then.Stmts...)
-				out[i] = &ir.If{Cond: iff.Cond, Then: &ir.Seq{Stmts: body}, Else: iff.Else}
+			copy(out, stmts)
+			if frameAtLbrack != nil {
+				out = append([]ir.Stmt{frameAtLbrack}, out...)
 			}
 			return out
 		}
 		if idxIsI64 {
 			return inject(fl.panicIfI64IndexOOB(idxI64, lenEx, idxUnsigned))
 		}
-		idx64 := &ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}
-		if idxUnsigned {
-			idx64 = &ir.Instr{Op: ir.OpI64ExtendI32U, Args: []ir.Expr{idx}}
-		}
-		fn := "runtime.panicIndex"
-		if idxUnsigned {
-			fn = "runtime.panicIndexU"
-		}
-		return inject([]ir.Stmt{&ir.If{
-			Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, lenEx}},
-			Then: &ir.Seq{Stmts: []ir.Stmt{
-				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: fn, Args: []ir.Expr{idx64, lenEx}}},
-				&ir.Unreachable{},
-			}},
-		}})
+		return inject(fl.callCheckIndex(idx, lenEx, idxUnsigned))
 	}
 	if isString(xt) {
 		// Recoverable panic instead of Wasm string/array OOB trap.
@@ -760,7 +747,10 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 		lenV := fl.newVar("slen", ir.TypeI32)
 		stmts = append(stmts, fl.assignVar(lenV, &ir.Instr{Op: ir.OpLen, Args: []ir.Expr{base}}))
 		stmts = append(stmts, panicIdx(fl.useVar(lenV))...)
-		return &ir.Instr{Op: ir.OpStringGet, Args: []ir.Expr{base, idx}}, stmts, nil
+		get := &ir.Instr{Op: ir.OpStringGet, Args: []ir.Expr{base, idx}}
+		// Package-level panicIdx (or BCE) owns the check; skip RuntimeOps re-check.
+		markInstrSkipBounds(get)
+		return get, stmts, nil
 	}
 	if isSlice(xt) {
 		st, err := fl.mapType(xt)
@@ -773,7 +763,9 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 		lenV := fl.newVar("slen", ir.TypeI32)
 		stmts = append(stmts, fl.assignVar(lenV, &ir.Instr{Op: ir.OpLen, Args: []ir.Expr{base}}))
 		stmts = append(stmts, panicIdx(fl.useVar(lenV))...)
-		return &ir.Instr{Op: ir.OpSliceGet, Args: []ir.Expr{base, idx}, Type: ty}, stmts, nil
+		get := &ir.Instr{Op: ir.OpSliceGet, Args: []ir.Expr{base, idx}, Type: ty}
+		markInstrSkipBounds(get)
+		return get, stmts, nil
 	}
 	if isArray(xt) || isPtrToArray(xt) {
 		// Value read: array.get (structs/refs included). Address-of uses OpAddr elsewhere.
@@ -827,9 +819,23 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 		lenV := fl.newVar("alen", ir.TypeI32)
 		stmts = append(stmts, fl.assignVar(lenV, &ir.Instr{Op: ir.OpArrayLen, Type: arrTy, Args: []ir.Expr{base}}))
 		stmts = append(stmts, panicIdx(fl.useVar(lenV))...)
-		return &ir.Instr{Op: op, Args: []ir.Expr{base, idx}, Type: at}, stmts, nil
+		get := &ir.Instr{Op: op, Args: []ir.Expr{base, idx}, Type: at}
+		markInstrSkipBounds(get)
+		return get, stmts, nil
 	}
 	return nil, nil, fl.errorf(e, "index of type %s not supported", xt)
+}
+
+// callCheckIndex emits call $go.checkIndex(idx, len) [or checkIndexU] then
+// unreachable on failure — shared outlined helper replacing inline ge_u+panic.
+func (fl *funcLower) callCheckIndex(idx, lenEx ir.Expr, unsigned bool) []ir.Stmt {
+	fn := "$go.checkIndex"
+	if unsigned {
+		fn = "$go.checkIndexU"
+	}
+	return []ir.Stmt{
+		&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: fn, Args: []ir.Expr{idx, lenEx}}},
+	}
 }
 
 // panicIfI64IndexOOB emits a recoverable panic when a wide index is negative or
@@ -901,8 +907,8 @@ func (fl *funcLower) callPanicBounds(code int, x, y ir.Expr, signed bool) []ir.S
 	}
 }
 
-// sliceBoundChecks emits gc-ordered panicBounds checks for s[lo:hi] / s[lo:hi:max].
-// useCap selects Acap vs Alen (slices use capacity; arrays/strings use length).
+// sliceBoundChecks emits a compact call to the shared $go.checkSlice /
+// $go.checkSlice3 helper (Round 7). Helpers preserve gc panic order/types.
 func (fl *funcLower) sliceBoundChecks(
 	lo64, hi64, max64 ir.Expr,
 	hasMax bool,
@@ -910,93 +916,31 @@ func (fl *funcLower) sliceBoundChecks(
 	boundI32 ir.Expr, // len or cap as i32
 	useCap bool,
 ) []ir.Stmt {
-	var out []ir.Stmt
-	bound64 := &ir.Instr{Op: ir.OpI64ExtendI32U, Args: []ir.Expr{boundI32}}
-	signedHi := !hiU
-	signedLo := !loU
-	signedMax := !maxU
-
-	hiNeg := func() ir.Expr {
-		return &ir.Instr{Op: ir.OpI64LtS, Args: []ir.Expr{hi64, fl.i64const(0)}}
+	flags := int64(0)
+	if useCap {
+		flags |= 1 // bit0: use cap codes (Acap) vs len (Alen)
 	}
-	loNeg := func() ir.Expr {
-		return &ir.Instr{Op: ir.OpI64LtS, Args: []ir.Expr{lo64, fl.i64const(0)}}
+	if !hiU {
+		flags |= 2 // bit1: hi signed
 	}
-	maxNeg := func() ir.Expr {
-		return &ir.Instr{Op: ir.OpI64LtS, Args: []ir.Expr{max64, fl.i64const(0)}}
+	if !loU {
+		flags |= 4 // bit2: lo signed
 	}
-	gtU := func(a, b ir.Expr) ir.Expr {
-		return &ir.Instr{Op: ir.OpI64GtU, Args: []ir.Expr{a, b}}
+	if !maxU {
+		flags |= 8 // bit3: max signed
 	}
-
 	if hasMax {
-		codeTop, codeMid := boundsSlice3Acap, boundsSlice3B
-		if !useCap {
-			codeTop = boundsSlice3Alen
-		}
-		// 1) max vs 0 / cap
-		if signedMax {
-			out = append(out, &ir.If{
-				Cond: maxNeg(),
-				Then: &ir.Seq{Stmts: fl.callPanicBounds(codeTop, max64, boundI32, true)},
-			})
-		}
-		out = append(out, &ir.If{
-			Cond: gtU(max64, bound64),
-			Then: &ir.Seq{Stmts: fl.callPanicBounds(codeTop, max64, boundI32, signedMax)},
-		})
-		// 2) hi vs 0 / max
-		if signedHi {
-			out = append(out, &ir.If{
-				Cond: hiNeg(),
-				Then: &ir.Seq{Stmts: fl.callPanicBounds(codeMid, hi64, fl.i32const(0), true)},
-			})
-		}
-		out = append(out, &ir.If{
-			Cond: gtU(hi64, max64),
-			Then: &ir.Seq{Stmts: fl.callPanicBounds(codeMid, hi64, &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{max64}}, signedHi)},
-		})
-		// 3) lo vs 0 / hi
-		if signedLo {
-			out = append(out, &ir.If{
-				Cond: loNeg(),
-				Then: &ir.Seq{Stmts: fl.callPanicBounds(boundsSlice3C, lo64, fl.i32const(0), true)},
-			})
-		}
-		out = append(out, &ir.If{
-			Cond: gtU(lo64, hi64),
-			Then: &ir.Seq{Stmts: fl.callPanicBounds(boundsSlice3C, lo64, &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{hi64}}, signedLo)},
-		})
-		return out
+		return []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
+			Op:   ir.OpCall,
+			Func: "$go.checkSlice3",
+			Args: []ir.Expr{lo64, hi64, max64, boundI32, fl.i32const(flags)},
+		}}}
 	}
-
-	codeHi := boundsSliceAcap
-	if !useCap {
-		codeHi = boundsSliceAlen
-	}
-	// 1) hi vs 0 / bound
-	if signedHi {
-		out = append(out, &ir.If{
-			Cond: hiNeg(),
-			Then: &ir.Seq{Stmts: fl.callPanicBounds(codeHi, hi64, boundI32, true)},
-		})
-	}
-	out = append(out, &ir.If{
-		Cond: gtU(hi64, bound64),
-		Then: &ir.Seq{Stmts: fl.callPanicBounds(codeHi, hi64, boundI32, signedHi)},
-	})
-	// 2) lo vs 0 / hi
-	if signedLo {
-		out = append(out, &ir.If{
-			Cond: loNeg(),
-			Then: &ir.Seq{Stmts: fl.callPanicBounds(boundsSliceB, lo64, fl.i32const(0), true)},
-		})
-	}
-	out = append(out, &ir.If{
-		Cond: gtU(lo64, hi64),
-		Then: &ir.Seq{Stmts: fl.callPanicBounds(boundsSliceB, lo64, &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{hi64}}, signedLo)},
-	})
-	return out
+	return []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
+		Op:   ir.OpCall,
+		Func: "$go.checkSlice",
+		Args: []ir.Expr{lo64, hi64, boundI32, fl.i32const(flags)},
+	}}}
 }
 
 func (fl *funcLower) sliceExpr(e *ast.SliceExpr, want ir.Type) (ir.Expr, []ir.Stmt, error) {

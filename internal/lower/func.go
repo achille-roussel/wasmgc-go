@@ -53,6 +53,27 @@ type funcLower struct {
 	// allocate a dead object in every function that copies a value.
 	scratch map[*ir.Var]bool
 
+	// daBody is the function body AST for definite-assignment analysis of
+	// value-struct locals (Round 7 prologue skip).
+	daBody *ast.BlockStmt
+
+	// nonNullVars tracks pointer locals proven non-null in the current
+	// straight-line region (fresh alloc, dominated nil-check / deref).
+	// Cleared conservatively on assignment, address-take, or control joins.
+	nonNullVars map[types.Object]bool
+
+	// proofAddrTaken are locals whose address is taken anywhere in the
+	// function (&p / &p.f). Non-null proofs and BCE refuse these.
+	proofAddrTaken map[types.Object]bool
+
+	// nonNullBranchBase is the non-null set at entry to a switch/select; each
+	// case restores it before lowering so proofs do not leak case-to-case.
+	nonNullBranchBase map[types.Object]bool
+
+	// bceLoops is the stack of active bounds-check-elimination contexts
+	// (range / C-style for) for s[i] elision inside the loop body.
+	bceLoops []bceLoop
+
 	tempSeq int
 	varSeq  int
 	labSeq  int

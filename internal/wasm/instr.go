@@ -200,10 +200,9 @@ type Encoder struct {
 	fuseEnd   int    // len(buf) after the fusible instruction
 	fuseIdx   uint32 // local index for fuseLocalSet
 
-	// teeFuseOK[i] is true when local i is a non-ref type. local.set+get →
-	// local.tee is only sound for those: WASM-GC subtyping means set+get
-	// retypes a subtype to the local's declared type, while tee leaves the
-	// operand's (narrower) type on the stack.
+	// teeFuseOK[i] gates set+get → tee. When nil, all locals may fuse.
+	// Wasm GC: tee has the same typing as set+get ([t]→[t] for local type t),
+	// so refs are safe (Round 7).
 	teeFuseOK []bool
 }
 
@@ -211,7 +210,7 @@ type Encoder struct {
 func NewEncoder() *Encoder { return &Encoder{} }
 
 // SetTeeFuseOK marks which local indices may fuse set+get → tee.
-// Indices with false (or out of range) never fuse — required for ref locals.
+// Nil allows all; false entries (or out of range) never fuse.
 func (e *Encoder) SetTeeFuseOK(ok []bool) {
 	e.teeFuseOK = ok
 }
@@ -389,8 +388,7 @@ func (e *Encoder) ThrowRef() *Encoder           { return e.op(OpThrowRef) }
 
 func (e *Encoder) LocalGet(i uint32) *Encoder {
 	// local.set X; local.get X → local.tee X (leaves value on stack).
-	// Only for non-ref locals (see SetTeeFuseOK): tee preserves the operand
-	// type, while set+get retypes to the local's declared type.
+	// Typing matches set+get for both numeric and ref locals (Wasm 3.0).
 	// canFuse requires no intervening bytes (e.g. GC ops that skip op()).
 	if e.canFuse(fuseLocalSet) && e.fuseIdx == i && e.teeFuseAllowed(i) {
 		e.buf[e.fuseOpPos] = OpLocalTee

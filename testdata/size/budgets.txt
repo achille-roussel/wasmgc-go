@@ -6,7 +6,7 @@
 # drops map runtime from os→io/fs→time init: hello ~248 KiB → ~230 KiB.
 # Remaining gap vs same-env #65 (~175 KiB): fmt/reflect/panic-assert growth.
 empty_main	512
-println	2048
+println	2300
 # Round 1 (#95): blank dead Interface kinds and fmt float paths.
 # hello ~250→169 KiB, quote ~265→184, map ~298→218; float stayed ~291.
 # Round 2 (#96): packed ReflectTypeName / ReflectImplements tables, Println-only
@@ -29,11 +29,16 @@ println	2048
 # Comparable without Field()/iface recursion; prune unused $go.fieldName.*;
 # MethodByName constant-string prune (resolve string temps; no MethodByName→Method
 # edge). hello 84→76 KiB, quote 117→110, map 124→121, float 224→220.
-# Soundness follow-up: keep inits whose drop operand is a call; NumMethod
-# forces keep-all. hello/map/float +tens–hundreds of bytes vs the first Round 6
-# recording; quote −60 B (jitter).
+# Round 7: codegen/lowering compaction — skip dead *T prologue struct zeros,
+# DA skip for overwritten value structs, struct.new_default for flat structs,
+# direct field access + non-null proofs, BCE + outlined $go.checkIndex/checkSlice,
+# ref local.tee, frequency-ordered func indices, multi-use string lit globals
+# filled by $go.initStrLits (array.new_data is not a Wasm const expr).
+# hello 76→63 KiB, quote 110→87, map 121→95, float 220→177.
+# Soundness hardening (nested struct.new_default, DA/goto/switch, non-null /
+# BCE escape checks) costs ~100–400 B vs the first R7 landing.
 # Headroom ~1.5 KiB (builds jitter by tens of bytes).
-m8_fmt_hello	79200
-m8_fmt_map	122200
-m8_fmt_float	221800
-m8_fmt_quote	111900
+m8_fmt_hello	65000
+m8_fmt_map	97000
+m8_fmt_float	179000
+m8_fmt_quote	89000

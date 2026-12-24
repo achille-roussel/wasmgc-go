@@ -34,18 +34,33 @@ func TestLocalSetGetDifferentNoFuse(t *testing.T) {
 	}
 }
 
-func TestLocalSetGetRefNoFuse(t *testing.T) {
-	// Ref locals must not fuse: set+get retypes via the local's declared type.
+func TestLocalSetGetRefFusesToTee(t *testing.T) {
+	// Round 7: ref locals fuse — tee typing matches set+get.
+	e := NewEncoder()
+	e.SetTeeFuseOK([]bool{true, true, true, true})
+	e.LocalGet(0)
+	e.LocalSet(3)
+	e.LocalGet(3)
+	got := e.Bytes()
+	want := NewEncoder()
+	want.LocalGet(0)
+	want.LocalTee(3)
+	if !bytes.Equal(got, want.Bytes()) {
+		t.Fatalf("ref set+get→tee\ngot  %x\nwant %x", got, want.Bytes())
+	}
+}
+
+func TestLocalSetGetRefMaskedNoFuse(t *testing.T) {
 	e := NewEncoder()
 	ok := make([]bool, 4)
-	ok[3] = false // ref local
+	ok[3] = false
 	e.SetTeeFuseOK(ok)
 	e.LocalGet(0)
 	e.LocalSet(3)
 	e.LocalGet(3)
 	got := e.Bytes()
 	if bytes.Contains(got, []byte{OpLocalTee}) {
-		t.Fatalf("ref local must not fuse set+get→tee: %x", got)
+		t.Fatalf("masked-off local must not fuse: %x", got)
 	}
 }
 

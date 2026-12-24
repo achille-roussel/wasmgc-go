@@ -495,6 +495,8 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		return err
 	}
 	// Skip preinstallAddrTakenCells — see pkg.go.
+	// DA body + proofAddrTaken before lowering (see pkg.go).
+	child.setDABody(lit.Body)
 	body, err := child.stmtBlock(lit.Body)
 	if err != nil {
 		return err
@@ -539,33 +541,10 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 	// Skip capture-bound locals — they were already loaded from the clos
 	// fields above; re-zeroing would wipe by-value captures (e.g. range
 	// iteration structs closed over by func literals).
-	for _, v := range append(child.namedResults, child.extraLocals...) {
-		if captureBound[v] {
-			continue
-		}
-		if r, ok := v.Typ.(*ir.Ref); ok && strings.HasPrefix(r.Named, "$go.cell.") {
-			continue
-		}
-		if goTy := child.goTypeOfLocal(v); goTy != nil {
-			if z, ok := child.goZeroValue(goTy, v.Typ); ok {
-				preamble = append(preamble, child.assignVar(v, z))
-			} else if needsZeroInit(v.Typ) {
-				z, err := child.zeroValue(v.Typ)
-				if err != nil {
-					return err
-				}
-				preamble = append(preamble, child.assignVar(v, z))
-			}
-			continue
-		}
-		if !needsZeroInit(v.Typ) && !isNamedStructRef(v.Typ) {
-			continue
-		}
-		z, err := child.zeroValue(v.Typ)
-		if err != nil {
-			return err
-		}
-		preamble = append(preamble, child.assignVar(v, z))
+	var zerr error
+	preamble, zerr = child.appendLocalZeroInits(preamble, append(child.namedResults, child.extraLocals...), captureBound)
+	if zerr != nil {
+		return zerr
 	}
 	// Address-taken locals spill into cells (see addrOf); allocate them here.
 	for _, ci := range child.cellInits {
@@ -1692,6 +1671,7 @@ func (fl *funcLower) markAssigned(obj types.Object) {
 		fl.pkg.meta.cellVars = map[types.Object]bool{}
 	}
 	fl.pkg.meta.cellVars[obj] = true
+	fl.noteAssignObj(obj)
 }
 
 // markRangeIterVar records a for/range key or value for Go 1.22 per-iteration

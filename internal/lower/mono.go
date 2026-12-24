@@ -136,6 +136,9 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 	}
 	// Skip preinstallAddrTakenCells — see pkg.go.
 
+	// DA body + proofAddrTaken before lowering (see pkg.go).
+	fl.setDABody(fd.Body)
+
 	body, err := fl.stmtBlock(fd.Body)
 	if err != nil {
 		return nil, err
@@ -202,30 +205,9 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 	for _, v := range fl.extraLocals {
 		preamble = append(preamble, &ir.VarDef{Var: v})
 	}
-	for _, v := range append(fl.namedResults, fl.extraLocals...) {
-		if r, ok := v.Typ.(*ir.Ref); ok && len(r.Named) >= 9 && r.Named[:9] == "$go.cell." {
-			continue
-		}
-		if goTy := fl.goTypeOfLocal(v); goTy != nil {
-			if z, ok := fl.goZeroValue(goTy, v.Typ); ok {
-				preamble = append(preamble, fl.assignVar(v, z))
-			} else if needsZeroInit(v.Typ) {
-				z, err := fl.zeroValue(v.Typ)
-				if err != nil {
-					return nil, err
-				}
-				preamble = append(preamble, fl.assignVar(v, z))
-			}
-			continue
-		}
-		if !needsZeroInit(v.Typ) && !isNamedStructRef(v.Typ) {
-			continue
-		}
-		z, err := fl.zeroValue(v.Typ)
-		if err != nil {
-			return nil, err
-		}
-		preamble = append(preamble, fl.assignVar(v, z))
+	preamble, err = fl.appendLocalZeroInits(preamble, append(fl.namedResults, fl.extraLocals...), nil)
+	if err != nil {
+		return nil, err
 	}
 	for _, ci := range fl.cellInits {
 		preamble = append(preamble, fl.assignVar(ci.cell, &ir.Instr{

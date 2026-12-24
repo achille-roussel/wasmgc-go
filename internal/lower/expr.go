@@ -472,11 +472,15 @@ func (fl *funcLower) shortCircuit(e *ast.BinaryExpr) (ir.Expr, []ir.Stmt, error)
 	out = append(out, fl.assignVar(leftV, left))
 	leftRef := fl.useVar(leftV)
 
+	// RHS is conditional — proofs from evaluating it must not escape.
+	preNN := fl.snapshotNonNull()
 	rightSeq := &ir.Seq{}
 	right, rstmts, err := fl.boolExpr(e.Y)
 	if err != nil {
 		return nil, nil, err
 	}
+	rightSnap := fl.snapshotNonNull()
+	fl.restoreNonNull(preNN)
 	rightSeq.Stmts = append(rightSeq.Stmts, rstmts...)
 	rightSeq.Stmts = append(rightSeq.Stmts, fl.assignVar(res, right))
 
@@ -489,6 +493,8 @@ func (fl *funcLower) shortCircuit(e *ast.BinaryExpr) (ir.Expr, []ir.Stmt, error)
 		// if left { res = left(=true) } else { res = right }
 		out = append(out, &ir.If{Cond: leftRef, Then: leftSeq, Else: rightSeq})
 	}
+	// Join: proofs that hold whether or not RHS ran.
+	fl.intersectNonNull(preNN, rightSnap)
 	return fl.useVar(res), out, nil
 }
 
@@ -3934,18 +3940,29 @@ func (fl *funcLower) methodRecv(x ast.Expr, recvType types.Type, want ir.Type) (
 		if err != nil {
 			return nil, nil, err
 		}
-		ptrT := fl.newTemp(ptrIR)
-		stmts = append(stmts, fl.assignTemp(ptrT, ex))
-		stmts = append(stmts, fl.panicIfNilRef(fl.useTemp(ptrT)))
+		obj := fl.exprObject(x)
+		skipNil := fl.maybeSkipNilCheck(obj)
+		var ptrEx ir.Expr
+		if ptrBaseIsLocalName(ex) {
+			ptrEx = ex
+		} else {
+			ptrT := fl.newTemp(ptrIR)
+			stmts = append(stmts, fl.assignTemp(ptrT, ex))
+			ptrEx = fl.useTemp(ptrT)
+		}
+		if !skipNil {
+			stmts = append(stmts, fl.panicIfNilRef(ptrEx))
+			fl.noteNilCheck(obj)
+		}
 		// *NamedStruct / *[N]T share the object ref with T — no OpDeref.
 		if isObjectPointer(xt) {
 			if want != nil {
-				return &ir.Instr{Op: ir.OpRefCast, Type: want, Args: []ir.Expr{fl.useTemp(ptrT)}}, stmts, nil
+				return &ir.Instr{Op: ir.OpRefCast, Type: want, Args: []ir.Expr{ptrEx}}, stmts, nil
 			}
-			return fl.useTemp(ptrT), stmts, nil
+			return ptrEx, stmts, nil
 		}
 		t := fl.newTemp(want)
-		stmts = append(stmts, fl.assignTemp(t, &ir.Instr{Op: ir.OpDeref, Args: []ir.Expr{fl.useTemp(ptrT)}, Type: want}))
+		stmts = append(stmts, fl.assignTemp(t, &ir.Instr{Op: ir.OpDeref, Args: []ir.Expr{ptrEx}, Type: want}))
 		return fl.useTemp(t), stmts, nil
 	}
 	return fl.expr(x, want)
