@@ -2977,6 +2977,10 @@ func mapTypeApprox(t types.Type) (ir.Type, error) {
 		return &ir.Ref{Null: true, Named: "$go.iface"}, nil
 	case *types.Pointer:
 		elem := types.Unalias(t.Elem())
+		if isJSValueType(elem) {
+			// *js.Value is not meaningful for externref; same shape as Value.
+			return ir.TypeExtern, nil
+		}
 		if n, ok := elem.(*types.Named); ok {
 			switch u := n.Underlying().(type) {
 			case *types.Struct:
@@ -2999,6 +3003,10 @@ func mapTypeApprox(t types.Type) (ir.Type, error) {
 	case *types.Struct:
 		return &ir.Ref{Null: true, Named: anonStructWasmName(t)}, nil
 	case *types.Named:
+		if isJSValueType(t) {
+			// syscall/js.Value is externref (docs/design/07), not an empty struct.
+			return ir.TypeExtern, nil
+		}
 		switch u := t.Underlying().(type) {
 		case *types.Struct:
 			return &ir.Ref{Null: true, Named: structName(t)}, nil

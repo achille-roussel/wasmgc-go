@@ -1067,11 +1067,7 @@ func (g *gen) emitSetFieldFunc(tr *typeRec, st *types.Struct, wasmName string) s
 			} else if fname == "_" {
 				fname = fmt.Sprintf("_%d", fi)
 			}
-			// js.Value is externref, which is not in the anyref hierarchy.
-			// getField already returns a null data word for that slot; Set is a no-op.
-			if isJSValueType(f.Type()) {
-				then = nop
-			} else if boxName, ptrIR, ok := scalarPtrStoreShape(f.Type(), fieldIR); ok {
+			if boxName, ptrIR, ok := scalarPtrStoreShape(f.Type(), fieldIR); ok {
 				// *scalar fields store $go.ptr.*; reflect.New returns $go.box.*.
 				// Normalize box|fat-ptr|null before struct.set (json EncodePointerString,
 				// string-option Pointer*, RefUnmarshal *Ref).
@@ -1121,10 +1117,10 @@ func (g *gen) boxFieldToAny(ft types.Type, val ir.Expr) ir.Expr {
 		return &ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{ex}}
 	}
 	ft = types.Unalias(ft)
-	// js.Value is externref; it cannot be cast to anyref. Reflect Field(i)
-	// on a Func.Value slot returns a null data word (enough for NumField).
+	// js.Value is externref; box it so Field(i) / Index can round-trip.
 	if isJSValueType(ft) {
-		return &ir.Instr{Op: ir.OpRefNull, Type: anyT}
+		g.ensureBoxExtern()
+		return asAny(&ir.Instr{Op: ir.OpStructNew, Type: &ir.Ref{Named: "$go.box.extern"}, Args: []ir.Expr{val}})
 	}
 	switch u := ft.Underlying().(type) {
 	case *types.Basic:
@@ -1213,9 +1209,12 @@ func (g *gen) unboxAnyToField(ft types.Type, val ir.Expr, fieldIR ir.Type) ir.Ex
 	if ft != nil {
 		ft = types.Unalias(ft)
 	}
-	// js.Value is externref; anyref cannot be cast to it.
-	if isJSValueType(ft) {
-		return &ir.Instr{Op: ir.OpRefNull, Type: ir.TypeExtern}
+	// js.Value is externref; unbox from $go.box.extern rather than casting anyref.
+	if isJSValueType(ft) || fieldIR == ir.TypeExtern {
+		g.ensureBoxExtern()
+		box := &ir.Ref{Named: "$go.box.extern"}
+		cast := &ir.Instr{Op: ir.OpRefCast, Type: box, Args: []ir.Expr{val}}
+		return &ir.Instr{Op: ir.OpStructGet, Type: box, Field: "v", Args: []ir.Expr{cast}}
 	}
 	if ft != nil {
 		switch u := ft.Underlying().(type) {
@@ -2266,6 +2265,9 @@ func arrayNameFor(elemIR ir.Type) string {
 			return "$go.bytes"
 		}
 		return "$go.array." + t.Kind.String()
+	case *ir.Extern:
+		// Match lower.arrayTypeName(extern) → $go.array.extern.
+		return "$go.array.extern"
 	case *ir.Ref:
 		if t.Named != "" {
 			// Match lower.arrayTypeName: strip leading $, keep dots
