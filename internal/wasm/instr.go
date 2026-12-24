@@ -188,8 +188,12 @@ type Encoder struct {
 	buf []byte
 
 	// Emit-time fusion: last local.set / i32.const 0 / i64.const 0.
+	// fuseEnd is len(buf) right after that instruction (including operands).
+	// Fusion is only allowed when len(buf) == fuseEnd, so any intervening
+	// bytes (GC ops, memory ops, etc.) make fusion impossible.
 	fuseKind  int
 	fuseOpPos int    // byte offset of the fused opcode in buf
+	fuseEnd   int    // len(buf) after the fusible instruction
 	fuseIdx   uint32 // local index for fuseLocalSet
 
 	// teeFuseOK[i] is true when local i is a non-ref type. local.set+get →
@@ -214,11 +218,26 @@ func (e *Encoder) Bytes() []byte { return e.buf }
 // Reset clears the buffer (keeps teeFuseOK).
 func (e *Encoder) Reset() {
 	e.buf = e.buf[:0]
+	e.clearFuse()
+}
+
+func (e *Encoder) clearFuse() {
 	e.fuseKind = fuseNone
 }
 
+func (e *Encoder) markFuse(kind int, opPos int) {
+	e.fuseKind = kind
+	e.fuseOpPos = opPos
+	e.fuseEnd = len(e.buf)
+}
+
+// canFuse reports whether kind is pending and no bytes were appended since.
+func (e *Encoder) canFuse(kind int) bool {
+	return e.fuseKind == kind && len(e.buf) == e.fuseEnd
+}
+
 func (e *Encoder) op(b byte) *Encoder {
-	e.fuseKind = fuseNone
+	e.clearFuse()
 	e.buf = append(e.buf, b)
 	return e
 }
@@ -253,6 +272,9 @@ func (e *Encoder) heap(ht HeapType) *Encoder {
 }
 
 func (e *Encoder) gc(sub uint32) *Encoder {
+	// GC opcodes bypass op(); must clear pending fuse so set/const0 cannot
+	// fuse across struct.*/array.*/ref.* (would truncate intervening bytes).
+	e.clearFuse()
 	e.buf = append(e.buf, OpGCPrefix)
 	e.buf = AppendU32(e.buf, sub)
 	return e
@@ -365,9 +387,10 @@ func (e *Encoder) LocalGet(i uint32) *Encoder {
 	// local.set X; local.get X → local.tee X (leaves value on stack).
 	// Only for non-ref locals (see SetTeeFuseOK): tee preserves the operand
 	// type, while set+get retypes to the local's declared type.
-	if e.fuseKind == fuseLocalSet && e.fuseIdx == i && e.teeFuseAllowed(i) {
+	// canFuse requires no intervening bytes (e.g. GC ops that skip op()).
+	if e.canFuse(fuseLocalSet) && e.fuseIdx == i && e.teeFuseAllowed(i) {
 		e.buf[e.fuseOpPos] = OpLocalTee
-		e.fuseKind = fuseNone
+		e.clearFuse()
 		return e
 	}
 	return e.op(OpLocalGet).u32(i)
@@ -384,8 +407,7 @@ func (e *Encoder) teeFuseAllowed(i uint32) bool {
 func (e *Encoder) LocalSet(i uint32) *Encoder {
 	pos := len(e.buf)
 	e.op(OpLocalSet).u32(i)
-	e.fuseKind = fuseLocalSet
-	e.fuseOpPos = pos
+	e.markFuse(fuseLocalSet, pos)
 	e.fuseIdx = i
 	return e
 }
@@ -400,10 +422,11 @@ func (e *Encoder) GlobalSet(i uint32) *Encoder { return e.op(OpGlobalSet).u32(i)
 // that requires i32.
 func (e *Encoder) ElideI32Const0Ne() {
 	buf := e.buf
-	// i32.const 0 = 0x41 0x00; i32.ne = 0x47
+	// i32.const 0 = 0x41 0x00; i32.ne = 0x47 — only when those are the last
+	// three bytes (no intervening ops between const and ne).
 	if n := len(buf); n >= 3 && buf[n-3] == OpI32Const && buf[n-2] == 0x00 && buf[n-1] == OpI32Ne {
 		e.buf = buf[:n-3]
-		e.fuseKind = fuseNone
+		e.clearFuse()
 	}
 }
 
@@ -429,6 +452,7 @@ func (e *Encoder) MemorySize() *Encoder { return e.op(OpMemorySize).op(0x00) }
 func (e *Encoder) MemoryGrow() *Encoder { return e.op(OpMemoryGrow).op(0x00) }
 
 func (e *Encoder) MemoryCopy() *Encoder {
+	e.clearFuse() // bypasses op(); must not leave a pending fuse
 	e.buf = append(e.buf, OpFCPrefix)
 	e.u32(0x0A)
 	e.buf = append(e.buf, 0x00, 0x00) // dst mem, src mem
@@ -436,6 +460,7 @@ func (e *Encoder) MemoryCopy() *Encoder {
 }
 
 func (e *Encoder) MemoryFill() *Encoder {
+	e.clearFuse()
 	e.buf = append(e.buf, OpFCPrefix)
 	e.u32(0x0B)
 	e.buf = append(e.buf, 0x00)
@@ -443,6 +468,7 @@ func (e *Encoder) MemoryFill() *Encoder {
 }
 
 func (e *Encoder) DataDrop(dataIdx uint32) *Encoder {
+	e.clearFuse()
 	e.buf = append(e.buf, OpFCPrefix)
 	e.u32(0x09)
 	return e.u32(dataIdx)
@@ -454,8 +480,7 @@ func (e *Encoder) I32Const(v int32) *Encoder {
 	pos := len(e.buf)
 	e.op(OpI32Const).i32(v)
 	if v == 0 {
-		e.fuseKind = fuseI32Const0
-		e.fuseOpPos = pos
+		e.markFuse(fuseI32Const0, pos)
 	}
 	return e
 }
@@ -464,8 +489,7 @@ func (e *Encoder) I64Const(v int64) *Encoder {
 	pos := len(e.buf)
 	e.op(OpI64Const).i64(v)
 	if v == 0 {
-		e.fuseKind = fuseI64Const0
-		e.fuseOpPos = pos
+		e.markFuse(fuseI64Const0, pos)
 	}
 	return e
 }
@@ -489,10 +513,10 @@ func (e *Encoder) F64Const(v float64) *Encoder {
 func (e *Encoder) I32Eqz() *Encoder { return e.op(OpI32Eqz) }
 
 func (e *Encoder) I32Eq() *Encoder {
-	// i32.const 0; i32.eq → i32.eqz
-	if e.fuseKind == fuseI32Const0 {
+	// i32.const 0; i32.eq → i32.eqz (only when const is the last instruction)
+	if e.canFuse(fuseI32Const0) {
 		e.buf = e.buf[:e.fuseOpPos]
-		e.fuseKind = fuseNone
+		e.clearFuse()
 		return e.op(OpI32Eqz)
 	}
 	return e.op(OpI32Eq)
@@ -523,10 +547,10 @@ func (e *Encoder) I32ShrU() *Encoder { return e.op(OpI32ShrU) }
 func (e *Encoder) I64Eqz() *Encoder { return e.op(OpI64Eqz) }
 
 func (e *Encoder) I64Eq() *Encoder {
-	// i64.const 0; i64.eq → i64.eqz
-	if e.fuseKind == fuseI64Const0 {
+	// i64.const 0; i64.eq → i64.eqz (only when const is the last instruction)
+	if e.canFuse(fuseI64Const0) {
 		e.buf = e.buf[:e.fuseOpPos]
-		e.fuseKind = fuseNone
+		e.clearFuse()
 		return e.op(OpI64Eqz)
 	}
 	return e.op(OpI64Eq)

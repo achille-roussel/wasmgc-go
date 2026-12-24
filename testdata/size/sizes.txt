@@ -2,7 +2,7 @@
 # more than ±4096 B (TestSizeCorpus slack). Budgets are the hard CI ceilings.
 empty_main	371
 println	1325
-m8_fmt_hello	84143
-m8_fmt_map	124476
-m8_fmt_float	224296
-m8_fmt_quote	116810
+m8_fmt_hello	84079
+m8_fmt_map	124467
+m8_fmt_float	224308
+m8_fmt_quote	116723

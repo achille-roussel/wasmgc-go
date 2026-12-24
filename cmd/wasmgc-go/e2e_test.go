@@ -897,6 +897,16 @@ func TestM8FmtLongFieldNameE2E(t *testing.T) {
 	runM8Host(t, "fmt_long_field_name")
 }
 
+// TestFuseConst0ArrayE2E: 0 == s.arr[0] / 0 != … / len/cap must not fuse
+// i32.const 0 with i32.eq across struct.get/array.get (Round 5 peephole bug).
+func TestFuseConst0ArrayE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	want := "true\nfalse\ntrue\nfalse\nfalse\ntrue\nfalse\ntrue\nif-eq\nif-ne\n"
+	runM8(t, "fuse_const0_array", want, 0)
+}
+
 // copyTestdataDir copies testdata/<name> into dst, including subpackages.
 func copyTestdataDir(t *testing.T, name, dst string) {
 	t.Helper()

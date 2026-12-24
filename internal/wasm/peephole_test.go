@@ -107,3 +107,59 @@ func TestKeepI64Const0NeBeforeIf(t *testing.T) {
 		t.Fatalf("i64.const0+ne must not be elided: %x", got)
 	}
 }
+
+func TestI32Const0EqAcrossArrayGetNoFuse(t *testing.T) {
+	// Regression: i32.const 0 (array index) then array.get then i32.eq must
+	// NOT fuse to i32.eqz — that truncated array.get and left a ref for eqz.
+	e := NewEncoder()
+	e.I32Const(0)       // left of ==
+	e.LocalGet(0)       // array ref
+	e.I32Const(0)       // index — would previously stay pending across GC
+	e.ArrayGet(8)       // must clear / invalidate fuse
+	e.I32Eq()
+	got := e.Bytes()
+	if bytes.Contains(got, []byte{OpI32Eqz}) {
+		t.Fatalf("const0+eq must not fuse across array.get: %x", got)
+	}
+	if !bytes.Contains(got, []byte{OpI32Eq}) {
+		t.Fatalf("expected plain i32.eq, got %x", got)
+	}
+}
+
+func TestI32Const0EqAcrossStructGetNoFuse(t *testing.T) {
+	e := NewEncoder()
+	e.I32Const(0)
+	e.LocalGet(0)
+	e.StructGet(3, 0)
+	e.I32Eq()
+	got := e.Bytes()
+	if bytes.Contains(got, []byte{OpI32Eqz}) {
+		t.Fatalf("const0+eq must not fuse across struct.get: %x", got)
+	}
+}
+
+func TestLocalSetGetAcrossArrayGetNoTee(t *testing.T) {
+	e := NewEncoder()
+	e.SetTeeFuseOK([]bool{true, true, true, true})
+	e.I32Const(1)
+	e.LocalSet(3)
+	e.ArrayGet(8) // intervening GC op
+	e.LocalGet(3)
+	got := e.Bytes()
+	if bytes.Contains(got, []byte{OpLocalTee}) {
+		t.Fatalf("set+get must not fuse to tee across array.get: %x", got)
+	}
+}
+
+func TestLocalSetGetAcrossStructGetNoTee(t *testing.T) {
+	e := NewEncoder()
+	e.SetTeeFuseOK([]bool{true, true, true, true})
+	e.I32Const(1)
+	e.LocalSet(3)
+	e.StructGet(3, 0)
+	e.LocalGet(3)
+	got := e.Bytes()
+	if bytes.Contains(got, []byte{OpLocalTee}) {
+		t.Fatalf("set+get must not fuse to tee across struct.get: %x", got)
+	}
+}
