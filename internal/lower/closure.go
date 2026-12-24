@@ -495,6 +495,8 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		return err
 	}
 	// Skip preinstallAddrTakenCells — see pkg.go.
+	// DA body + proofAddrTaken before lowering (see pkg.go).
+	child.setDABody(lit.Body)
 	body, err := child.stmtBlock(lit.Body)
 	if err != nil {
 		return err

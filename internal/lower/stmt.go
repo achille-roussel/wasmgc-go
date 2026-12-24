@@ -183,6 +183,13 @@ func (fl *funcLower) stmtBlockForwardGoto(b *ast.BlockStmt) (ir.Region, error) {
 }
 
 func (fl *funcLower) lowerGotoSegBody(sg gotoSeg) ([]ir.Stmt, error) {
+	// goto may jump here from an arbitrary predecessor — drop non-null proofs.
+	// labeledStmt is only used for for/range/switch labels below; plain L:
+	// stmts go through fl.stmt and would otherwise inherit proofs from the
+	// fall-through predecessor (and miss proofs cleared at the goto source).
+	if sg.label != "" {
+		fl.clearNonNullProofs()
+	}
 	var body []ir.Stmt
 	for j, s := range sg.stmts {
 		if j == 0 && sg.label != "" {
@@ -237,6 +244,8 @@ func (fl *funcLower) stmtBlockGotoForward(segs []gotoSeg) (ir.Region, error) {
 		}
 		stmts = append(stmts, body...)
 	}
+	// After the whole goto CFG, proofs from any segment must not escape.
+	fl.clearNonNullProofs()
 	return &ir.Seq{Stmts: stmts}, nil
 }
 
@@ -282,6 +291,7 @@ func (fl *funcLower) stmtBlockGotoDispatch(segs []gotoSeg) (ir.Region, error) {
 		irArms[i] = &ir.Seq{Stmts: body}
 	}
 
+	fl.clearNonNullProofs()
 	return &ir.Seq{Stmts: []ir.Stmt{
 		fl.assignVar(state, fl.i32const(0)),
 		&ir.Dispatch{Name: loopName, State: state, Arms: irArms},
@@ -2453,14 +2463,15 @@ func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) 
 		fl.scanBCEMutations(s.Body, sliceObj, indexObj)
 		defer fl.popBCE()
 	}
-	preNN := fl.snapshotNonNull()
 	fl.clearNonNullProofs() // loop body must not inherit pre-loop proofs
 	inner, err := fl.stmtBlock(s.Body)
 	if err != nil {
 		return nil, err
 	}
-	// After the loop: only proofs that held before entry and survived the body.
-	fl.intersectNonNull(preNN, fl.snapshotNonNull())
+	// Early break can exit with a different non-null set than the fall-through
+	// path through the rest of the body (e.g. p=nil; break then later _=p.x
+	// re-proves p). Drop all proofs after the loop.
+	fl.clearNonNullProofs()
 	bodySeq.Stmts = append(bodySeq.Stmts, &ir.Block{Name: contL, Body: inner})
 
 	if s.Post != nil {
@@ -2956,10 +2967,9 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 		fl.scanBCEMutations(s.Body, sliceObj, keyObj)
 		defer fl.popBCE()
 	}
-	preNN := fl.snapshotNonNull()
 	fl.clearNonNullProofs() // loop join: drop straight-line nil proofs
 	inner, err := fl.stmtBlock(s.Body)
-	fl.intersectNonNull(preNN, fl.snapshotNonNull())
+	fl.clearNonNullProofs() // break may exit with a different non-null set
 	if err != nil {
 		return nil, err
 	}
@@ -3131,7 +3141,9 @@ func (fl *funcLower) rangeStringStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stm
 	}
 
 	fl.markForBodyIterVars(s.Body)
+	fl.clearNonNullProofs()
 	inner, err := fl.stmtBlock(s.Body)
+	fl.clearNonNullProofs()
 	if err != nil {
 		return nil, err
 	}
@@ -3335,7 +3347,9 @@ func (fl *funcLower) rangeIntStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 		Cond:  &ir.Instr{Op: geOp, Args: []ir.Expr{fl.useVar(i), fl.useVar(nV)}},
 	})
 	fl.markForBodyIterVars(s.Body)
+	fl.clearNonNullProofs()
 	inner, err := fl.stmtBlock(s.Body)
+	fl.clearNonNullProofs()
 	if err != nil {
 		return nil, err
 	}
@@ -3447,7 +3461,9 @@ func (fl *funcLower) rangeChanStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt,
 		bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(valVar, fl.useTemp(vt)))
 	}
 	fl.markForBodyIterVars(s.Body)
+	fl.clearNonNullProofs()
 	inner, err := fl.stmtBlock(s.Body)
+	fl.clearNonNullProofs()
 	if err != nil {
 		return nil, err
 	}

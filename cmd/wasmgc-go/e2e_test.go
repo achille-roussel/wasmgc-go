@@ -940,7 +940,7 @@ func TestRound7SoundnessE2E(t *testing.T) {
 	want := "7\n0\n0\n0\n2\n" +
 		"caught-if\ncaught-if-assign\ncaught-and\ncaught-addr\ncaught-closure\ncaught-global\n" +
 		"caught-bce-closure\ncaught-bce-global\ncaught-bce-addr\ncaught-bce-len\ncaught-bce-inner\n" +
-		"caught-slice3\n"
+		"caught-slice3\ncaught-goto\ncaught-for-break\ncaught-range-break\n"
 	runM8(t, "round7_soundness", want, 0)
 }
 

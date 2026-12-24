@@ -222,6 +222,62 @@ func checkSlice3Defer() {
 	_ = s[1:2:10]
 }
 
+// goto into a label must not inherit a non-null proof from the fall-through path.
+func fGoto(skip bool) {
+	defer func() {
+		if recover() == nil {
+			panic("want nil panic")
+		}
+		println("caught-goto")
+	}()
+	var p *Box
+	if skip {
+		goto L
+	}
+	_ = p.N
+L:
+	_ = p.N
+}
+
+// break after p=nil must not let a later loop-body deref re-prove p for after-loop use.
+func forBreakNil() {
+	defer func() {
+		if recover() == nil {
+			panic("want nil panic")
+		}
+		println("caught-for-break")
+	}()
+	p := &Box{N: 1}
+	for i := 0; i < 2; i++ {
+		if i == 0 {
+			p = nil
+			break
+		}
+		_ = p.N
+	}
+	_ = p.N
+}
+
+// Same pattern with range.
+func rangeBreakNil() {
+	defer func() {
+		if recover() == nil {
+			panic("want nil panic")
+		}
+		println("caught-range-break")
+	}()
+	p := &Box{N: 1}
+	s := []int{0, 1}
+	for i := range s {
+		if i == 0 {
+			p = nil
+			break
+		}
+		_ = p.N
+	}
+	_ = p.N
+}
+
 func main() {
 	println(nestedNamed().Inner.X)
 	println(namedNaked().X)
@@ -240,4 +296,7 @@ func main() {
 	bceShadowedLen()
 	bceInnerRangeAssign()
 	checkSlice3Defer()
+	fGoto(true)
+	forBreakNil()
+	rangeBreakNil()
 }

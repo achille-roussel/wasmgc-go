@@ -509,7 +509,9 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 		}
 	}
 	fl.markForBodyIterVars(s.Body)
+	fl.clearNonNullProofs()
 	inner, err := fl.stmtBlock(s.Body)
+	fl.clearNonNullProofs()
 	if err != nil {
 		return nil, err
 	}

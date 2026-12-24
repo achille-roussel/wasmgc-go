@@ -136,6 +136,9 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 	}
 	// Skip preinstallAddrTakenCells — see pkg.go.
 
+	// DA body + proofAddrTaken before lowering (see pkg.go).
+	fl.setDABody(fd.Body)
+
 	body, err := fl.stmtBlock(fd.Body)
 	if err != nil {
 		return nil, err
@@ -195,7 +198,6 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 		}
 	}
 
-	fl.setDABody(fd.Body)
 	var preamble []ir.Stmt
 	for _, v := range fl.namedResults {
 		preamble = append(preamble, &ir.VarDef{Var: v})

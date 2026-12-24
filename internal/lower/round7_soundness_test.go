@@ -132,3 +132,46 @@ func main() { f() }
 		t.Fatalf("checkSlice3 called but not defined:\n%s", text)
 	}
 }
+
+// Address-taken &p must keep panicIfNull even after an earlier deref.
+func TestRound7AddrTakenKeepsNilCheck(t *testing.T) {
+	m := mustCompile(t, `package main
+type Box struct { N int }
+func f() {
+	p := &Box{N: 1}
+	pp := &p
+	_ = p.N
+	*pp = nil
+	_ = p.N
+}
+func main() { f() }
+`)
+	fn := funcIR(t, m, "main.f")
+	// Both field gets must nil-check: &p makes p ineligible for non-null proofs.
+	if strings.Count(fn, "panicIfNull") < 2 && strings.Count(fn, "$go.panicIfNull") < 2 {
+		t.Fatalf("addr-taken p must nil-check on every field get:\n%s", fn)
+	}
+}
+
+// goto past a deref must not inherit a non-null proof at the label.
+func TestRound7GotoClearsNonNull(t *testing.T) {
+	m := mustCompile(t, `package main
+type Box struct { N int }
+func f(skip bool, p *Box) {
+	if skip {
+		goto L
+	}
+	_ = p.N
+L:
+	_ = p.N
+}
+func main() {
+	defer func() { recover() }()
+	f(true, nil)
+}
+`)
+	fn := funcIR(t, m, "main.f")
+	if strings.Count(fn, "panicIfNull") < 2 && strings.Count(fn, "$go.panicIfNull") < 2 {
+		t.Fatalf("goto label must re-nil-check p:\n%s", fn)
+	}
+}

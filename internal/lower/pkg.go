@@ -674,6 +674,10 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	// encoding/base64 padding and encoding/xml Unmarshal. Lazy cells in
 	// addrOf + plainDirty/writeVar cover sieve2/escape.go.
 
+	// DA body + proofAddrTaken must be ready before stmtBlock so non-null /
+	// BCE eligibility sees &p / closure escapes during lowering.
+	fl.setDABody(fd.Body)
+
 	body, err := fl.stmtBlock(fd.Body)
 	if err != nil {
 		return nil, err
@@ -729,7 +733,6 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 		}
 	}
 
-	fl.setDABody(fd.Body)
 	var preamble []ir.Stmt
 	for _, v := range fl.namedResults {
 		preamble = append(preamble, &ir.VarDef{Var: v})
