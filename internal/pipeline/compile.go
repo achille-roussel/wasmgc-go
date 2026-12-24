@@ -216,6 +216,9 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	if err := rtlink.EnsureSched(mod, rewriteDir); err != nil {
 		return nil, err
 	}
+	if err := rtlink.EnsureJSCallbacks(mod, rewriteDir); err != nil {
+		return nil, err
+	}
 	if err := rtlink.EnsureArgs(mod, rewriteDir); err != nil {
 		return nil, err
 	}
@@ -245,6 +248,9 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	// reflect.MakeChan / Select may introduce chan/select calls after the first
 	// EnsureSched (which ran before rewrite reflect was fully visible).
 	if err := rtlink.EnsureSched(mod, rewriteDir); err != nil {
+		return nil, err
+	}
+	if err := rtlink.EnsureJSCallbacks(mod, rewriteDir); err != nil {
 		return nil, err
 	}
 	// NoteElemAddr nop only — full synthaddr tables wait until after DCE.

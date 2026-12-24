@@ -478,6 +478,21 @@ func (g *gen) ensureBoxString() {
 	})
 }
 
+// ensureBoxExtern interns the externref holder used to box syscall/js.Value.
+func (g *gen) ensureBoxExtern() {
+	if g.mod.LookupType("$go.box.extern") != nil {
+		return
+	}
+	g.mod.InternType(&ir.TypeDef{
+		Name:  "$go.box.extern",
+		Kind:  ir.TypeStruct,
+		Super: "$go.object",
+		Fields: []ir.Field{
+			{Name: "v", Type: ir.TypeExtern, Mut: true},
+		},
+	})
+}
+
 // ensureBoxRef interns a mutable anyref holder for reflect.New(map/slice/…).
 func (g *gen) ensureBoxRef() {
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}

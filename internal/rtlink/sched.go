@@ -32,7 +32,7 @@ func EnsureSched(mod *ir.Module, rewriteDir string) error {
 		// select.go refers to scase/hchan in chan.go, so typecheck the
 		// scheduler sources together and keep only symbols that are new.
 		files := []string{
-			"proc.go", "chan.go", "fatal.go", "bridge.go", "print.go",
+			"jscb.go", "proc.go", "chan.go", "fatal.go", "bridge.go", "print.go",
 			"select.go", "rand.go",
 		}
 		return appendSchedSelect(mod, rewriteDir, files)
@@ -41,7 +41,7 @@ func EnsureSched(mod *ir.Module, rewriteDir string) error {
 		return fmt.Errorf("rtlink: rewrite dir unset; cannot link runtime scheduler")
 	}
 	files := []string{
-		"proc.go", "chan.go",
+		"jscb.go", "proc.go", "chan.go",
 		// throw / fatal / panicObj; exit; print* for fatal.
 		"fatal.go", "bridge.go", "print.go",
 	}

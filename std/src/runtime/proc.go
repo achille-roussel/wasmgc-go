@@ -22,11 +22,11 @@ const (
 // The Wasm global $g is shared across JSPI activations; park save/restore is
 // emitted around the park import (see gopark and the jspi-sched prototype).
 type g struct {
-	id         int32
-	park       int32
-	panic      *panicObj
-	recoverOk  int32
-	sel        *select_
+	id              int32
+	park            int32
+	panic           *panicObj
+	recoverOk       int32
+	sel             *select_
 	waiting         int32 // 1 while parked on a channel/sema/select
 	deferDepth      int32 // nested runtime.deferRun count
 	deferStartDepth int32 // deferDepth at current deferRun entry (defer recover)
@@ -196,6 +196,11 @@ func checkDeadlock(reason int32) {
 	// permanent park. Treating it as one false-deadlocks ken/chan1
 	// (receivers parked, main Gosched before send).
 	if reason == waitReasonGosched {
+		return
+	}
+	// Registered js.Func callbacks (not merely reachable FuncOf) may ready
+	// a waiter from a JS event, setTimeout, or Promise reaction.
+	if jsCallbacksLive() != 0 {
 		return
 	}
 	// Runnable after this park: other unparked goroutines, the run queue,

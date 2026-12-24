@@ -1413,6 +1413,181 @@ func TestRangeUTF8E2E(t *testing.T) {
 	runM2(t, "range_utf8", "97\n9786\n65533\n3\n", 0)
 }
 
+// TestJSCallbackArgsE2E: FuncOf forwards this/args, InstanceOf, CopyBytes,
+// ValueOf(Func) via Invoke, Promise.then, async setTimeout + JSPI Sleep,
+// and http.Get from a host callback.
+func TestJSCallbackArgsE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	url := startJSCallbackHTTPServer(t)
+	runM8Args(t, "js_callback_args", "sum 7\ncopy ok\ninvoke func ok\nthen 9\nasync 42\nhttp from-callback\nok\n", 0, []string{url})
+}
+
+// TestJSValueOfFuncE2E: ValueOf accepts js.Func / *Func so Invoke, Call, and
+// Set can pass a callback through any (GOROOT issue38093).
+func TestJSValueOfFuncE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "js_valueof_func", "invoke 1\ntimeout 0\nset 3 13\nptr 4 14\nvalueof ok\n", 0)
+}
+
+// TestJSFuncOfMinE2E compiles a program that only imports syscall/js and
+// registers a FuncOf callback (ValueOf type descriptors must be emitted).
+func TestJSFuncOfMinE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "js_funcof_min", "min\n", 0)
+}
+
+// TestJSCallbackReturnE2E: FuncOf callbacks may return js.Value, Func,
+// primitives, nil, []any, and map[string]any.
+func TestJSCallbackReturnE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "js_callback_return", "val v\nfunc fn\nprim 7\nnil ok\nslice 3 a v\nmap 3 z\n", 0)
+}
+
+// TestJSDeadlockAfterReleaseE2E: after every Func is Released, a channel
+// park with no timer is a deadlock (exit 2), even if FuncOf is reachable.
+func TestJSDeadlockAfterReleaseE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM7(t, "js_deadlock_release", "fatal error: all goroutines are asleep - deadlock!\n", "", 2)
+}
+
+// TestJSReleaseIDNotOnJSObjectE2E: Func.Release uses the Go id field, not a
+// mutable JS property on the function object.
+func TestJSReleaseIDNotOnJSObjectE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "js_release_id", "release ok\n", 0)
+}
+
+func startJSCallbackHTTPServer(t *testing.T) string {
+	t.Helper()
+	node := "node"
+	for _, c := range jspiNodeCandidates() {
+		if c == "node" {
+			continue
+		}
+		if _, err := os.Stat(c); err == nil {
+			if err := exec.Command(c, "-e",
+				`try{new WebAssembly.Suspending(()=>{});process.exit(0)}catch(e){process.exit(1)}`).Run(); err == nil {
+				node = c
+				break
+			}
+		}
+	}
+	srvScript := `
+const http = require("http");
+const srv = http.createServer((req, res) => {
+  res.writeHead(200, {"Content-Type": "text/plain"});
+  res.end("from-callback");
+});
+srv.listen(0, "127.0.0.1", () => {
+  const { port } = srv.address();
+  process.stdout.write("http://127.0.0.1:" + port + "\n");
+});
+`
+	cmd := exec.Command(node, "-e", srvScript)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	buf := make([]byte, 128)
+	n, err := stdout.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(buf[:n]))
+}
+
+// TestNodeCLIExampleE2E builds and runs examples/node-cli end-to-end.
+func TestNodeCLIExampleE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	exe := buildDriver(t)
+	goroot := materializeGOROOT(t, exe)
+	root := repoRoot(t)
+	src := filepath.Join(root, "examples", "node-cli")
+	dir := t.TempDir()
+	for _, n := range []string{"main.go", "go.mod"} {
+		data, err := os.ReadFile(filepath.Join(src, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, n), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inPath := filepath.Join(dir, "in.json")
+	if err := os.WriteFile(inPath, []byte(`[{"name":"alice","score":10},{"name":"bob","score":30},{"name":"!!bad","score":99},{"name":"carol","score":20}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(dir, "out.json")
+	wasmPath := filepath.Join(dir, "node-cli.wasm")
+	cmd := exec.Command(exe, "build", "-goroot", goroot, "-o", wasmPath, ".")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build node-cli: %v\n%s", err, out)
+	}
+	wasm, err := os.ReadFile(wasmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("examples/node-cli.wasm size = %d (names off)", len(wasm))
+
+	cmd = exec.Command(exe, "run", "-goroot", goroot, ".", "--", "-in", inPath, "-out", outPath)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "PATH="+jspiNodePATH())
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run node-cli: %v\nstdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
+	got := stdout.String()
+	if !strings.Contains(got, "records 4 filtered 3") {
+		t.Fatalf("missing filter summary: %q", got)
+	}
+	if !strings.Contains(got, "names alice,bob,carol") {
+		t.Fatalf("missing names: %q", got)
+	}
+	if !strings.Contains(got, `fetch bob {"echo":"bob"`) {
+		t.Fatalf("missing bob fetch: %q", got)
+	}
+	if !strings.HasSuffix(got, "ok\n") {
+		t.Fatalf("missing ok: %q", got)
+	}
+	outBytes, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(outBytes), `"name":"bob"`) {
+		t.Fatalf("out.json: %s", outBytes)
+	}
+}
+
 // TestM9HTTPGetE2E: http.Get of a local Node http server returns the body
 // via fetch (docs/design/09). Passes the server URL as os.Args[0].
 func TestM9HTTPGetE2E(t *testing.T) {

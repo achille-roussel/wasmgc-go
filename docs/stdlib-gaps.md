@@ -88,7 +88,7 @@ Still stubbed or constant:
 - **math/rand/v2:** global generator is a fixed PCG seed `(1, 2)`, so every process sees the same sequence. `IntN` uses a remainder and is biased. Most distribution helpers are missing. Methods `Float32`/`Float64` exist on `*Rand` but the package-level functions of those names are missing.
 - **net:** `Pipe` and a dotted-IPv4 `ParseIP` only. IPv6 and hostnames parse as failure. `IP.String` returns `"?"` for non-IPv4. No dial, listen, or DNS.
 - **unique:** `Make` interns per type; equal comparable values share a `Handle`.
-- **syscall/js:** `Func.Release` is a no-op. `FuncOf` callbacks are invoked with empty `this` and `args`.
+- **syscall/js:** `ValueOf` accepts `js.Value`, `Func`, `*Func`, primitives, `[]any`, and `map[string]any`. `Func.Release` stores the callback id on the Go `Func` value. Deadlock detection stays enabled until at least one `Func` is registered. `Delete` is a no-op. `ValueError` is missing. Call/Invoke/New accept at most 3 arguments.
 - **internal/testenv:** `GOROOT` returns `runtime.GOROOT()`. `SkipFlakyNet` does not skip.
 - **unicode/utf8:** this rewrite exports only a small subset; most utf8 entry points are missing from `std/src` (the compiler build may still satisfy some programs from the materialized GOROOT — a program compiled only against this rewrite does not see them).
 

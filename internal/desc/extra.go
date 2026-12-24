@@ -18,6 +18,40 @@ func isJSValueType(t types.Type) bool {
 		n.Obj().Pkg().Path() == "syscall/js" && n.Obj().Name() == "Value"
 }
 
+// isJSFuncType reports syscall/js.Func (struct embedding externref Value).
+func isJSFuncType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	n, ok := t.(*types.Named)
+	return ok && n.Obj() != nil && n.Obj().Pkg() != nil &&
+		n.Obj().Pkg().Path() == "syscall/js" && n.Obj().Name() == "Func"
+}
+
+// containsJSExtern reports types that embed or are js.Value/Func. They cannot
+// participate in anyref itabs / Stringer wrappers (externref hierarchy).
+func containsJSExtern(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if isJSValueType(t) || isJSFuncType(t) {
+		return true
+	}
+	if n, ok := t.(*types.Named); ok {
+		t = n.Underlying()
+	}
+	if st, ok := t.(*types.Struct); ok {
+		for i := 0; i < st.NumFields(); i++ {
+			if containsJSExtern(st.Field(i).Type()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Kind-specific $extra shapes (docs/design/03, 05). Interned only when a
 // reachable type needs them so empty_main / println type sections stay small.
 
@@ -630,6 +664,15 @@ func (g *gen) reachableFuncs() map[string]bool {
 			}
 		}
 	}
+	// Host invokes _jsCallback; DCE exports it only after desc.Populate.
+	// Without this seed, syscall.js.ValueOf looks dead and IfaceAssert
+	// never intern $go.type.bool / $go.type.syscall.js.Func (min FuncOf).
+	if g.mod.LookupFunc("syscall.js.FuncOf") != nil || g.mod.LookupFunc("syscall.js.jsMakeFunc") != nil {
+		if f := g.mod.LookupFunc("syscall.js._jsCallback"); f != nil && !live[f.Name] {
+			live[f.Name] = true
+			q = append(q, f.Name)
+		}
+	}
 	for len(q) > 0 {
 		fn := q[0]
 		q = q[1:]
@@ -1024,11 +1067,7 @@ func (g *gen) emitSetFieldFunc(tr *typeRec, st *types.Struct, wasmName string) s
 			} else if fname == "_" {
 				fname = fmt.Sprintf("_%d", fi)
 			}
-			// js.Value is externref, which is not in the anyref hierarchy.
-			// getField already returns a null data word for that slot; Set is a no-op.
-			if isJSValueType(f.Type()) {
-				then = nop
-			} else if boxName, ptrIR, ok := scalarPtrStoreShape(f.Type(), fieldIR); ok {
+			if boxName, ptrIR, ok := scalarPtrStoreShape(f.Type(), fieldIR); ok {
 				// *scalar fields store $go.ptr.*; reflect.New returns $go.box.*.
 				// Normalize box|fat-ptr|null before struct.set (json EncodePointerString,
 				// string-option Pointer*, RefUnmarshal *Ref).
@@ -1078,10 +1117,10 @@ func (g *gen) boxFieldToAny(ft types.Type, val ir.Expr) ir.Expr {
 		return &ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{ex}}
 	}
 	ft = types.Unalias(ft)
-	// js.Value is externref; it cannot be cast to anyref. Reflect Field(i)
-	// on a Func.Value slot returns a null data word (enough for NumField).
+	// js.Value is externref; box it so Field(i) / Index can round-trip.
 	if isJSValueType(ft) {
-		return &ir.Instr{Op: ir.OpRefNull, Type: anyT}
+		g.ensureBoxExtern()
+		return asAny(&ir.Instr{Op: ir.OpStructNew, Type: &ir.Ref{Named: "$go.box.extern"}, Args: []ir.Expr{val}})
 	}
 	switch u := ft.Underlying().(type) {
 	case *types.Basic:
@@ -1170,9 +1209,12 @@ func (g *gen) unboxAnyToField(ft types.Type, val ir.Expr, fieldIR ir.Type) ir.Ex
 	if ft != nil {
 		ft = types.Unalias(ft)
 	}
-	// js.Value is externref; anyref cannot be cast to it.
-	if isJSValueType(ft) {
-		return &ir.Instr{Op: ir.OpRefNull, Type: ir.TypeExtern}
+	// js.Value is externref; unbox from $go.box.extern rather than casting anyref.
+	if isJSValueType(ft) || fieldIR == ir.TypeExtern {
+		g.ensureBoxExtern()
+		box := &ir.Ref{Named: "$go.box.extern"}
+		cast := &ir.Instr{Op: ir.OpRefCast, Type: box, Args: []ir.Expr{val}}
+		return &ir.Instr{Op: ir.OpStructGet, Type: box, Field: "v", Args: []ir.Expr{cast}}
 	}
 	if ft != nil {
 		switch u := ft.Underlying().(type) {
@@ -2223,6 +2265,9 @@ func arrayNameFor(elemIR ir.Type) string {
 			return "$go.bytes"
 		}
 		return "$go.array." + t.Kind.String()
+	case *ir.Extern:
+		// Match lower.arrayTypeName(extern) → $go.array.extern.
+		return "$go.array.extern"
 	case *ir.Ref:
 		if t.Named != "" {
 			// Match lower.arrayTypeName: strip leading $, keep dots

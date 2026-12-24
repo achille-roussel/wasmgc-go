@@ -67,6 +67,13 @@ func (rt *runtimeLower) expandIfaceMake(s *ir.Assign, in *ir.Instr, n *int) ([]i
 			Type: &ir.Ref{Named: "$go.box.f64"},
 			Args: []ir.Expr{val},
 		})))
+	case "extern":
+		rt.ensureBoxExtern()
+		pre = append(pre, assignV(dataT, asAny(&ir.Instr{
+			Op:   ir.OpStructNew,
+			Type: &ir.Ref{Named: "$go.box.extern"},
+			Args: []ir.Expr{val},
+		})))
 	default: // ref — already a reference; bitcast to any
 		pre = append(pre, assignV(dataT, asAny(val)))
 	}
@@ -622,7 +629,27 @@ func (rt *runtimeLower) assertIfaceTest(ifaceV *ir.Var, typeKey string) testResu
 	return testResult{pre: pre, ok: useV(okV)}
 }
 
+func (rt *runtimeLower) ensureBoxExtern() {
+	if rt.mod.LookupType("$go.box.extern") != nil {
+		return
+	}
+	rt.mod.InternType(&ir.TypeDef{
+		Name:  "$go.box.extern",
+		Kind:  ir.TypeStruct,
+		Super: "$go.object",
+		Fields: []ir.Field{
+			{Name: "v", Type: ir.TypeExtern, Mut: true},
+		},
+	})
+}
+
 func (rt *runtimeLower) unboxTo(dst ir.Type, data ir.Expr) ([]ir.Stmt, ir.Expr) {
+	if dst == ir.TypeExtern {
+		rt.ensureBoxExtern()
+		box := &ir.Ref{Named: "$go.box.extern"}
+		cast := &ir.Instr{Op: ir.OpRefCast, Type: box, Args: []ir.Expr{data}}
+		return nil, &ir.Instr{Op: ir.OpStructGet, Type: box, Field: "v", Args: []ir.Expr{cast}}
+	}
 	// Ref types: cast any → dst
 	if r, ok := dst.(*ir.Ref); ok {
 		if strings.HasPrefix(r.Named, "$go.ptr.") {
@@ -749,6 +776,8 @@ func zeroIR(t ir.Type) (ir.Expr, error) {
 			return &ir.Instr{Op: ir.OpStringLit, Str: ""}, nil
 		}
 		return &ir.Instr{Op: ir.OpRefNull, Type: t}, nil
+	case *ir.Extern:
+		return &ir.Instr{Op: ir.OpRefNull, Type: ir.TypeExtern}, nil
 	}
 	return &ir.Const{Op: ir.OpI32Const, I64: 0}, nil
 }

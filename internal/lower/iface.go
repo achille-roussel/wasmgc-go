@@ -329,6 +329,11 @@ func boxKind(t types.Type) string {
 	if isIface(t) {
 		return "iface"
 	}
+	// js.Value is externref: it is not in the anyref hierarchy, so box it
+	// in $go.box.extern rather than ref.cast anyref.
+	if isJSValueType(t) {
+		return "extern"
+	}
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
 		switch u.Kind() {

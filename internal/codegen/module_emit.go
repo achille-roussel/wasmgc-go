@@ -90,6 +90,7 @@ var hostImportIR = []struct {
 	{"syscall.js.jsTruthy", "js.truthy", false},
 	{"syscall.js.jsTypeof", "js.typeof", false},
 	{"syscall.js.jsEqual", "js.equal", false},
+	{"syscall.js.jsInstanceOf", "js.instanceOf", false},
 	{"syscall.js.jsMakeFunc", "js.makeFunc", false},
 }
 

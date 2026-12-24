@@ -55,15 +55,15 @@ func Populate(mod *ir.Module, prog *load.Program) error {
 		return fmt.Errorf("desc.Populate: nil module")
 	}
 	g := &gen{
-		mod:         mod,
-		prog:        prog,
-		types:       map[string]*typeRec{},
-		itabs:       map[string]*itabRec{},
-		ifaces:      map[string]bool{},
-		asserts:     map[string]bool{},
-		wrappers:    map[string]bool{},
-		equals:      map[string]bool{},
-		boxes:       map[string]bool{},
+		mod:              mod,
+		prog:             prog,
+		types:            map[string]*typeRec{},
+		itabs:            map[string]*itabRec{},
+		ifaces:           map[string]bool{},
+		asserts:          map[string]bool{},
+		wrappers:         map[string]bool{},
+		equals:           map[string]bool{},
+		boxes:            map[string]bool{},
 		nointerface:      map[string]bool{},
 		liveAnyConcretes: map[string]bool{},
 		assertItabs:      map[string]bool{},
@@ -131,15 +131,15 @@ type methodSlot struct {
 }
 
 type gen struct {
-	mod          *ir.Module
-	prog         *load.Program
-	types        map[string]*typeRec
-	itabs        map[string]*itabRec
-	ifaces       map[string]bool // iface keys needed for OpIfaceCall (itabtype)
-	asserts      map[string]bool // iface keys that are OpIfaceAssert destinations
-	wrappers     map[string]bool
-	equals       map[string]bool
-	boxes        map[string]bool
+	mod              *ir.Module
+	prog             *load.Program
+	types            map[string]*typeRec
+	itabs            map[string]*itabRec
+	ifaces           map[string]bool // iface keys needed for OpIfaceCall (itabtype)
+	asserts          map[string]bool // iface keys that are OpIfaceAssert destinations
+	wrappers         map[string]bool
+	equals           map[string]bool
+	boxes            map[string]bool
 	nointerface      map[string]bool // //go:nointerface methods (fn.String() keys)
 	liveAnyConcretes map[string]bool // concretes boxed as any from live funcs
 	assertItabs      map[string]bool // itab globals live asserts may global.get
@@ -742,6 +742,11 @@ func (g *gen) synthesizeAssertItabs() {
 				}
 			}
 			for _, c := range cands {
+				// js.Value / js.Func are externref-backed; Stringer/any itab
+				// wrappers would emit illegal ref.cast across hierarchies.
+				if containsJSExtern(c.typ) {
+					continue
+				}
 				if !g.implementsForItab(c.typ, iface) {
 					continue
 				}
@@ -2944,6 +2949,10 @@ func mapTypeApprox(t types.Type) (ir.Type, error) {
 		return &ir.Ref{Null: true, Named: "$go.iface"}, nil
 	case *types.Pointer:
 		elem := types.Unalias(t.Elem())
+		if isJSValueType(elem) {
+			// *js.Value is not meaningful for externref; same shape as Value.
+			return ir.TypeExtern, nil
+		}
 		if n, ok := elem.(*types.Named); ok {
 			switch u := n.Underlying().(type) {
 			case *types.Struct:
@@ -2966,6 +2975,10 @@ func mapTypeApprox(t types.Type) (ir.Type, error) {
 	case *types.Struct:
 		return &ir.Ref{Null: true, Named: anonStructWasmName(t)}, nil
 	case *types.Named:
+		if isJSValueType(t) {
+			// syscall/js.Value is externref (docs/design/07), not an empty struct.
+			return ir.TypeExtern, nil
+		}
 		switch u := t.Underlying().(type) {
 		case *types.Struct:
 			return &ir.Ref{Null: true, Named: structName(t)}, nil
