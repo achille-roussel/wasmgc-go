@@ -175,22 +175,26 @@ const (
 // BlockTypeEmpty is the empty block type (0x40).
 const BlockTypeEmpty int64 = -0x40 // encoded as single byte 0x40
 
-// Fuse markers for emit-time peepholes (local.set→tee, const0+eq→eqz).
+// Fuse markers for emit-time peepholes (local.set→tee, const0+eq→eqz,
+// const0+ne elision before if/br_if).
 const (
 	fuseNone = iota
 	fuseLocalSet
 	fuseI32Const0
 	fuseI64Const0
+	fuseI32Const0Ne // i32.const 0; i32.ne — eligible for elision before if/br_if
 )
 
 // Encoder builds an instruction stream.
 type Encoder struct {
 	buf []byte
 
-	// Emit-time fusion: last local.set / i32.const 0 / i64.const 0.
-	// fuseEnd is len(buf) right after that instruction (including operands).
-	// Fusion is only allowed when len(buf) == fuseEnd, so any intervening
-	// bytes (GC ops, memory ops, etc.) make fusion impossible.
+	// Emit-time fusion: last local.set / i32.const 0 / i64.const 0 /
+	// i32.const 0; i32.ne. fuseEnd is len(buf) right after that sequence
+	// (including operands). Fusion/elision is only allowed when
+	// len(buf) == fuseEnd, so any intervening bytes make it impossible.
+	// Never match raw trailing bytes — type indices and field indices can
+	// coincide with opcode bytes (e.g. struct.get 65 0 encodes 0x41 0x00).
 	fuseKind  int
 	fuseOpPos int    // byte offset of the fused opcode in buf
 	fuseEnd   int    // len(buf) after the fusible instruction
@@ -420,12 +424,12 @@ func (e *Encoder) GlobalSet(i uint32) *Encoder { return e.op(OpGlobalSet).u32(i)
 // i32 remains on the stack as the if/br_if condition (nonzero is truthy).
 // Must not strip i64.const0+i64.ne — that would leave an i64 for a condition
 // that requires i32.
+// Uses fuse state only (never raw byte suffix matching): struct.get 65 0
+// encodes as … 0x41 0x00, which would look like i32.const 0 if followed by
+// i32.ne.
 func (e *Encoder) ElideI32Const0Ne() {
-	buf := e.buf
-	// i32.const 0 = 0x41 0x00; i32.ne = 0x47 — only when those are the last
-	// three bytes (no intervening ops between const and ne).
-	if n := len(buf); n >= 3 && buf[n-3] == OpI32Const && buf[n-2] == 0x00 && buf[n-1] == OpI32Ne {
-		e.buf = buf[:n-3]
+	if e.canFuse(fuseI32Const0Ne) {
+		e.buf = e.buf[:e.fuseOpPos]
 		e.clearFuse()
 	}
 }
@@ -521,7 +525,17 @@ func (e *Encoder) I32Eq() *Encoder {
 	}
 	return e.op(OpI32Eq)
 }
-func (e *Encoder) I32Ne() *Encoder   { return e.op(OpI32Ne) }
+func (e *Encoder) I32Ne() *Encoder {
+	// Track i32.const 0; i32.ne for later elision before if/br_if.
+	// Must not use op() on the fuse path — op() clears fuse state.
+	if e.canFuse(fuseI32Const0) {
+		pos := e.fuseOpPos
+		e.buf = append(e.buf, OpI32Ne)
+		e.markFuse(fuseI32Const0Ne, pos)
+		return e
+	}
+	return e.op(OpI32Ne)
+}
 func (e *Encoder) I32LtS() *Encoder  { return e.op(OpI32LtS) }
 func (e *Encoder) I32LtU() *Encoder  { return e.op(OpI32LtU) }
 func (e *Encoder) I32GtS() *Encoder  { return e.op(OpI32GtS) }
