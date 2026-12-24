@@ -841,23 +841,90 @@ func TestM8FmtQuoteE2E(t *testing.T) {
 	runM8Host(t, "m8_fmt_quote")
 }
 
-// runM8Host builds/runs a fmt program and requires stdout byte-identical to host go run.
+// Cross-package any boxing: pkga never calls fmt; main prints returned any.
+func TestM8FmtCrossPkgBoxE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_cross_pkg_box")
+}
+
+// Cross-package panic → recover → fmt.Println.
+func TestM8FmtCrossPkgPanicE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_cross_pkg_panic")
+}
+
+// sync.Map / context.WithValue filled in another package, printed in main.
+func TestM8FmtCrossPkgStoreE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_cross_pkg_store")
+}
+
+// log.Println without a direct fmt call in main (log calls fmt).
+func TestM8FmtLogPrintlnE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_log_println")
+}
+
+// chan any / []any produced in another package, printed in main.
+func TestM8FmtCrossPkgChanE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_cross_pkg_chan")
+}
+
+// Runtime nil-deref panic recovered and printed via fmt.Println(recover()).
+func TestM8FmtRecoverRuntimeE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_recover_runtime")
+}
+
+// copyTestdataDir copies testdata/<name> into dst, including subpackages.
+func copyTestdataDir(t *testing.T, name, dst string) {
+	t.Helper()
+	src := filepath.Join("testdata", name)
+	err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// runM8Host builds/runs a fmt program and requires output byte-identical to host go run.
+// Compares CombinedOutput so log.Println (stderr) programs match too.
 func runM8Host(t *testing.T, name string) {
 	t.Helper()
 	if !jspiAvailable(t) {
 		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
 	}
 	dir := t.TempDir()
-	srcDir := filepath.Join("testdata", name)
-	for _, n := range []string{"main.go", "go.mod"} {
-		data, err := os.ReadFile(filepath.Join(srcDir, n))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, n), data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	copyTestdataDir(t, name, dir)
 
 	host := exec.Command("go", "run", ".")
 	host.Dir = dir
@@ -873,14 +940,12 @@ func runM8Host(t *testing.T, name string) {
 	env := os.Environ()
 	env = append(env, "PATH="+jspiNodePATH())
 	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("wasm run: %v\nstdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	wasmOut, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("wasm run: %v\n%s", err, wasmOut)
 	}
-	if stdout.String() != string(hostOut) {
-		t.Fatalf("stdout not byte-identical to host go run\ngot:\n%s\nwant:\n%s", stdout.String(), hostOut)
+	if string(wasmOut) != string(hostOut) {
+		t.Fatalf("output not byte-identical to host go run\ngot:\n%s\nwant:\n%s", wasmOut, hostOut)
 	}
 }
 

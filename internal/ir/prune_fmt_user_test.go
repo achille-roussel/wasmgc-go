@@ -2,28 +2,55 @@ package ir
 
 import "testing"
 
-func TestUserPrintedAnyKeysIgnoresOtherPackageInits(t *testing.T) {
+func TestUserPrintedAnyKeysScansCrossPackageBoxing(t *testing.T) {
+	// pkga never calls fmt; main prints the returned any. Boxing in pkga
+	// must still count as print-reachable. reflect.Value.Interface must not.
 	m := &Module{Funcs: []*Func{
+		{Name: "main.run", Export: "run", Body: &Seq{Stmts: []Stmt{
+			&ExprStmt{X: &Instr{Op: OpCall, Func: "errors.init.0"}},
+			&ExprStmt{X: &Instr{Op: OpCall, Func: "main.main"}},
+		}}},
 		{Name: "main.main", Body: &Seq{Stmts: []Stmt{
-			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.string"}},
+			&ExprStmt{X: &Instr{Op: OpCall, Func: "pkga.GetFloat"}},
 			&ExprStmt{X: &Instr{Op: OpCall, Func: "fmt.Println"}},
 		}}},
-		{Name: "main.init.0", Body: &Seq{Stmts: []Stmt{
+		{Name: "pkga.GetFloat", Body: &Seq{Stmts: []Stmt{
 			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.float64"}},
 		}}},
 		{Name: "errors.init.0", Body: &Seq{Stmts: []Stmt{
 			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.*error"}},
 		}}},
-		{Name: "runtime.panicNil", Body: &Seq{Stmts: []Stmt{
-			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.runtime.plainError"}},
+		{Name: "reflect.Value.Interface", Body: &Seq{Stmts: []Stmt{
+			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.int"}},
 		}}},
+		{Name: "fmt.Println", Body: &Seq{}},
 	}}
 	got := userPrintedAnyKeys(m)
-	if !got["string"] || !got["float64"] {
-		t.Fatalf("want string+float64 from main package, got %v", got)
+	if !got["float64"] {
+		t.Fatalf("cross-package float64 box missing: %v", got)
 	}
-	if got["*error"] || got["runtime.plainError"] {
-		t.Fatalf("other-package inits leaked: %v", got)
+	if !got["*error"] {
+		t.Fatalf("reachable errors.init *error box should count: %v", got)
+	}
+	if got["int"] {
+		t.Fatalf("reflect.Value.Interface int must not count: %v", got)
+	}
+}
+
+func TestUserPrintedAnyKeysIgnoresUnreachable(t *testing.T) {
+	m := &Module{Funcs: []*Func{
+		{Name: "main.main", Export: "main", Body: &Seq{Stmts: []Stmt{
+			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.string"}},
+			&ExprStmt{X: &Instr{Op: OpCall, Func: "fmt.Println"}},
+		}}},
+		{Name: "dead.pkg.Box", Body: &Seq{Stmts: []Stmt{
+			&ExprStmt{X: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.float64"}},
+		}}},
+		{Name: "fmt.Println", Body: &Seq{}},
+	}}
+	got := userPrintedAnyKeys(m)
+	if !got["string"] || got["float64"] {
+		t.Fatalf("want only string from reachable main, got %v", got)
 	}
 }
 

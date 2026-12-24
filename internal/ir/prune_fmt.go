@@ -82,42 +82,32 @@ func PruneDeadFmtTypeCases(m *Module) {
 }
 
 // userPrintedAnyKeys returns concrete keys from $go.itab.any.@.* globals
-// loaded in packages that call fmt.Print*/Sprint*/Fprint*. Call sites box
-// ...any args, but tables like math.floatTests []any are filled in package
-// init — Sprint(tt.val) then passes an already-boxed any with no new itab
-// get. Scanning only Print callers misses those; scanning every non-fmt
-// func reintroduces errors.init / time.init / panic helpers. Restricting to
-// packages that call fmt print covers init tables without fmt.pp leakage.
+// loaded in export-reachable functions outside fmt and reflect.
+//
+// Values can be boxed into any in one package (or in init / panic / sync.Map
+// / log call sites) and only later passed to fmt in another package.
+// Restricting the scan to packages that call fmt.Print* missed those boxes
+// and blanked printArg/printValue arms (cross-package any, recover→Println,
+// log.Println without a direct fmt import, chan/[]any producers).
+//
+// fmt.* and reflect.* still load any-itabs for types they can produce
+// (Interface int arms, fmtBytes []uint8, printer pool *fmt.pp); those must
+// not keep printArg Int/Ptr walks alive for fmt.Println("hello").
 func userPrintedAnyKeys(m *Module) map[string]bool {
 	out := map[string]bool{}
 	if m == nil {
 		return out
 	}
-	pkgs := map[string]bool{}
+	liveFn, _ := reachableFromExports(m)
+	scanAll := len(liveFn) == 0
 	for _, f := range m.Funcs {
 		if f == nil || f.Body == nil {
 			continue
 		}
-		if isReflectOrFmtFunc(f.Name) {
-			continue
-		}
-		if funcCallsFmtPrint(f) {
-			if p := packageOfFunc(f.Name); p != "" {
-				pkgs[p] = true
-			}
-		}
-	}
-	if len(pkgs) == 0 {
-		return out
-	}
-	for _, f := range m.Funcs {
-		if f == nil || f.Body == nil {
+		if !scanAll && !liveFn[f.Name] {
 			continue
 		}
 		if isReflectOrFmtFunc(f.Name) {
-			continue
-		}
-		if !pkgs[packageOfFunc(f.Name)] {
 			continue
 		}
 		collectAnyItabKeys(f.Body, out)
@@ -125,105 +115,10 @@ func userPrintedAnyKeys(m *Module) map[string]bool {
 	return out
 }
 
-// packageOfFunc returns the Go package path prefix of an IR func name
-// (math.TestFloatMinMax → math, fmt_test.TestSprintf → fmt_test).
-func packageOfFunc(name string) string {
-	if i := strings.IndexByte(name, '.'); i > 0 {
-		return name[:i]
-	}
-	return ""
-}
-
 func isReflectOrFmtFunc(name string) bool {
 	return strings.HasPrefix(name, "fmt.") ||
 		strings.HasPrefix(name, "reflect.") ||
 		strings.HasPrefix(name, "internal/reflectlite.")
-}
-
-func funcCallsFmtPrint(f *Func) bool {
-	found := false
-	var walk func(Region)
-	var walkStmt func(Stmt)
-	var walkExpr func(Expr)
-	walkExpr = func(e Expr) {
-		if found || e == nil {
-			return
-		}
-		in, ok := e.(*Instr)
-		if !ok {
-			return
-		}
-		if in.Op == OpCall && isFmtPrintFunc(in.Func) {
-			found = true
-			return
-		}
-		for _, a := range in.Args {
-			walkExpr(a)
-		}
-	}
-	walkStmt = func(s Stmt) {
-		if found || s == nil {
-			return
-		}
-		switch s := s.(type) {
-		case *ExprStmt:
-			walkExpr(s.X)
-		case *Assign:
-			walkExpr(s.Rhs)
-		case *Return:
-			for _, e := range s.Results {
-				walkExpr(e)
-			}
-		case Region:
-			walk(s)
-		}
-	}
-	walk = func(r Region) {
-		if found || r == nil {
-			return
-		}
-		switch r := r.(type) {
-		case *Seq:
-			for _, s := range r.Stmts {
-				walkStmt(s)
-			}
-		case *Block:
-			walk(r.Body)
-		case *Loop:
-			walk(r.Body)
-		case *If:
-			walkExpr(r.Cond)
-			walk(r.Then)
-			walk(r.Else)
-		case *Switch:
-			walkExpr(r.Tag)
-			for _, c := range r.Cases {
-				walk(c.Body)
-			}
-			walk(r.Default)
-		case *Try:
-			walk(r.Body)
-			walk(r.Handler)
-		case *Dispatch:
-			for _, arm := range r.Arms {
-				walk(arm)
-			}
-		}
-	}
-	walk(f.Body)
-	return found
-}
-
-func isFmtPrintFunc(name string) bool {
-	switch name {
-	case "fmt.Print", "fmt.Println", "fmt.Printf",
-		"fmt.Sprint", "fmt.Sprintln", "fmt.Sprintf",
-		"fmt.Fprint", "fmt.Fprintln", "fmt.Fprintf",
-		"fmt.Append", "fmt.Appendln", "fmt.Appendf",
-		"fmt.Errorf":
-		return true
-	}
-	return false
 }
 
 func collectAnyItabKeys(r Region, out map[string]bool) {
