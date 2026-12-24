@@ -396,11 +396,19 @@ func (fl *funcLower) selectStmt(s *ast.SelectStmt) ([]ir.Stmt, error) {
 	fl.breakStack = append(fl.breakStack, breakL)
 	defer func() { fl.breakStack = fl.breakStack[:len(fl.breakStack)-1] }()
 
+	preNN := fl.snapshotNonNull()
+	fl.nonNullBranchBase = preNN
+	defer func() {
+		fl.nonNullBranchBase = nil
+		fl.clearNonNullProofs()
+	}()
+
 	var build func(i int) (ir.Region, error)
 	build = func(i int) (ir.Region, error) {
 		if i >= len(casesMeta) {
 			return &ir.Seq{}, nil
 		}
+		fl.restoreNonNull(fl.nonNullBranchBase)
 		meta := casesMeta[i]
 		body := &ir.Seq{}
 		// Fresh cells for DEFINE recv vars each time this case runs so

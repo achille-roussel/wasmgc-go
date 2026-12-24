@@ -2346,10 +2346,14 @@ func (fl *funcLower) ifStmt(s *ast.IfStmt) ([]ir.Stmt, error) {
 		return nil, err
 	}
 	out = append(out, cstmts...)
+	// Non-null proofs must not leak across branches; join by intersection.
+	pre := fl.snapshotNonNull()
 	thenR, err := fl.stmtBlock(s.Body)
 	if err != nil {
 		return nil, err
 	}
+	thenSnap := fl.snapshotNonNull()
+	fl.restoreNonNull(pre)
 	var elseR ir.Region
 	if s.Else != nil {
 		switch e := s.Else.(type) {
@@ -2367,6 +2371,11 @@ func (fl *funcLower) ifStmt(s *ast.IfStmt) ([]ir.Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
+		elseSnap := fl.snapshotNonNull()
+		fl.intersectNonNull(thenSnap, elseSnap)
+	} else {
+		// No else: proofs that hold whether or not then ran = pre ∩ then.
+		fl.intersectNonNull(pre, thenSnap)
 	}
 	out = append(out, &ir.If{Cond: cond, Then: thenR, Else: elseR})
 	for _, obj := range initScope {
@@ -2444,11 +2453,14 @@ func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) 
 		fl.scanBCEMutations(s.Body, sliceObj, indexObj)
 		defer fl.popBCE()
 	}
-	fl.clearNonNullProofs()
+	preNN := fl.snapshotNonNull()
+	fl.clearNonNullProofs() // loop body must not inherit pre-loop proofs
 	inner, err := fl.stmtBlock(s.Body)
 	if err != nil {
 		return nil, err
 	}
+	// After the loop: only proofs that held before entry and survived the body.
+	fl.intersectNonNull(preNN, fl.snapshotNonNull())
 	bodySeq.Stmts = append(bodySeq.Stmts, &ir.Block{Name: contL, Body: inner})
 
 	if s.Post != nil {
@@ -2467,6 +2479,8 @@ func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) 
 
 func (fl *funcLower) labeledStmt(s *ast.LabeledStmt) ([]ir.Stmt, error) {
 	name := s.Label.Name
+	// goto may land here from an arbitrary predecessor — drop non-null proofs.
+	fl.clearNonNullProofs()
 	switch body := s.Stmt.(type) {
 	case *ast.ForStmt:
 		return fl.forStmt(body, name)
@@ -2931,17 +2945,21 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 	fl.markForBodyIterVars(s.Body)
 	// BCE: s[i] inside the body is proven in-range while neither is mutated.
 	sliceObj := fl.objectOfExpr(s.X)
-	fl.pushBCE(bceLoop{
-		sliceObj: sliceObj,
-		indexObj: keyObj,
-		sliceVar: xv,
-		indexVar: i,
-		lenVar:   lenV,
-	})
-	fl.scanBCEMutations(s.Body, sliceObj, keyObj)
+	if fl.bceEligibleObj(sliceObj) && (keyObj == nil || fl.bceEligibleObj(keyObj)) {
+		fl.pushBCE(bceLoop{
+			sliceObj: sliceObj,
+			indexObj: keyObj,
+			sliceVar: xv,
+			indexVar: i,
+			lenVar:   lenV,
+		})
+		fl.scanBCEMutations(s.Body, sliceObj, keyObj)
+		defer fl.popBCE()
+	}
+	preNN := fl.snapshotNonNull()
 	fl.clearNonNullProofs() // loop join: drop straight-line nil proofs
 	inner, err := fl.stmtBlock(s.Body)
-	fl.popBCE()
+	fl.intersectNonNull(preNN, fl.snapshotNonNull())
 	if err != nil {
 		return nil, err
 	}
@@ -3596,6 +3614,15 @@ func (fl *funcLower) switchStmt(s *ast.SwitchStmt, goLabel string) ([]ir.Stmt, e
 		out = append(out, init...)
 	}
 
+	// Case bodies are mutually exclusive: restore the entry set before each
+	// case, then clear after the switch so case-local proofs never escape.
+	preNN := fl.snapshotNonNull()
+	fl.nonNullBranchBase = preNN
+	defer func() {
+		fl.nonNullBranchBase = nil
+		fl.clearNonNullProofs()
+	}()
+
 	breakL := fl.freshLabel("sw")
 	if goLabel != "" {
 		breakL = "$" + goLabel + ".break"
@@ -3838,6 +3865,7 @@ func (fl *funcLower) emitDenseSwitch(tag ir.Expr, arms []caseArm, breakL string)
 	hasDefault := false
 	for _, a := range arms {
 		if a.def {
+			fl.restoreNonNull(fl.nonNullBranchBase)
 			body, err := fl.stmtBlock(a.body)
 			if err != nil {
 				return nil, false, err
@@ -3855,6 +3883,7 @@ func (fl *funcLower) emitDenseSwitch(tag ir.Expr, arms []caseArm, breakL string)
 		// Sharing one Region leaves temps defined in the first arm invisible to
 		// later arms (IR verify: temp used outside its defining region).
 		for _, v := range a.values {
+			fl.restoreNonNull(fl.nonNullBranchBase)
 			body, err := fl.stmtBlock(a.body)
 			if err != nil {
 				return nil, false, err
@@ -3919,6 +3948,7 @@ func (fl *funcLower) emitSwitchIfChain(tag ir.Expr, untag bool, tagType types.Ty
 				allTerm = false
 				return &ir.Seq{}, nil
 			}
+			fl.restoreNonNull(fl.nonNullBranchBase)
 			body, err := fl.stmtBlock(mergeFallthroughBody(arms, defIdx))
 			if err != nil {
 				return nil, err
@@ -3930,6 +3960,7 @@ func (fl *funcLower) emitSwitchIfChain(tag ir.Expr, untag bool, tagType types.Ty
 		}
 		i := caseIdxs[k]
 		a := arms[i]
+		fl.restoreNonNull(fl.nonNullBranchBase)
 		body, err := fl.stmtBlock(mergeFallthroughBody(arms, i))
 		if err != nil {
 			return nil, err
@@ -4088,6 +4119,12 @@ func (fl *funcLower) typeSwitchStmt(s *ast.TypeSwitchStmt) ([]ir.Stmt, error) {
 		}
 		out = append(out, init...)
 	}
+	preNN := fl.snapshotNonNull()
+	fl.nonNullBranchBase = preNN
+	defer func() {
+		fl.nonNullBranchBase = nil
+		fl.clearNonNullProofs()
+	}()
 	// Assign form: switch x := v.(type)  or  switch v.(type)
 	var tagExpr ast.Expr
 	var bind *ast.Ident
@@ -4139,6 +4176,7 @@ func (fl *funcLower) typeSwitchStmt(s *ast.TypeSwitchStmt) ([]ir.Stmt, error) {
 			allTerm = false
 			return &ir.Seq{}, nil
 		}
+		fl.restoreNonNull(fl.nonNullBranchBase)
 		cc := s.Body.List[i].(*ast.CaseClause)
 		bodySeq := &ir.Seq{}
 		// Bind variable for this case when present.

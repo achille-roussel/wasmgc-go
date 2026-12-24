@@ -472,11 +472,15 @@ func (fl *funcLower) shortCircuit(e *ast.BinaryExpr) (ir.Expr, []ir.Stmt, error)
 	out = append(out, fl.assignVar(leftV, left))
 	leftRef := fl.useVar(leftV)
 
+	// RHS is conditional — proofs from evaluating it must not escape.
+	preNN := fl.snapshotNonNull()
 	rightSeq := &ir.Seq{}
 	right, rstmts, err := fl.boolExpr(e.Y)
 	if err != nil {
 		return nil, nil, err
 	}
+	rightSnap := fl.snapshotNonNull()
+	fl.restoreNonNull(preNN)
 	rightSeq.Stmts = append(rightSeq.Stmts, rstmts...)
 	rightSeq.Stmts = append(rightSeq.Stmts, fl.assignVar(res, right))
 
@@ -489,6 +493,8 @@ func (fl *funcLower) shortCircuit(e *ast.BinaryExpr) (ir.Expr, []ir.Stmt, error)
 		// if left { res = left(=true) } else { res = right }
 		out = append(out, &ir.If{Cond: leftRef, Then: leftSeq, Else: rightSeq})
 	}
+	// Join: proofs that hold whether or not RHS ran.
+	fl.intersectNonNull(preNN, rightSnap)
 	return fl.useVar(res), out, nil
 }
 

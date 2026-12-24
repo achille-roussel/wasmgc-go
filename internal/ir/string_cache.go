@@ -15,7 +15,9 @@ const strLitInitFunc = "$go.initStrLits"
 // Go strings are immutable; sharing headers for identical literal content is
 // observationally identical for len / index / slice / == / +.
 //
-// Call before RuntimeOps expands OpStringLit.
+// Call before RuntimeOps expands OpStringLit. If the module has no runnable
+// entry point to hook ($go.initStrLits), caching is skipped entirely so
+// globals are never left null.
 func CacheRepeatedStringLits(mod *Module) {
 	if mod == nil {
 		return
@@ -27,6 +29,8 @@ func CacheRepeatedStringLits(mod *Module) {
 		}
 		countStringLits(f.Body, counts)
 	}
+	// Count lits in Global.Init for frequency only — never rewrite them
+	// (Wasm global const-exprs cannot contain ref.as_non_null / call).
 	for _, g := range mod.Globals {
 		if g != nil && g.Init != nil {
 			countStringLitsExpr(g.Init, counts)
@@ -43,6 +47,10 @@ func CacheRepeatedStringLits(mod *Module) {
 		}
 	}
 	if len(multi) == 0 {
+		return
+	}
+	// Must be able to initialize before any use — otherwise leave lits inline.
+	if findStrLitEntryPoint(mod) == nil {
 		return
 	}
 	sort.Slice(multi, func(i, j int) bool {
@@ -78,8 +86,10 @@ func CacheRepeatedStringLits(mod *Module) {
 			Body: &Seq{Stmts: initStmts},
 		})
 	}
-	// Ensure main.run (or the first export run) calls the init once.
-	hookStrLitInit(mod)
+	if !hookStrLitInit(mod) {
+		// Should not happen after findStrLitEntryPoint; be safe.
+		return
+	}
 
 	for _, f := range mod.Funcs {
 		if f == nil || f.Body == nil || f.Name == strLitInitFunc {
@@ -87,52 +97,44 @@ func CacheRepeatedStringLits(mod *Module) {
 		}
 		rewriteStringLits(f.Body, globals)
 	}
-	for _, g := range mod.Globals {
-		if g == nil || g.Init == nil {
-			continue
-		}
-		if _, isLit := globalsInverse(globals, g.Name); isLit {
-			continue
-		}
-		g.Init = rewriteStringLitsExpr(g.Init, globals)
-	}
+	// Intentionally do NOT rewrite Global.Init expressions.
 }
 
-func hookStrLitInit(mod *Module) {
-	// Prefer calling from main.run so every program hits it before user code.
+func findStrLitEntryPoint(mod *Module) *Func {
 	for _, f := range mod.Funcs {
 		if f == nil || f.Body == nil {
 			continue
 		}
-		if f.Name != "main.run" && f.Export != "run" {
-			continue
+		if f.Name == "main.run" || f.Export == "run" {
+			return f
 		}
-		seq, ok := f.Body.(*Seq)
-		if !ok {
-			seq = &Seq{Stmts: []Stmt{f.Body}}
-			f.Body = seq
-		}
-		// Avoid double-insert if Cache runs twice.
-		if len(seq.Stmts) > 0 {
-			if es, ok := seq.Stmts[0].(*ExprStmt); ok {
-				if in, ok := es.X.(*Instr); ok && in.Op == OpCall && in.Func == strLitInitFunc {
-					return
-				}
-			}
-		}
-		call := &ExprStmt{X: &Instr{Op: OpCall, Func: strLitInitFunc}}
-		seq.Stmts = append([]Stmt{call}, seq.Stmts...)
-		return
 	}
+	return nil
 }
 
-func globalsInverse(globals map[string]string, name string) (string, bool) {
-	for s, g := range globals {
-		if g == name {
-			return s, true
+// hookStrLitInit inserts call $go.initStrLits at the start of the entry
+// point. Returns false if no entry point was found.
+func hookStrLitInit(mod *Module) bool {
+	f := findStrLitEntryPoint(mod)
+	if f == nil {
+		return false
+	}
+	seq, ok := f.Body.(*Seq)
+	if !ok {
+		seq = &Seq{Stmts: []Stmt{f.Body}}
+		f.Body = seq
+	}
+	// Avoid double-insert if Cache runs twice.
+	if len(seq.Stmts) > 0 {
+		if es, ok := seq.Stmts[0].(*ExprStmt); ok {
+			if in, ok := es.X.(*Instr); ok && in.Op == OpCall && in.Func == strLitInitFunc {
+				return true
+			}
 		}
 	}
-	return "", false
+	call := &ExprStmt{X: &Instr{Op: OpCall, Func: strLitInitFunc}}
+	seq.Stmts = append([]Stmt{call}, seq.Stmts...)
+	return true
 }
 
 func ensureEmptyBytesGlobal(mod *Module) {

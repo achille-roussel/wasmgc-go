@@ -57,6 +57,28 @@ func (fl *funcLower) activeBCE() *bceLoop {
 	return nil
 }
 
+// bceEligibleObj reports whether obj may participate in BCE: function-local,
+// not address-taken, not closure-captured. Package globals and escaped locals
+// can be mutated without a direct assign in the loop body.
+func (fl *funcLower) bceEligibleObj(obj types.Object) bool {
+	if obj == nil || fl == nil {
+		return false
+	}
+	if fl.vars == nil {
+		return false
+	}
+	if _, ok := fl.vars[obj]; !ok {
+		return false
+	}
+	if fl.cells != nil && fl.cells[obj] != nil {
+		return false
+	}
+	if fl.proofAddrTaken != nil && fl.proofAddrTaken[obj] {
+		return false
+	}
+	return true
+}
+
 // bceAllowsIndex reports whether e.X[e.Index] is proven in-range by an active
 // BCE loop (range or C-style for) whose slice and index are still immutable.
 func (fl *funcLower) bceAllowsIndex(x, index ast.Expr) bool {
@@ -66,12 +88,13 @@ func (fl *funcLower) bceAllowsIndex(x, index ast.Expr) bool {
 	}
 	xObj := fl.objectOfExpr(x)
 	iObj := fl.objectOfExpr(index)
-	if b.sliceObj != nil && xObj == b.sliceObj && b.indexObj != nil && iObj == b.indexObj {
-		return true
+	if xObj == nil || iObj == nil {
+		return false
 	}
-	// Range may key-alias the IR index local without a separate key object
-	// matching; also accept IR-name identity via Ident → vars.
-	if xObj != nil && iObj != nil && xObj == b.sliceObj && iObj == b.indexObj {
+	if !fl.bceEligibleObj(xObj) || !fl.bceEligibleObj(iObj) {
+		return false
+	}
+	if b.sliceObj != nil && xObj == b.sliceObj && b.indexObj != nil && iObj == b.indexObj {
 		return true
 	}
 	return false
@@ -142,7 +165,6 @@ func (fl *funcLower) scanBCEMutations(body ast.Node, sliceObj, indexObj types.Ob
 					b.mutable = true
 					return false
 				}
-				// s = s[:0] / s[i] = … : Ident under assign
 				if id, ok := lhs.(*ast.Ident); ok {
 					obj := fl.info.Uses[id]
 					if obj == nil {
@@ -154,7 +176,6 @@ func (fl *funcLower) scanBCEMutations(body ast.Node, sliceObj, indexObj types.Ob
 					}
 				}
 			}
-			// IncDec is separate; also catch x += 1 style on index via ASSIGN ops.
 			if n.Tok != token.ASSIGN && n.Tok != token.DEFINE {
 				for _, lhs := range n.Lhs {
 					if obj := fl.objectOfExpr(lhs); obj == indexObj || obj == sliceObj {
@@ -179,6 +200,27 @@ func (fl *funcLower) scanBCEMutations(body ast.Node, sliceObj, indexObj types.Ob
 				}
 				if sel, ok := n.X.(*ast.SelectorExpr); ok {
 					if obj := fl.objectOfExpr(sel.X); obj == sliceObj || obj == indexObj {
+						b.mutable = true
+						return false
+					}
+				}
+			}
+		case *ast.RangeStmt:
+			// Inner `for s = range …` / `for i = range …` assigns Key/Value.
+			for _, kv := range []ast.Expr{n.Key, n.Value} {
+				if kv == nil {
+					continue
+				}
+				if obj := fl.objectOfExpr(kv); obj == sliceObj || obj == indexObj {
+					b.mutable = true
+					return false
+				}
+				if id, ok := kv.(*ast.Ident); ok {
+					obj := fl.info.Uses[id]
+					if obj == nil {
+						obj = fl.info.Defs[id]
+					}
+					if obj == sliceObj || obj == indexObj {
 						b.mutable = true
 						return false
 					}
@@ -211,7 +253,7 @@ func (fl *funcLower) matchCStyleBCE(s *ast.ForStmt) (sliceObj, indexObj types.Ob
 	if indexObj == nil {
 		indexObj = fl.info.Uses[idxID]
 	}
-	if indexObj == nil {
+	if indexObj == nil || !fl.bceEligibleObj(indexObj) {
 		return nil, nil, false
 	}
 	// Cond: i < len(s) or i < len(s) with parens
@@ -229,11 +271,16 @@ func (fl *funcLower) matchCStyleBCE(s *ast.ForStmt) (sliceObj, indexObj types.Ob
 		return nil, nil, false
 	}
 	fun, ok := lenCall.Fun.(*ast.Ident)
-	if !ok || fun.Name != "len" {
+	if !ok {
+		return nil, nil, false
+	}
+	// Must be the builtin len — a shadowed len() must keep bounds checks.
+	b, ok := fl.info.Uses[fun].(*types.Builtin)
+	if !ok || b.Name() != "len" {
 		return nil, nil, false
 	}
 	sliceObj = fl.objectOfExpr(lenCall.Args[0])
-	if sliceObj == nil {
+	if sliceObj == nil || !fl.bceEligibleObj(sliceObj) {
 		return nil, nil, false
 	}
 	// Post: i++ or i += 1

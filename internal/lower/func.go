@@ -62,6 +62,14 @@ type funcLower struct {
 	// Cleared conservatively on assignment, address-take, or control joins.
 	nonNullVars map[types.Object]bool
 
+	// proofAddrTaken are locals whose address is taken anywhere in the
+	// function (&p / &p.f). Non-null proofs and BCE refuse these.
+	proofAddrTaken map[types.Object]bool
+
+	// nonNullBranchBase is the non-null set at entry to a switch/select; each
+	// case restores it before lowering so proofs do not leak case-to-case.
+	nonNullBranchBase map[types.Object]bool
+
 	// bceLoops is the stack of active bounds-check-elimination contexts
 	// (range / C-style for) for s[i] elision inside the loop body.
 	bceLoops []bceLoop

@@ -140,42 +140,29 @@ func fieldDefaultable(mod *ir.Module, f ir.Field, seen map[string]bool) bool {
 	case *ir.NumType:
 		return true
 	case *ir.Ref:
-		if t.Named == "$go.string" || t.Named == "$go.iface" || t.Named == "$go.any" {
-			// Non-defaultable or semantically wrong as null for value slots.
-			if t.Named == "$go.string" {
-				return false
-			}
+		if t.Named == "$go.string" {
+			return false
+		}
+		if t.Named == "$go.iface" || t.Named == "$go.any" {
 			// Nullable iface/any: null is the Go zero.
 			return t.Null
+		}
+		// Fixed-size array fields are non-null refs in the WasmGC encoding.
+		// struct.new_default would leave them null → trap on first element access.
+		if f.Len > 0 {
+			return false
 		}
 		if strings.HasPrefix(t.Named, "$go.struct.") {
 			if f.Ptr {
 				return true // *T zero is null
 			}
-			ntd := mod.LookupType(t.Named)
-			if ntd == nil || ntd.Kind != ir.TypeStruct {
-				return false
-			}
-			return structFieldsDefaultable(mod, ntd, seen)
+			// Nested value struct: WasmGC struct.new_default nulls the field
+			// instead of allocating an inner zero. Must use field-by-field
+			// struct.new / goZeroValue instead.
+			return false
 		}
-		if f.Len > 0 {
-			// Fixed array field: defaultable if element is numeric / defaultable ref.
-			switch t.Named {
-			case "$go.bytes", "$go.i16s":
-				return true
-			}
-			if strings.HasPrefix(t.Named, "$go.array.") {
-				at := mod.LookupType(t.Named)
-				if at == nil || at.Kind != ir.TypeArray {
-					return false
-				}
-				switch e := at.Elem.(type) {
-				case *ir.NumType:
-					return true
-				case *ir.Ref:
-					return e.Null && e.Named != "$go.string"
-				}
-			}
+		if strings.HasPrefix(t.Named, "$go.array.") {
+			// Array-typed field without Len metadata — still a non-null ref.
 			return false
 		}
 		// Nullable refs (slices, maps, chans, *T fat ptrs): null is fine.
@@ -226,26 +213,31 @@ func (fl *funcLower) valueStructsNeedingZero() map[types.Object]bool {
 			continue
 		}
 	}
-	// Walk AST of the function body when available.
-	var body *ast.BlockStmt
-	if fl.obj != nil {
-		// Syntax is not stored on funcLower; DA uses a lightweight scan of
-		// recorded assignment marks when body AST is unavailable. Named
-		// results always keep zero (may be returned unread).
-		for _, v := range fl.namedResults {
-			if obj := fl.objectOfLocal(v); obj != nil && candidates[obj] {
-				need[obj] = true
-			}
+	// Named results always keep a zero: a naked `return` reads them, and a
+// deferred closure may observe them after the function "returns".
+	namedResult := map[types.Object]bool{}
+	for _, v := range fl.namedResults {
+		if obj := fl.objectOfLocal(v); obj != nil && candidates[obj] {
+			need[obj] = true
+			namedResult[obj] = true
 		}
 	}
-	_ = body
+	// Any goto in the body can jump over an assignment — keep zeros.
+	hasGoto := fl.daBody != nil && bodyHasGoto(fl.daBody)
 	// AST DA: scan package syntax for this function when we have Decl.
-	if fl.daBody != nil {
+	if fl.daBody != nil && !hasGoto {
 		for obj := range candidates {
+			if namedResult[obj] {
+				continue
+			}
 			if fl.cells != nil && fl.cells[obj] != nil {
 				continue
 			}
 			if fl.addrTakenRoots != nil && fl.addrTakenRoots[obj] {
+				continue
+			}
+			if fl.proofAddrTaken != nil && fl.proofAddrTaken[obj] {
+				need[obj] = true
 				continue
 			}
 			if wholeAssignBeforeUse(fl, fl.daBody, obj) {
@@ -263,6 +255,26 @@ func (fl *funcLower) setDABody(body *ast.BlockStmt) {
 		return
 	}
 	fl.daBody = body
+	fl.initProofAddrTaken(body)
+}
+
+func bodyHasGoto(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		br, ok := n.(*ast.BranchStmt)
+		if ok && br.Tok == token.GOTO {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // wholeAssignBeforeUse reports whether every path that reaches a use of obj
@@ -305,24 +317,30 @@ func daStmt(fl *funcLower, s ast.Stmt, obj types.Object, st daState) (bool, daSt
 		if !daExprs(fl, s.Rhs, obj, st.assigned) {
 			return false, st
 		}
-		// Field / index LHS is a use unless already assigned.
+		// Go evaluates all LHS addresses before any store. Multi-LHS like
+		// `s, s.a = …` reads s while resolving s.a before s is assigned —
+		// treat every non-whole-assign LHS as a use under the OLD assigned
+		// state, then apply whole assigns.
+		wholeAssign := false
 		for _, lhs := range s.Lhs {
 			if id, ok := lhs.(*ast.Ident); ok {
 				if fl.info.Defs[id] == obj || fl.info.Uses[id] == obj {
-					// Whole assign to obj.
 					if s.Tok == token.DEFINE || s.Tok == token.ASSIGN {
-						st.assigned = true
+						wholeAssign = true
 						continue
 					}
 				}
 			}
+			// Field / index / star LHS: evaluating the destination uses obj.
 			if !daExpr(fl, lhs, obj, st.assigned) {
 				return false, st
 			}
-			// x.f = … or x[i] = … counts as use of x.
 			if !st.assigned && refersToObj(fl, lhs, obj) {
 				return false, st
 			}
+		}
+		if wholeAssign {
+			st.assigned = true
 		}
 		return true, st
 	case *ast.DeclStmt:
@@ -417,12 +435,46 @@ func daStmt(fl *funcLower, s ast.Stmt, obj types.Object, st daState) (bool, daSt
 		if !daExpr(fl, s.X, obj, st.assigned) {
 			return false, st
 		}
+		// Key / Value: DEFINE binds a new object; ASSIGN may use or assign obj.
+		rangeAssigns := false
+		for _, kv := range []ast.Expr{s.Key, s.Value} {
+			if kv == nil {
+				continue
+			}
+			if id, ok := kv.(*ast.Ident); ok {
+				if s.Tok == token.DEFINE {
+					if fl.info.Defs[id] == obj {
+						rangeAssigns = true
+					}
+					continue
+				}
+				if fl.info.Uses[id] == obj || fl.info.Defs[id] == obj {
+					if s.Tok == token.ASSIGN {
+						rangeAssigns = true
+						continue
+					}
+				}
+			}
+			// Non-ident key/value (rare) or field LHS: use under old state.
+			if !daExpr(fl, kv, obj, st.assigned) {
+				return false, st
+			}
+			if !st.assigned && refersToObj(fl, kv, obj) {
+				return false, st
+			}
+		}
+		bodySt := st
+		if rangeAssigns {
+			bodySt.assigned = true
+		}
 		if s.Body != nil {
-			okB, _ := daBlock(fl, s.Body.List, obj, st)
+			okB, _ := daBlock(fl, s.Body.List, obj, bodySt)
 			if !okB {
 				return false, st
 			}
 		}
+		// Range may execute zero times — assignment in key/value does not
+		// make obj assigned on the exit edge.
 		return true, st
 	case *ast.SwitchStmt:
 		if s.Init != nil {
@@ -437,12 +489,16 @@ func daStmt(fl *funcLower, s ast.Stmt, obj types.Object, st daState) (bool, daSt
 		}
 		allAssigned := true
 		sawCase := false
+		hasDefault := false
 		for _, c := range s.Body.List {
 			cc, ok := c.(*ast.CaseClause)
 			if !ok {
 				continue
 			}
 			sawCase = true
+			if cc.List == nil {
+				hasDefault = true
+			}
 			if !daExprs(fl, cc.List, obj, st.assigned) {
 				return false, st
 			}
@@ -453,6 +509,10 @@ func daStmt(fl *funcLower, s ast.Stmt, obj types.Object, st daState) (bool, daSt
 			allAssigned = allAssigned && stC.assigned
 		}
 		if !sawCase {
+			return true, st
+		}
+		// Without default, a tag may match no case — keep pre-switch assigned.
+		if !hasDefault {
 			return true, st
 		}
 		return true, daState{assigned: st.assigned || allAssigned}
@@ -471,41 +531,68 @@ func daStmt(fl *funcLower, s ast.Stmt, obj types.Object, st daState) (bool, daSt
 				return false, st
 			}
 		}
+		allAssigned := true
+		sawCase := false
+		hasDefault := false
 		for _, c := range s.Body.List {
 			cc, ok := c.(*ast.CaseClause)
 			if !ok {
 				continue
 			}
-			okC, _ := daBlock(fl, cc.Body, obj, st)
+			sawCase = true
+			if cc.List == nil {
+				hasDefault = true
+			}
+			okC, stC := daBlock(fl, cc.Body, obj, st)
 			if !okC {
 				return false, st
 			}
+			allAssigned = allAssigned && stC.assigned
 		}
-		return true, st
+		if !sawCase || !hasDefault {
+			return true, st
+		}
+		return true, daState{assigned: st.assigned || allAssigned}
 	case *ast.SelectStmt:
+		allAssigned := true
+		sawCase := false
+		hasDefault := false
 		for _, c := range s.Body.List {
 			cc, ok := c.(*ast.CommClause)
 			if !ok {
 				continue
 			}
+			sawCase = true
+			if cc.Comm == nil {
+				hasDefault = true
+			}
+			caseSt := st
 			if cc.Comm != nil {
-				if good, st2 := daStmt(fl, cc.Comm, obj, st); !good {
+				var good bool
+				good, caseSt = daStmt(fl, cc.Comm, obj, st)
+				if !good {
 					return false, st
-				} else {
-					_ = st2
 				}
 			}
-			okC, _ := daBlock(fl, cc.Body, obj, st)
+			okC, stC := daBlock(fl, cc.Body, obj, caseSt)
 			if !okC {
 				return false, st
 			}
+			allAssigned = allAssigned && stC.assigned
 		}
-		return true, st
-	case *ast.BranchStmt, *ast.EmptyStmt, *ast.LabeledStmt:
-		if ls, ok := s.(*ast.LabeledStmt); ok {
-			return daStmt(fl, ls.Stmt, obj, st)
+		if !sawCase || !hasDefault {
+			return true, st
 		}
+		return true, daState{assigned: st.assigned || allAssigned}
+	case *ast.BranchStmt:
+		// goto is handled conservatively at valueStructsNeedingZero (bodyHasGoto).
+		// break/continue/fallthrough do not assign.
 		return true, st
+	case *ast.EmptyStmt:
+		return true, st
+	case *ast.LabeledStmt:
+		// Label is a possible goto target: treat as unassigned join.
+		return daStmt(fl, s.Stmt, obj, daState{assigned: false})
 	default:
 		// Unknown statement: conservative.
 		return !astRefersTo(fl, s, obj) || st.assigned, st

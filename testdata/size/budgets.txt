@@ -34,9 +34,11 @@ println	2300
 # direct field access + non-null proofs, BCE + outlined $go.checkIndex/checkSlice,
 # ref local.tee, frequency-ordered func indices, multi-use string lit globals
 # filled by $go.initStrLits (array.new_data is not a Wasm const expr).
-# hello 76→63 KiB, quote 110→87, map 121→95, float 220→176.
+# hello 76→63 KiB, quote 110→87, map 121→95, float 220→177.
+# Soundness hardening (nested struct.new_default, DA/goto/switch, non-null /
+# BCE escape checks) costs ~100–400 B vs the first R7 landing.
 # Headroom ~1.5 KiB (builds jitter by tens of bytes).
 m8_fmt_hello	65000
 m8_fmt_map	97000
-m8_fmt_float	178500
+m8_fmt_float	179000
 m8_fmt_quote	89000

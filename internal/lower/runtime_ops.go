@@ -2498,6 +2498,19 @@ func walkCallsNamed(r ir.Region, needed map[string]bool) {
 		walkCallsNamedExpr(s.Cond, needed)
 		walkCallsNamed(s.Then, needed)
 		walkCallsNamed(s.Else, needed)
+	case *ir.Try:
+		walkCallsNamed(s.Body, needed)
+		walkCallsNamed(s.Handler, needed)
+	case *ir.Switch:
+		walkCallsNamedExpr(s.Tag, needed)
+		for _, c := range s.Cases {
+			walkCallsNamed(c.Body, needed)
+		}
+		walkCallsNamed(s.Default, needed)
+	case *ir.Dispatch:
+		for _, a := range s.Arms {
+			walkCallsNamed(a, needed)
+		}
 	}
 }
 
