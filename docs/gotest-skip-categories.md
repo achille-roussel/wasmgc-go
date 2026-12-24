@@ -6,7 +6,7 @@ suite passes, **646** skip-listed; stdlib packages green with **~1038** per-test
 skips. Priority: functionality first, size later. JSPI always required; CI on
 Node 26.13.1.
 
-**Current (this PR):** `$GOROOT/test` **43** skip-listed; stdlib per-test **6**.
+**Current:** `$GOROOT/test` **40** skip-listed; stdlib per-test **6**.
 Root-cause unlocks: zero-size embed field gets, nil iface assert panic text,
 mono iface subst for type switches, panicwrap for nil `*T` value-method iface
 calls, mixed float/int struct-array packing. Size: `time.unitLookup` (no
@@ -35,7 +35,7 @@ a whole root-cause bucket), report `$GOROOT/test` and stdlib totals vs M10.
 
 ---
 
-## 1. `$GOROOT/test` — 43 skips (was 646 at M10)
+## 1. `$GOROOT/test` — 40 skips (was 646 at M10)
 
 ### By design (keep)
 
@@ -69,7 +69,7 @@ a whole root-cause bucket), report `$GOROOT/test` and stdlib totals vs M10.
 
 | Layer | Before (#73 / #71) | After |
 |---|---:|---:|
-| `$GOROOT/test` skips | 149 | **43** |
+| `$GOROOT/test` skips | 149 | **40** |
 | Stdlib per-test skips | 171 | **6** |
 | m8_fmt_hello (names off) | 250171 | **250407** |
 

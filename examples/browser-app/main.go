@@ -2,7 +2,7 @@
 //
 // Exercises syscall/js DOM wiring, js.FuncOf event listeners (with this/args),
 // JSPI suspension from a DOM click (http.Get, time.Sleep, channels), and a
-// clean keep-alive until the user quits.
+// clean keep-alive until the user quits. See README.md for build and serve.
 package main
 
 import (

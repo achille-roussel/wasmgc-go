@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,7 +15,7 @@ import (
 )
 
 func cmdTest(args []string) int {
-	fs := flag.NewFlagSet("test", flag.ExitOnError)
+	fs := newFlagSet("test", func() { printTestHelp(os.Stderr) })
 	tags := fs.String("tags", "", "comma-separated build tags")
 	run := fs.String("run", "", "run only tests matching this pattern (-test.run)")
 	verbose := fs.Bool("v", false, "verbose test output (-test.v)")
@@ -24,17 +23,21 @@ func cmdTest(args []string) int {
 	goroot := fs.String("goroot", "", "override materialized GOROOT")
 	timeout := fs.Duration("timeout", 120*time.Second, "per-package run timeout")
 	skipDir := fs.String("skipdir", "", "directory of per-package skip.txt trees (default: testdata/gotest/stdlib)")
-	_ = fs.Parse(args)
+	if code := parseFlags(fs, args); code >= 0 {
+		return code
+	}
 
 	pkgs := fs.Args()
 	if len(pkgs) == 0 {
 		fmt.Fprintln(os.Stderr, "wasmgc-go test: missing package import path")
+		fmt.Fprintln(os.Stderr, "Example: wasmgc-go test encoding/json")
+		fmt.Fprintln(os.Stderr, "Run 'wasmgc-go help test' for usage.")
 		return 2
 	}
 
 	root, err := moduleRoot()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "wasmgc-go test: %v\n", err)
 		return 1
 	}
 	skipRoot := *skipDir
@@ -44,10 +47,10 @@ func cmdTest(args []string) int {
 
 	glue, err := findWasmgcJS()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "wasmgc-go test: locate wasmgc.js: %v\n", err)
 		return 1
 	}
-	if err := gotest.EnsureJSPI("node"); err != nil {
+	if err := ensureNodeJSPI(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
