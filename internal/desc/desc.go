@@ -79,7 +79,6 @@ func Populate(mod *ir.Module, prog *load.Program) error {
 		g.stubUnusedDynReflect()
 	}
 	g.scanModule()
-	g.fillMissingGoTypes()
 	if prog != nil {
 		g.collectFromProgram()
 		g.collectNointerface()
@@ -483,33 +482,6 @@ func isFmtPrinterConcrete(key string) bool {
 
 // OpIfaceEq may not exist yet — we use a high-level convention via Str on comparisons.
 // Register need helpers.
-
-// fillMissingGoTypes attaches go/types for keys interned from IfaceAssert
-// (needTypeKey only records the string). Primitive keys use builtinType;
-// named keys resolve from loaded packages so struct extras can emit.
-func (g *gen) fillMissingGoTypes() {
-	for key, tr := range g.types {
-		if tr == nil || tr.goType != nil {
-			continue
-		}
-		if t := builtinType(key); t != nil {
-			tr.goType = t
-			continue
-		}
-		if g.prog == nil {
-			continue
-		}
-		for _, pkg := range g.prog.Packages {
-			if pkg == nil || pkg.Types == nil {
-				continue
-			}
-			if t := findTypeByKey(pkg.Types, key); t != nil {
-				tr.goType = t
-				break
-			}
-		}
-	}
-}
 
 func (g *gen) needTypeKey(key string) {
 	key = strings.TrimPrefix(key, "$go.type.")
