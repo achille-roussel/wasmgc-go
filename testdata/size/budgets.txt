@@ -9,11 +9,18 @@ empty_main	512
 println	2048
 # Round 1 (#95): blank dead Interface kinds and fmt float paths.
 # hello ~250→169 KiB, quote ~265→184, map ~298→218; float stayed ~291.
-# Round 2: packed ReflectTypeName / ReflectImplements tables, Println-only
+# Round 2 (#96): packed ReflectTypeName / ReflectImplements tables, Println-only
 # and constant-format verb prune, dead itab method slots, composite/iface
 # boxed-set closure for fmt. hello 169→96 KiB, quote 184→129, map 218→145,
-# float 291→253. Headroom ~1.7 KiB (builds jitter by tens of bytes).
-m8_fmt_hello	97500
-m8_fmt_map	146800
-m8_fmt_float	254500
-m8_fmt_quote	130500
+# float 291→253.
+# Round 3 (#97): pack panic kind-name blob; skip fmt.pp field closure; prune
+# verbs without scanning fmt internals (keep 'v' for badVerb); intern
+# duplicate data. printReachable collects any-boxes from all export-reachable
+# non-fmt/non-reflect funcs (sound for cross-package boxing / recover / log /
+# sync.Map / chan any). Earlier package-scoped Print* scan was unsound and
+# understated sizes. hello 96→90 KiB, quote 129→125, map 145→140, float 253→248.
+# Headroom ~1.5 KiB (builds jitter by tens of bytes).
+m8_fmt_hello	91300
+m8_fmt_map	141500
+m8_fmt_float	249300
+m8_fmt_quote	126300

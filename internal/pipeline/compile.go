@@ -335,6 +335,9 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	// loops for write-only tables.
 	ir.PackConstStructArrays(mod)
 	ir.PruneUnusedData(mod)
+	// Collapse identical passive data payloads (digit alphabets, "<nil>",
+	// kind-name blobs) onto one segment after unused-data scrub.
+	ir.InternDuplicateData(mod)
 	return mod, nil
 }
 

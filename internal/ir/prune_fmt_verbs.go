@@ -40,7 +40,11 @@ func PruneDeadFmtVerbs(m *Module) {
 		if !strings.HasPrefix(f.Name, "$go.vcopy.") && !strings.HasPrefix(f.Name, "$go.vclone.") {
 			collectFmtFlagSets(f.Body, flagsEverSet)
 		}
-		collectPrintArgVerbs(f.Body, liveVerb)
+		// Constant verbs inside fmt itself (printArg's call fmtPointer(..., 'p'))
+		// are not user format verbs — scanning them kept %p/%x arms in Println.
+		if !strings.HasPrefix(f.Name, "fmt.") {
+			collectPrintArgVerbs(f.Body, liveVerb)
+		}
 	}
 	// Taking fmt.Sprintf (etc.) as a value lowers to ref.func of the $clos
 	// wrapper and an indirect call_ref. Those calls are invisible to the
@@ -66,11 +70,16 @@ func PruneDeadFmtVerbs(m *Module) {
 			if !scanAll && !liveFn[f.Name] {
 				continue
 			}
+			if strings.HasPrefix(f.Name, "fmt.") {
+				continue
+			}
 			collectPrintArgVerbs(f.Body, liveVerb)
 		}
-		if len(liveVerb) == 0 {
-			liveVerb[int64('v')] = true
-		}
+		// Always keep 'v': Print/Println hardcode it, and badVerb re-enters
+		// printArg with verb 'v'. Skipping fmt.* verb collection above would
+		// otherwise leave only format verbs (e.g. %q) and blank fmtString's
+		// 'v' arm → badVerb ↔ printArg recursion.
+		liveVerb[int64('v')] = true
 		for _, f := range m.Funcs {
 			switch f.Name {
 			case "fmt.(*pp).fmtString", "fmt.(*pp).fmtBool", "fmt.(*pp).fmtInteger",
@@ -293,6 +302,11 @@ func foldVerbIf(iff *If, liveVerb map[int64]bool, flags map[string]bool) []Stmt 
 		pruneVerbRegion(iff.Else, liveVerb, flags)
 		return regionStmts(iff.Else)
 	}
+	// i32.or (i32.eq verb, 'o') (i32.eq verb, 'O') — drop when every verb is dead.
+	if allOrVerbsDead(iff.Cond, liveVerb) {
+		pruneVerbRegion(iff.Else, liveVerb, flags)
+		return regionStmts(iff.Else)
+	}
 	// Direct flag reads: if struct.get … sharpV { A } else { B }.
 	// Only when the flag field is never written. Do not touch `if scL2`
 	// name-conds that assign sc2 = plusV/sharpV — those must stay.
@@ -309,10 +323,35 @@ func verbOrFlagDead(cond Expr, liveVerb map[int64]bool, flags map[string]bool) b
 	if kind, ok := condKindEq(cond); ok && kind > 32 && !liveVerb[kind] {
 		return true
 	}
+	if allOrVerbsDead(cond, liveVerb) {
+		return true
+	}
 	if field, ok := condFlagGet(cond); ok && !flags[field] {
 		return true
 	}
 	return false
+}
+
+// allOrVerbsDead reports i32.or(i32.eq tag, C…) where every C is a fmt verb
+// rune (>32) absent from liveVerb. Kind or-chains (1..26) return false.
+func allOrVerbsDead(cond Expr, liveVerb map[int64]bool) bool {
+	in, ok := cond.(*Instr)
+	if !ok || in.Op != OpI32Or {
+		return false
+	}
+	kinds := collectOrKinds(in)
+	if len(kinds) == 0 {
+		return false
+	}
+	for _, k := range kinds {
+		if k <= 32 {
+			return false
+		}
+		if liveVerb[k] {
+			return false
+		}
+	}
+	return true
 }
 
 // condFlagGet matches `struct.get $go.struct.fmt.fmtFlags FIELD …` used as if cond.

@@ -376,6 +376,13 @@ func (g *gen) closeLiveConcreteFields() {
 	var queue []pair
 	seen := map[string]bool{}
 	for key := range g.liveAnyConcretes {
+		// fmt.pp / fmt.fmt / buffer are boxed by the printer pool, not by
+		// Println arguments. Expanding their int/[]uint8 fields into
+		// liveAnyConcretes kept Interface Int arms and fmtInteger alive
+		// for fmt.Println("hello").
+		if isFmtPrinterConcrete(key) {
+			continue
+		}
 		var typ types.Type
 		if tr := g.types[key]; tr != nil {
 			typ = tr.goType
@@ -460,6 +467,17 @@ func (g *gen) closeLiveConcreteFields() {
 			add(st.Field(i).Type())
 		}
 	}
+}
+
+// isFmtPrinterConcrete reports fmt printer / buffer types that the pool
+// boxes as any. Their fields must not seed liveAnyConcretes — those are
+// not user Println arguments.
+func isFmtPrinterConcrete(key string) bool {
+	switch strings.TrimPrefix(key, "*") {
+	case "fmt.pp", "fmt.fmt", "fmt.fmtFlags", "fmt.buffer":
+		return true
+	}
+	return false
 }
 
 // OpIfaceEq may not exist yet — we use a high-level convention via Str on comparisons.

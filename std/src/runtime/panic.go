@@ -74,65 +74,61 @@ func panicTypeAssertNil(src, want string) {
 	throwPanic(panicErr("interface conversion: " + src + " is nil, not " + want))
 }
 
+// assertKindNames packs reflect.Kind names for kinds 1..26 as
+// length-prefixed UTF-8 (u8 len + bytes). A switch of string literals
+// duplicated every name into the data section (~2.5 KiB of code+data);
+// one blob + a scan keeps panicTypeAssertTypes lean without pulling reflect.
+const assertKindNames = "" +
+	"\x04bool" +
+	"\x03int" +
+	"\x04int8" +
+	"\x05int16" +
+	"\x05int32" +
+	"\x05int64" +
+	"\x04uint" +
+	"\x05uint8" +
+	"\x06uint16" +
+	"\x06uint32" +
+	"\x06uint64" +
+	"\x07uintptr" +
+	"\x07float32" +
+	"\x07float64" +
+	"\x09complex64" +
+	"\x0acomplex128" +
+	"\x05array" +
+	"\x04chan" +
+	"\x04func" +
+	"\x09interface" +
+	"\x03map" +
+	"\x03ptr" +
+	"\x05slice" +
+	"\x06string" +
+	"\x06struct" +
+	"\x0eunsafe.Pointer"
+
 // panicTypeAssertTypes reports a failed concrete type assertion.
 // kind is $go.type.kind (abi/reflect); message contains "GOT, not WANT"
-// so GOROOT recover3 checks match. Kind→name is inlined (no helper) so
-// EnsurePanic re-link does not duplicate a second symbol.
+// so GOROOT recover3 checks match. Kind→name scans assertKindNames
+// inlined (no helper) so EnsurePanic re-link does not duplicate a symbol.
 func panicTypeAssertTypes(kind int32, want string) {
 	got := "?"
-	switch kind {
-	case 1:
-		got = "bool"
-	case 2:
-		got = "int"
-	case 3:
-		got = "int8"
-	case 4:
-		got = "int16"
-	case 5:
-		got = "int32"
-	case 6:
-		got = "int64"
-	case 7:
-		got = "uint"
-	case 8:
-		got = "uint8"
-	case 9:
-		got = "uint16"
-	case 10:
-		got = "uint32"
-	case 11:
-		got = "uint64"
-	case 12:
-		got = "uintptr"
-	case 13:
-		got = "float32"
-	case 14:
-		got = "float64"
-	case 15:
-		got = "complex64"
-	case 16:
-		got = "complex128"
-	case 17:
-		got = "array"
-	case 18:
-		got = "chan"
-	case 19:
-		got = "func"
-	case 20:
-		got = "interface"
-	case 21:
-		got = "map"
-	case 22:
-		got = "ptr"
-	case 23:
-		got = "slice"
-	case 24:
-		got = "string"
-	case 25:
-		got = "struct"
-	case 26:
-		got = "unsafe.Pointer"
+	if kind >= 1 && kind <= 26 {
+		s := assertKindNames
+		for k := int32(1); k <= 26; k++ {
+			if len(s) == 0 {
+				break
+			}
+			n := int(s[0])
+			s = s[1:]
+			if n < 0 || n > len(s) {
+				break
+			}
+			if k == kind {
+				got = s[:n]
+				break
+			}
+			s = s[n:]
+		}
 	}
 	if want == "" {
 		want = "?"
