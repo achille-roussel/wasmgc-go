@@ -305,6 +305,10 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	// methods (reflect.Type.FieldByName, …) can DCE.
 	ir.PruneUnusedItabMethods(mod)
 	ir.PruneUnreachable(mod)
+	// After Field/FieldByName DCE, replace per-type $go.fieldName.* with a
+	// shared empty stub so name blobs die (fmt %v does not need names).
+	desc.PruneUnusedFieldNames(mod)
+	ir.PruneUnreachable(mod)
 	// LookupSynthAddr tables only if still reachable (bug260). Else strip nop calls.
 	hadLookup := mod.LookupFunc("runtime.LookupSynthAddr") != nil
 	if err := rtlink.EnsureSynthAddr(mod, rewriteDir, mapHold); err != nil {
@@ -324,6 +328,8 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	ir.PruneDeadInits(mod)
 	ir.PruneUnreachable(mod)
 	ir.PruneUnusedItabMethods(mod)
+	ir.PruneUnreachable(mod)
+	desc.PruneUnusedFieldNames(mod)
 	ir.PruneUnreachable(mod)
 	// Drop TypeDefs only interned by dead bodies (Call's $go.func.* sigs).
 	ir.PruneUnusedTypes(mod)

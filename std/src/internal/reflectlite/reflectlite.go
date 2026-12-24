@@ -474,11 +474,21 @@ func (t *rtype) Comparable() bool {
 	case Slice, Map, Func:
 		return false
 	case Array:
-		return t.Elem().Comparable()
+		if t.rt == nil {
+			return true
+		}
+		et := wrap(runtime.ReflectSliceElem(runtime.ReflectExtra(t.rt)))
+		return et != nil && et.Comparable()
 	case Struct:
-		n := t.NumField()
+		// Prefer ReflectStructFieldType over Field() so errors.Is does not
+		// keep field-name metadata alive (same rationale as reflect.Comparable).
+		if t.rt == nil {
+			return true
+		}
+		extra := runtime.ReflectExtra(t.rt)
+		n := runtime.ReflectStructNumField(extra)
 		for i := 0; i < n; i++ {
-			ft := t.Field(i).Type
+			ft := wrap(runtime.ReflectStructFieldType(extra, i))
 			if ft == nil || !ft.Comparable() {
 				return false
 			}

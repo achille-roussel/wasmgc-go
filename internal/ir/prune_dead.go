@@ -710,11 +710,17 @@ func isEmptyInit(f *Func) bool {
 		return false
 	}
 	for _, s := range seq.Stmts {
-		switch s.(type) {
+		switch s := s.(type) {
 		case *Return:
 			continue
 		case *VarDef:
 			continue
+		case *ExprStmt:
+			// Scrubbed write-only stores leave `drop N` residues; treat as empty.
+			if in, ok := s.X.(*Instr); ok && in.Op == OpDrop {
+				continue
+			}
+			return false
 		default:
 			return false
 		}

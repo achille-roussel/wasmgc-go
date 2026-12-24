@@ -277,63 +277,75 @@ func (g *gen) reflectMethodByNameConstants() map[string]bool {
 	names := map[string]bool{}
 	ok := true
 	for fnName := range live {
-		if isReflectMethodAPI(fnName) {
-			if strings.HasSuffix(fnName, "MethodByName") {
-				byName = true
-			} else if strings.HasSuffix(fnName, ".Method") || fnName == "reflect.Value.Method" {
-				index = true
-			}
+		// Presence of Method in the live set alone is not enough: MethodByName
+		// used to call Method(i) internally. Only a real Method(index) *call
+		// site* outside MethodByName bodies forces keep-all.
+		if isReflectMethodAPI(fnName) && strings.HasSuffix(fnName, "MethodByName") {
+			byName = true
+		}
+		// Do not scan MethodByName bodies for Method(index) calls — those are
+		// the name-lookup implementation, not user enumeration.
+		if isReflectMethodAPI(fnName) && strings.HasSuffix(fnName, "MethodByName") {
+			continue
 		}
 		f := g.mod.LookupFunc(fnName)
 		if f == nil || f.Body == nil {
 			continue
 		}
-		walkRegion(f.Body, func(e ir.Expr) {
-			in, okE := e.(*ir.Instr)
-			if !okE {
+		// lowerArgsWithSig assigns every string arg to a fresh temp before the
+		// call, so resolve Name temps to string.lit definitions in this body.
+		strOf := stringLitTemps(f.Body)
+		var walk func(ir.Region)
+		walk = func(r ir.Region) {
+			if r == nil || !ok {
 				return
 			}
-			switch in.Op {
-			case ir.OpCall:
-				if !isReflectMethodAPI(in.Func) {
-					return
-				}
-				if strings.HasSuffix(in.Func, "MethodByName") {
-					byName = true
-					if len(in.Args) < 1 {
-						ok = false
-						return
+			switch r := r.(type) {
+			case *ir.Seq:
+				for _, s := range r.Stmts {
+					if a, okA := s.(*ir.Assign); okA {
+						if in, okI := a.Rhs.(*ir.Instr); okI {
+							noteMethodByNameCall(in, strOf, &byName, &index, names, &ok)
+						}
 					}
-					s, isLit := stringConstArg(in.Args[len(in.Args)-1])
-					if !isLit {
-						ok = false
-						return
+					if es, okE := s.(*ir.ExprStmt); okE {
+						if in, okI := es.X.(*ir.Instr); okI {
+							noteMethodByNameCall(in, strOf, &byName, &index, names, &ok)
+						}
 					}
-					names[s] = true
-					return
-				}
-				index = true
-			case ir.OpIfaceCall:
-				if !isReflectMethodSelector(in.Func) {
-					return
-				}
-				if in.Func == "MethodByName" {
-					byName = true
-					if len(in.Args) < 1 {
-						ok = false
-						return
+					if ret, okR := s.(*ir.Return); okR {
+						for _, e := range ret.Results {
+							if in, okI := e.(*ir.Instr); okI {
+								noteMethodByNameCall(in, strOf, &byName, &index, names, &ok)
+							}
+						}
 					}
-					s, isLit := stringConstArg(in.Args[len(in.Args)-1])
-					if !isLit {
-						ok = false
-						return
+					if reg, okR := s.(ir.Region); okR {
+						walk(reg)
 					}
-					names[s] = true
-					return
 				}
-				index = true
+			case *ir.Block:
+				walk(r.Body)
+			case *ir.Loop:
+				walk(r.Body)
+			case *ir.If:
+				walk(r.Then)
+				walk(r.Else)
+			case *ir.Switch:
+				for _, c := range r.Cases {
+					walk(c.Body)
+				}
+				walk(r.Default)
+			case *ir.Try:
+				walk(r.Body)
+				walk(r.Handler)
+			case *ir.Dispatch:
+				for _, arm := range r.Arms {
+					walk(arm)
+				}
 			}
-		})
+		}
+		walk(f.Body)
 		if !ok {
 			return nil
 		}
@@ -344,9 +356,151 @@ func (g *gen) reflectMethodByNameConstants() map[string]bool {
 	return names
 }
 
-func stringConstArg(e ir.Expr) (string, bool) {
-	if c, ok := e.(*ir.Const); ok && c.Op == ir.OpStringLit {
-		return c.Str, true
+// noteMethodByNameCall records Method / MethodByName uses on in (and nested
+// call exprs in its args — shallow: only in itself).
+func noteMethodByNameCall(in *ir.Instr, strOf map[string]string, byName, index *bool, names map[string]bool, ok *bool) {
+	if in == nil || !*ok {
+		return
+	}
+	switch in.Op {
+	case ir.OpCall:
+		if !isReflectMethodAPI(in.Func) {
+			return
+		}
+		if strings.HasSuffix(in.Func, "MethodByName") {
+			*byName = true
+			if len(in.Args) < 1 {
+				*ok = false
+				return
+			}
+			s, isLit := stringConstArg(in.Args[len(in.Args)-1], strOf)
+			if !isLit {
+				*ok = false
+				return
+			}
+			names[s] = true
+			return
+		}
+		*index = true
+	case ir.OpIfaceCall:
+		if !isReflectMethodSelector(in.Func) {
+			return
+		}
+		if in.Func == "MethodByName" {
+			*byName = true
+			if len(in.Args) < 1 {
+				*ok = false
+				return
+			}
+			s, isLit := stringConstArg(in.Args[len(in.Args)-1], strOf)
+			if !isLit {
+				*ok = false
+				return
+			}
+			names[s] = true
+			return
+		}
+		*index = true
+	case ir.OpCallRef:
+		if !callRefIsReflectMethod(in) {
+			return
+		}
+		n := ifaceFnName(in.Type)
+		if strings.HasSuffix(n, ".MethodByName") {
+			*byName = true
+			if len(in.Args) < 1 {
+				*ok = false
+				return
+			}
+			s, isLit := stringConstArg(in.Args[len(in.Args)-1], strOf)
+			if !isLit {
+				*ok = false
+				return
+			}
+			names[s] = true
+			return
+		}
+		*index = true
+	}
+}
+
+// stringLitTemps maps temp/var names assigned from string.lit in r.
+func stringLitTemps(r ir.Region) map[string]string {
+	out := map[string]string{}
+	var walk func(ir.Region)
+	walk = func(r ir.Region) {
+		if r == nil {
+			return
+		}
+		switch r := r.(type) {
+		case *ir.Seq:
+			for _, s := range r.Stmts {
+				if a, ok := s.(*ir.Assign); ok && len(a.Lhs) == 1 {
+					if str, ok := stringConstArg(a.Rhs, nil); ok {
+						if n := a.Lhs[0].Name; n != "" {
+							out[n] = str
+						}
+						if a.Lhs[0].Temp != nil && a.Lhs[0].Temp.Name != "" {
+							out[a.Lhs[0].Temp.Name] = str
+						}
+					}
+				}
+				if reg, ok := s.(ir.Region); ok {
+					walk(reg)
+				}
+			}
+		case *ir.Block:
+			walk(r.Body)
+		case *ir.Loop:
+			walk(r.Body)
+		case *ir.If:
+			walk(r.Then)
+			walk(r.Else)
+		case *ir.Switch:
+			for _, c := range r.Cases {
+				walk(c.Body)
+			}
+			walk(r.Default)
+		case *ir.Try:
+			walk(r.Body)
+			walk(r.Handler)
+		case *ir.Dispatch:
+			for _, arm := range r.Arms {
+				walk(arm)
+			}
+		}
+	}
+	walk(r)
+	return out
+}
+
+func stringConstArg(e ir.Expr, strOf map[string]string) (string, bool) {
+	switch e := e.(type) {
+	case *ir.Const:
+		if e.Op == ir.OpStringLit {
+			return e.Str, true
+		}
+	case *ir.Instr:
+		// Lowering emits string.lit as *Instr, not *Const.
+		if e.Op == ir.OpStringLit {
+			return e.Str, true
+		}
+	case *ir.Name:
+		if strOf != nil {
+			if s, ok := strOf[e.Raw]; ok {
+				return s, true
+			}
+			if e.Temp != nil {
+				if s, ok := strOf[e.Temp.Name]; ok {
+					return s, true
+				}
+			}
+			if e.Var != nil {
+				if s, ok := strOf[e.Var.Name]; ok {
+					return s, true
+				}
+			}
+		}
 	}
 	return "", false
 }
