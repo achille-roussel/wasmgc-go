@@ -5,7 +5,16 @@
 // memory; codegen fills valueOfString / valueToString.
 package js
 
-import "errors"
+import (
+	"errors"
+	"runtime"
+)
+
+// Host-invoked callbacks (setTimeout, DOM events, Promise.then) run under
+// WebAssembly.promising, so JSPI suspension works and JS sees a Promise.
+// Synchronous Go→JS→Go callbacks (Array.map / forEach during js.call)
+// return the plain value on the same turn and cannot suspend across that
+// sync JS frame (JSPI spec limitation).
 
 // Value is a JavaScript value. The compiler maps this named type to externref.
 type Value struct{}
@@ -103,44 +112,63 @@ func Undefined() Value {
 }
 
 // ValueOf converts a Go value to a JS value (subset of upstream).
-// Strings, bools, and numbers are supported. js.Value and Func must not
-// be passed through any — use SetValue / CallValue / InvokeValue with
-// the Value (or Func.Value) directly.
+// Supported: nil, bool, numbers, string, Value, Func, *Func, []any, map[string]any.
 func ValueOf(x any) Value {
-	if x == nil {
+	switch x := x.(type) {
+	case nil:
 		return Null()
+	case Value:
+		return x
+	case Func:
+		return x.Value
+	case *Func:
+		if x == nil {
+			return Null()
+		}
+		return x.Value
+	case bool:
+		return Bool(x)
+	case string:
+		return valueOfString(x)
+	case float64:
+		return Float(x)
+	case float32:
+		return Float(float64(x))
+	case int:
+		return Float(float64(x))
+	case int8:
+		return Float(float64(x))
+	case int16:
+		return Float(float64(x))
+	case int32:
+		return Float(float64(x))
+	case int64:
+		return Float(float64(x))
+	case uint:
+		return Float(float64(x))
+	case uint8:
+		return Float(float64(x))
+	case uint16:
+		return Float(float64(x))
+	case uint32:
+		return Float(float64(x))
+	case uint64:
+		return Float(float64(x))
+	case []any:
+		a := Global().Get("Array").New(len(x))
+		for i, v := range x {
+			a.SetIndex(i, ValueOf(v))
+		}
+		return a
+	case map[string]any:
+		o := Global().Get("Object").New()
+		for k, v := range x {
+			o.SetValue(k, ValueOf(v))
+		}
+		return o
+	default:
+		panic("syscall/js: ValueOf of unsupported type")
 	}
-	if s, ok := x.(string); ok {
-		return valueOfString(s)
-	}
-	if b, ok := x.(bool); ok {
-		return Bool(b)
-	}
-	if f, ok := x.(float64); ok {
-		return Float(f)
-	}
-	if f, ok := x.(float32); ok {
-		return Float(float64(f))
-	}
-	if i, ok := x.(int); ok {
-		return Float(float64(i))
-	}
-	if i, ok := x.(int32); ok {
-		return Float(float64(i))
-	}
-	if i, ok := x.(int64); ok {
-		return Float(float64(i))
-	}
-	if u, ok := x.(uint); ok {
-		return Float(float64(u))
-	}
-	if u, ok := x.(uint32); ok {
-		return Float(float64(u))
-	}
-	if u, ok := x.(uint64); ok {
-		return Float(float64(u))
-	}
-	panic("syscall/js: ValueOf of unsupported type")
 }
 
 func Bool(x bool) Value {
@@ -158,8 +186,7 @@ func (v Value) Get(name string) Value {
 	return jsGet(v, valueOfString(name))
 }
 
-// Set sets a property. x is converted with ValueOf (string, bool, number, Func).
-// To set an existing js.Value, use SetValue (Value cannot round-trip through any).
+// Set sets a property. x is converted with ValueOf.
 func (v Value) Set(name string, x any) {
 	jsSet(v, valueOfString(name), ValueOf(x))
 }
@@ -320,10 +347,9 @@ func (e Error) Error() string {
 }
 
 // Func is a Go function exposed to JavaScript via js.makeFunc + _jsCallback.
-// Only embeds Value (externref): an extra i32 field breaks reflect field
-// accessors for mixed externref/i32 structs.
 type Func struct {
 	Value
+	id int32
 }
 
 var (
@@ -331,31 +357,33 @@ var (
 	funcNextID int32 = 1
 )
 
-const goFuncIDProp = "__goFuncId"
-
 // FuncOf returns a function that can be passed to JS (docs/design/07).
 // The host invokes export _jsCallback(id, this, args); this package
 // dispatches to fn with the JS this value and argument list.
-// Prefer CallValue/InvokeValue/SetValue when passing the result to JS —
-// Func cannot round-trip through any (ValueOf) when its type descriptor
-// is not boxed elsewhere.
+// ValueOf accepts Func (and therefore Call / Invoke / Set do too).
+//
+// Host-invoked callbacks run as their own promising turn (JSPI may suspend).
+// Callbacks fired synchronously from a Go→JS call return immediately and
+// must not suspend.
 func FuncOf(fn func(this Value, args []Value) any) Func {
 	id := funcNextID
 	funcNextID++
 	funcTable[id] = fn
+	runtime.JSCallbackAdd()
 	v := jsMakeFunc(id)
-	// Stash id for Release (Func cannot carry an i32 field beside externref).
-	jsSet(v, valueOfString(goFuncIDProp), Float(float64(id)))
-	return Func{Value: v}
+	return Func{Value: v, id: id}
 }
 
 // Release drops the Go callback so later host calls are no-ops.
 func (f Func) Release() {
-	id := int32(f.Get(goFuncIDProp).Int())
-	if id == 0 {
+	if f.id == 0 {
 		return
 	}
-	delete(funcTable, id)
+	if _, ok := funcTable[f.id]; !ok {
+		return
+	}
+	delete(funcTable, f.id)
+	runtime.JSCallbackDrop()
 }
 
 // _jsCallback is exported as "_jsCallback" for the host (DCE seeds the export

@@ -30,6 +30,45 @@ func main() {
 		os.Exit(1)
 	}
 
+	// CopyBytesToJS / CopyBytesToGo against a Uint8Array.
+	u8 := js.Global().Get("Uint8Array").New(4)
+	if n := js.CopyBytesToJS(u8, []byte{1, 2, 3, 4}); n != 4 {
+		println("copy to js fail", n)
+		os.Exit(1)
+	}
+	dst := make([]byte, 4)
+	if m := js.CopyBytesToGo(dst, u8); m != 4 || dst[0] != 1 || dst[3] != 4 {
+		println("copy to go fail", m, dst[0], dst[3])
+		os.Exit(1)
+	}
+	println("copy ok")
+
+	// ValueOf(Func): Function.Invoke(f) boxes Func through any (GOROOT issue38093).
+	invoked := make(chan struct{})
+	inv := js.FuncOf(func(this js.Value, args []js.Value) any {
+		close(invoked)
+		return nil
+	})
+	ctor := js.Global().Get("Function").New("cb", "cb();")
+	ctor.Invoke(inv)
+	<-invoked
+	inv.Release()
+	println("invoke func ok")
+
+	// Promise.then fires the FuncOf callback asynchronously.
+	thenDone := make(chan int, 1)
+	thenCB := js.FuncOf(func(this js.Value, args []js.Value) any {
+		n := 0
+		if len(args) > 0 {
+			n = args[0].Int()
+		}
+		thenDone <- n
+		return nil
+	})
+	js.Global().Get("Promise").Call("resolve", 9).CallValue("then", thenCB.Value)
+	println("then", <-thenDone)
+	thenCB.Release()
+
 	// Async promising path + JSPI park (Sleep) + channel from setTimeout.
 	done := make(chan int, 1)
 	cb := js.FuncOf(func(this js.Value, args []js.Value) any {

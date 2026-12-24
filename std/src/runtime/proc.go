@@ -22,11 +22,11 @@ const (
 // The Wasm global $g is shared across JSPI activations; park save/restore is
 // emitted around the park import (see gopark and the jspi-sched prototype).
 type g struct {
-	id         int32
-	park       int32
-	panic      *panicObj
-	recoverOk  int32
-	sel        *select_
+	id              int32
+	park            int32
+	panic           *panicObj
+	recoverOk       int32
+	sel             *select_
 	waiting         int32 // 1 while parked on a channel/sema/select
 	deferDepth      int32 // nested runtime.deferRun count
 	deferStartDepth int32 // deferDepth at current deferRun entry (defer recover)
@@ -186,12 +186,6 @@ func goexitDone() {
 	fatal("no goroutines (main called runtime.Goexit) - deadlock!")
 }
 
-// jsCallbacksLive reports whether the module exports _jsCallback (FuncOf).
-// Codegen fills this: 1 when syscall/js.FuncOf is reachable, else 0.
-// A JS event, setTimeout, or Promise reaction may then ready a parked
-// goroutine, so channel/mutex parks are not deadlocks.
-func jsCallbacksLive() int32
-
 // checkDeadlock panics if this park would leave nothing runnable and nothing
 // that can call ready. Host-callback parks are exempt (04).
 func checkDeadlock(reason int32) {
@@ -204,7 +198,8 @@ func checkDeadlock(reason int32) {
 	if reason == waitReasonGosched {
 		return
 	}
-	// Live js.FuncOf → export _jsCallback: the host may ready a waiter.
+	// Registered js.Func callbacks (not merely reachable FuncOf) may ready
+	// a waiter from a JS event, setTimeout, or Promise reaction.
 	if jsCallbacksLive() != 0 {
 		return
 	}

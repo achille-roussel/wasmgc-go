@@ -1413,10 +1413,9 @@ func TestRangeUTF8E2E(t *testing.T) {
 	runM2(t, "range_utf8", "97\n9786\n65533\n3\n", 0)
 }
 
-// TestM9HTTPGetE2E: http.Get of a local Node http server returns the body
-// via fetch (docs/design/09). Passes the server URL as os.Args[0].
-// TestJSCallbackArgsE2E: FuncOf forwards this/args, InstanceOf, async
-// setTimeout + JSPI Sleep, and http.Get from a host callback.
+// TestJSCallbackArgsE2E: FuncOf forwards this/args, InstanceOf, CopyBytes,
+// ValueOf(Func) via Invoke, Promise.then, async setTimeout + JSPI Sleep,
+// and http.Get from a host callback.
 func TestJSCallbackArgsE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
@@ -1425,7 +1424,52 @@ func TestJSCallbackArgsE2E(t *testing.T) {
 		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
 	}
 	url := startJSCallbackHTTPServer(t)
-	runM8Args(t, "js_callback_args", "sum 7\nasync 42\nhttp from-callback\nok\n", 0, []string{url})
+	runM8Args(t, "js_callback_args", "sum 7\ncopy ok\ninvoke func ok\nthen 9\nasync 42\nhttp from-callback\nok\n", 0, []string{url})
+}
+
+// TestJSValueOfFuncE2E: ValueOf accepts js.Func / *Func so Invoke, Call, and
+// Set can pass a callback through any (GOROOT issue38093).
+func TestJSValueOfFuncE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "js_valueof_func", "invoke 1\ntimeout 0\nset 3 13\nptr 4 14\nvalueof ok\n", 0)
+}
+
+// TestJSFuncOfMinE2E compiles a program that only imports syscall/js and
+// registers a FuncOf callback (ValueOf type descriptors must be emitted).
+func TestJSFuncOfMinE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "js_funcof_min", "min\n", 0)
+}
+
+// TestJSCallbackReturnE2E: FuncOf callbacks may return js.Value, Func,
+// primitives, nil, []any, and map[string]any.
+func TestJSCallbackReturnE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "js_callback_return", "val v\nfunc fn\nprim 7\nnil ok\nslice 3 a v\nmap 3 z\n", 0)
+}
+
+// TestJSDeadlockAfterReleaseE2E: after every Func is Released, a channel
+// park with no timer is a deadlock (exit 2), even if FuncOf is reachable.
+func TestJSDeadlockAfterReleaseE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM7(t, "js_deadlock_release", "fatal error: all goroutines are asleep - deadlock!\n", "", 2)
+}
+
+// TestJSReleaseIDNotOnJSObjectE2E: Func.Release uses the Go id field, not a
+// mutable JS property on the function object.
+func TestJSReleaseIDNotOnJSObjectE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "js_release_id", "release ok\n", 0)
 }
 
 func startJSCallbackHTTPServer(t *testing.T) string {
@@ -1544,6 +1588,8 @@ func TestNodeCLIExampleE2E(t *testing.T) {
 	}
 }
 
+// TestM9HTTPGetE2E: http.Get of a local Node http server returns the body
+// via fetch (docs/design/09). Passes the server URL as os.Args[0].
 func TestM9HTTPGetE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")

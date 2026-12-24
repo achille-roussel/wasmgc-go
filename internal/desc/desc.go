@@ -55,15 +55,15 @@ func Populate(mod *ir.Module, prog *load.Program) error {
 		return fmt.Errorf("desc.Populate: nil module")
 	}
 	g := &gen{
-		mod:         mod,
-		prog:        prog,
-		types:       map[string]*typeRec{},
-		itabs:       map[string]*itabRec{},
-		ifaces:      map[string]bool{},
-		asserts:     map[string]bool{},
-		wrappers:    map[string]bool{},
-		equals:      map[string]bool{},
-		boxes:       map[string]bool{},
+		mod:              mod,
+		prog:             prog,
+		types:            map[string]*typeRec{},
+		itabs:            map[string]*itabRec{},
+		ifaces:           map[string]bool{},
+		asserts:          map[string]bool{},
+		wrappers:         map[string]bool{},
+		equals:           map[string]bool{},
+		boxes:            map[string]bool{},
 		nointerface:      map[string]bool{},
 		liveAnyConcretes: map[string]bool{},
 		assertItabs:      map[string]bool{},
@@ -79,6 +79,7 @@ func Populate(mod *ir.Module, prog *load.Program) error {
 		g.stubUnusedDynReflect()
 	}
 	g.scanModule()
+	g.fillMissingGoTypes()
 	if prog != nil {
 		g.collectFromProgram()
 		g.collectNointerface()
@@ -131,15 +132,15 @@ type methodSlot struct {
 }
 
 type gen struct {
-	mod          *ir.Module
-	prog         *load.Program
-	types        map[string]*typeRec
-	itabs        map[string]*itabRec
-	ifaces       map[string]bool // iface keys needed for OpIfaceCall (itabtype)
-	asserts      map[string]bool // iface keys that are OpIfaceAssert destinations
-	wrappers     map[string]bool
-	equals       map[string]bool
-	boxes        map[string]bool
+	mod              *ir.Module
+	prog             *load.Program
+	types            map[string]*typeRec
+	itabs            map[string]*itabRec
+	ifaces           map[string]bool // iface keys needed for OpIfaceCall (itabtype)
+	asserts          map[string]bool // iface keys that are OpIfaceAssert destinations
+	wrappers         map[string]bool
+	equals           map[string]bool
+	boxes            map[string]bool
 	nointerface      map[string]bool // //go:nointerface methods (fn.String() keys)
 	liveAnyConcretes map[string]bool // concretes boxed as any from live funcs
 	assertItabs      map[string]bool // itab globals live asserts may global.get
@@ -482,6 +483,33 @@ func isFmtPrinterConcrete(key string) bool {
 
 // OpIfaceEq may not exist yet — we use a high-level convention via Str on comparisons.
 // Register need helpers.
+
+// fillMissingGoTypes attaches go/types for keys interned from IfaceAssert
+// (needTypeKey only records the string). Primitive keys use builtinType;
+// named keys resolve from loaded packages so struct extras can emit.
+func (g *gen) fillMissingGoTypes() {
+	for key, tr := range g.types {
+		if tr == nil || tr.goType != nil {
+			continue
+		}
+		if t := builtinType(key); t != nil {
+			tr.goType = t
+			continue
+		}
+		if g.prog == nil {
+			continue
+		}
+		for _, pkg := range g.prog.Packages {
+			if pkg == nil || pkg.Types == nil {
+				continue
+			}
+			if t := findTypeByKey(pkg.Types, key); t != nil {
+				tr.goType = t
+				break
+			}
+		}
+	}
+}
 
 func (g *gen) needTypeKey(key string) {
 	key = strings.TrimPrefix(key, "$go.type.")

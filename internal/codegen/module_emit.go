@@ -444,18 +444,6 @@ func (g *gen) emitFuncBodies() error {
 		case f.Name == "syscall.js.valueToString" && g.fillJSValueToString:
 			g.wm.AddCode(g.bodyJSValueToString())
 			continue
-		case f.Name == "runtime.jsCallbacksLive" && emptyPrintBody(f):
-			// 1 when FuncOf/_jsCallback is in the module (host may ready parkers).
-			live := int32(0)
-			if cb := g.m.LookupFunc("syscall.js._jsCallback"); cb != nil {
-				live = 1
-			} else if g.m.LookupFunc("syscall.js.FuncOf") != nil || g.m.LookupFunc("syscall.js.jsMakeFunc") != nil {
-				live = 1
-			}
-			enc := wasm.NewEncoder()
-			enc.I32Const(live)
-			g.wm.AddCode(wasm.CodeFrom(nil, enc))
-			continue
 		case f.Name == "runtime.panicIndex" && g.fillPanicIndex:
 			if g.hasEH {
 				g.wm.AddCode(g.bodyPanicMsg("runtime error: index out of range"))

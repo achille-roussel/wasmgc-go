@@ -664,6 +664,15 @@ func (g *gen) reachableFuncs() map[string]bool {
 			}
 		}
 	}
+	// Host invokes _jsCallback; DCE exports it only after desc.Populate.
+	// Without this seed, syscall.js.ValueOf looks dead and IfaceAssert
+	// never intern $go.type.bool / $go.type.syscall.js.Func (min FuncOf).
+	if g.mod.LookupFunc("syscall.js.FuncOf") != nil || g.mod.LookupFunc("syscall.js.jsMakeFunc") != nil {
+		if f := g.mod.LookupFunc("syscall.js._jsCallback"); f != nil && !live[f.Name] {
+			live[f.Name] = true
+			q = append(q, f.Name)
+		}
+	}
 	for len(q) > 0 {
 		fn := q[0]
 		q = q[1:]

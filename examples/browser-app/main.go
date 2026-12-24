@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync"
 	"syscall/js"
 	"time"
 )
@@ -57,6 +58,7 @@ func main() {
 	}
 
 	quit := make(chan struct{})
+	var quitOnce sync.Once
 	ticks := make(chan string, 4)
 
 	// DOM click handler suspends via JSPI: http.Get (fetch) on this promising turn.
@@ -92,7 +94,7 @@ func main() {
 
 	onQuit := js.FuncOf(func(this js.Value, args []js.Value) any {
 		status.Set("textContent", "bye")
-		close(quit)
+		quitOnce.Do(func() { close(quit) })
 		return nil
 	})
 	btnQuit.CallValue("addEventListener", js.ValueOf("click"), onQuit.Value)
