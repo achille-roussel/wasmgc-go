@@ -316,6 +316,13 @@ func PruneUnreachable(m *Module) {
 			f.Export = "_jsCallback"
 			liveFn[f.Name] = true
 		}
+		// checkDeadlock reads this; keep the body-less decl for codegen fill.
+		markFn := func(name string) {
+			if f := m.LookupFunc(name); f != nil {
+				liveFn[name] = true
+			}
+		}
+		markFn("runtime.jsCallbacksLive")
 	}
 	out := m.Funcs[:0]
 	for _, f := range m.Funcs {
@@ -535,6 +542,7 @@ func reachableWalk(m *Module, skipItabFrom map[string]bool) (liveFn, liveGl map[
 		}
 		if liveFn["syscall.js.FuncOf"] || liveFn["syscall.js.jsMakeFunc"] {
 			markFn("syscall.js._jsCallback")
+			markFn("runtime.jsCallbacksLive")
 		}
 	}
 	return liveFn, liveGl

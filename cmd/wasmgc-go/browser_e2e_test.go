@@ -151,6 +151,202 @@ func TestBrowserE2E(t *testing.T) {
 			t.Fatalf("tzdata abbreviations: %q", got.Stdout)
 		}
 	})
+
+	t.Run("browser_app", func(t *testing.T) {
+		got := runBrowserAppInteractive(t, chrome, exe, goroot)
+		if got.Error != "" {
+			t.Fatalf("browser_app error: %s\nstdout=%q stderr=%q", got.Error, got.Stdout, got.Stderr)
+		}
+		if got.Code != 0 {
+			t.Fatalf("browser_app exit %d stdout=%q stderr=%q", got.Code, got.Stdout, got.Stderr)
+		}
+		if got.DOMStatus != "bye" {
+			t.Fatalf("status=%q want bye (dom=%+v)", got.DOMStatus, got)
+		}
+		if !strings.Contains(got.DOMOut, "Go — wasm") {
+			t.Fatalf("fetch DOM out=%q", got.DOMOut)
+		}
+		if !strings.Contains(got.DOMTick, "tick at ") {
+			t.Fatalf("tick DOM out=%q", got.DOMTick)
+		}
+	})
+}
+
+// browserAppResult extends browserResult with DOM snapshots from the interactive harness.
+type browserAppResult struct {
+	browserResult
+	DOMStatus string `json:"domStatus"`
+	DOMOut    string `json:"domOut"`
+	DOMTick   string `json:"domTick"`
+}
+
+// runBrowserAppInteractive builds examples/browser-app, serves it with a quote
+// API, clicks Fetch / Tick / Quit in-page, and asserts DOM state.
+func runBrowserAppInteractive(t *testing.T, chrome, exe, goroot string) browserAppResult {
+	t.Helper()
+	root := repoRoot(t)
+	src := filepath.Join(root, "examples", "browser-app")
+	dir := t.TempDir()
+	for _, n := range []string{"main.go", "go.mod"} {
+		data, err := os.ReadFile(filepath.Join(src, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, n), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wasmPath := filepath.Join(dir, "app.wasm")
+	cmd := exec.Command(exe, "build", "-goroot", goroot, "-target", "browser", "-o", wasmPath, ".")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build browser-app: %v\n%s", err, out)
+	}
+	wasm, err := os.ReadFile(wasmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("examples/browser-app.wasm size = %d (names off)", len(wasm))
+	glue, err := os.ReadFile(filepath.Join(root, "lib", "wasmgc.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resultCh := make(chan browserAppResult, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/wasmgc.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript")
+		_, _ = w.Write(glue)
+	})
+	mux.HandleFunc("/app.wasm", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/wasm")
+		_, _ = w.Write(wasm)
+	})
+	mux.HandleFunc("/api/quote", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":1,"author":"wasm","text":"Go — wasm"}`)
+	})
+	mux.HandleFunc("/result", func(w http.ResponseWriter, r *http.Request) {
+		var res browserAppResult
+		if err := json.NewDecoder(r.Body).Decode(&res); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		select {
+		case resultCh <- res:
+		default:
+		}
+		w.WriteHeader(204)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!doctype html><meta charset="utf-8"><div id="app"></div>
+<script type="module">
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const waitFor = async (fn, label) => {
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    try { if (fn()) return; } catch (_) {}
+    await sleep(20);
+  }
+  throw new Error("timeout waiting for " + label);
+};
+const chunksOut = [];
+const chunksErr = [];
+const dec = new TextDecoder();
+try {
+  const { runWasm } = await import("/wasmgc.js");
+  const runP = runWasm("/app.wasm", {
+    exitProcess: false,
+    programArgs: ["/api/quote"],
+    stdout: (b) => chunksOut.push(dec.decode(b)),
+    stderr: (b) => chunksErr.push(dec.decode(b)),
+  });
+  await waitFor(() => document.getElementById("status")?.textContent === "ready", "ready");
+  document.getElementById("btn-fetch").click();
+  await waitFor(() => document.getElementById("status")?.textContent === "fetched", "fetched");
+  const domOut = document.getElementById("out")?.textContent || "";
+  document.getElementById("btn-tick").click();
+  await waitFor(() => document.getElementById("status")?.textContent === "ticked", "ticked");
+  const domTick = document.getElementById("out")?.textContent || "";
+  document.getElementById("btn-quit").click();
+  const code = await runP;
+  const domStatus = document.getElementById("status")?.textContent || "";
+  await fetch("/result", {
+    method: "POST",
+    headers: {"content-type": "application/json"},
+    body: JSON.stringify({
+      code,
+      stdout: chunksOut.join(""),
+      stderr: chunksErr.join(""),
+      domStatus,
+      domOut,
+      domTick,
+    }),
+  });
+} catch (e) {
+  await fetch("/result", {
+    method: "POST",
+    headers: {"content-type": "application/json"},
+    body: JSON.stringify({
+      code: -1,
+      stdout: chunksOut.join(""),
+      stderr: chunksErr.join(""),
+      error: String(e && e.stack || e),
+    }),
+  });
+}
+</script>`)
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	defer srv.Close()
+	page := "http://" + ln.Addr().String() + "/"
+
+	debugPort := freePort(t)
+	userDir, err := os.MkdirTemp("", "wasmgc-chrome-app-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(userDir)
+	chromeCmd := exec.Command(chrome,
+		"--headless=new",
+		"--no-sandbox",
+		"--disable-gpu",
+		"--disable-dev-shm-usage",
+		"--remote-debugging-port="+debugPort,
+		"--user-data-dir="+userDir,
+		"about:blank",
+	)
+	var chromeLog bytes.Buffer
+	chromeCmd.Stderr = &chromeLog
+	chromeCmd.Stdout = &chromeLog
+	if err := chromeCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = chromeCmd.Process.Kill()
+		_, _ = chromeCmd.Process.Wait()
+		time.Sleep(50 * time.Millisecond)
+	}()
+
+	wsURL := waitChromeWS(t, debugPort, &chromeLog)
+	if err := chromeNavigate(wsURL, page); err != nil {
+		t.Fatalf("chrome navigate: %v\n%s", err, chromeLog.String())
+	}
+
+	select {
+	case got := <-resultCh:
+		return got
+	case <-time.After(90 * time.Second):
+		t.Fatalf("browser_app timeout\nchrome:\n%s", chromeLog.String())
+	}
+	return browserAppResult{}
 }
 
 type browserResult struct {

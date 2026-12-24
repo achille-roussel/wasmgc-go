@@ -584,16 +584,13 @@ func headerFromJS(jsHeaders js.Value) Header {
 	if jsHeaders.IsUndefined() || jsHeaders.IsNull() {
 		return h
 	}
-	// Walk keys(); FuncOf callbacks currently ignore this/args.
-	keys := jsHeaders.Call("keys")
-	for {
-		step, err := awaitMaybe(keys.Call("next"))
-		if err != nil || step.Get("done").Bool() {
-			break
+	// Headers.forEach(value, key) via FuncOf (this/args forwarded by the host).
+	fn := js.FuncOf(func(this js.Value, args []js.Value) any {
+		if len(args) < 2 {
+			return nil
 		}
-		key := step.Get("value").String()
+		key := args[1].String()
 		// get() joins with ", "; use getSetCookie when available for Set-Cookie.
-		handled := false
 		if CanonicalMIMEHeaderKey(key) == "Set-Cookie" {
 			sc := jsHeaders.Call("getSetCookie")
 			if !sc.IsUndefined() && !sc.IsNull() {
@@ -603,24 +600,15 @@ func headerFromJS(jsHeaders js.Value) Header {
 					vals[i] = sc.Index(i).String()
 				}
 				h["Set-Cookie"] = vals
-				handled = true
+				return nil
 			}
 		}
-		if !handled {
-			h.Add(key, jsHeaders.Call("get", key).String())
-		}
-	}
+		h.Add(key, jsHeaders.Call("get", key).String())
+		return nil
+	})
+	jsHeaders.CallValue("forEach", fn.Value)
+	fn.Release()
 	return h
-}
-
-func awaitMaybe(v js.Value) (js.Value, error) {
-	if v.Type() == js.TypeObject {
-		then := v.Get("then")
-		if !then.IsUndefined() && then.Type() == js.TypeFunction {
-			return js.Await(v)
-		}
-	}
-	return v, nil
 }
 
 func forbiddenFetchHeader(key string) bool {

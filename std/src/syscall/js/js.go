@@ -71,9 +71,10 @@ func jsNumber(v Value) float64
 func jsTruthy(v Value) int32
 func jsTypeof(v Value) int32
 func jsEqual(a, b Value) int32
+func jsInstanceOf(v, t Value) int32
 
 // jsMakeFunc registers id with the host and returns a JS function that
-// calls export _jsCallback(id) (docs/design/07).
+// calls export _jsCallback(id, this, args) (docs/design/07).
 func jsMakeFunc(id int32) Value
 
 // Codegen fills: Go string ↔ JS string via linear memory + js.value / js.stringCopy.
@@ -102,14 +103,12 @@ func Undefined() Value {
 }
 
 // ValueOf converts a Go value to a JS value (subset of upstream).
-// Strings, bools, numbers, and Func are supported. js.Value must not be
-// passed through any — externref↔iface assert is not wired (box.i32).
+// Strings, bools, and numbers are supported. js.Value and Func must not
+// be passed through any — use SetValue / CallValue / InvokeValue with
+// the Value (or Func.Value) directly.
 func ValueOf(x any) Value {
 	if x == nil {
 		return Null()
-	}
-	if f, ok := x.(Func); ok {
-		return f.Value
 	}
 	if s, ok := x.(string); ok {
 		return valueOfString(s)
@@ -159,8 +158,10 @@ func (v Value) Get(name string) Value {
 	return jsGet(v, valueOfString(name))
 }
 
-func (v Value) Set(name string, x string) {
-	jsSet(v, valueOfString(name), valueOfString(x))
+// Set sets a property. x is converted with ValueOf (string, bool, number, Func).
+// To set an existing js.Value, use SetValue (Value cannot round-trip through any).
+func (v Value) Set(name string, x any) {
+	jsSet(v, valueOfString(name), ValueOf(x))
 }
 
 // SetValue sets a property to a JS Value.
@@ -170,6 +171,12 @@ func (v Value) SetValue(name string, x Value) {
 
 func (v Value) Call(name string, args ...any) Value {
 	a0, a1, a2, n := packAnyArgs(args)
+	return jsCall(v, valueOfString(name), a0, a1, a2, n)
+}
+
+// CallValue is Call for js.Value arguments (avoids boxing Value in any).
+func (v Value) CallValue(name string, args ...Value) Value {
+	a0, a1, a2, n := packValueArgs(args)
 	return jsCall(v, valueOfString(name), a0, a1, a2, n)
 }
 
@@ -297,6 +304,12 @@ func (v Value) Equal(w Value) bool {
 	return jsEqual(v, w) != 0
 }
 
+// InstanceOf reports whether v is an instance of constructor t
+// (JavaScript instanceof).
+func (v Value) InstanceOf(t Value) bool {
+	return jsInstanceOf(v, t) != 0
+}
+
 // Error is a JavaScript exception converted to a Go error.
 type Error struct {
 	Value Value
@@ -318,31 +331,57 @@ var (
 	funcNextID int32 = 1
 )
 
+const goFuncIDProp = "__goFuncId"
+
 // FuncOf returns a function that can be passed to JS (docs/design/07).
-// The host invokes export _jsCallback(id); this package dispatches to fn.
-// this/args are empty for the minimal ABI (id only); enough for sync
-// callbacks that ignore arguments (fixedbugs/issue38093).
+// The host invokes export _jsCallback(id, this, args); this package
+// dispatches to fn with the JS this value and argument list.
+// Prefer CallValue/InvokeValue/SetValue when passing the result to JS —
+// Func cannot round-trip through any (ValueOf) when its type descriptor
+// is not boxed elsewhere.
 func FuncOf(fn func(this Value, args []Value) any) Func {
 	id := funcNextID
 	funcNextID++
 	funcTable[id] = fn
-	return Func{Value: jsMakeFunc(id)}
+	v := jsMakeFunc(id)
+	// Stash id for Release (Func cannot carry an i32 field beside externref).
+	jsSet(v, valueOfString(goFuncIDProp), Float(float64(id)))
+	return Func{Value: v}
 }
 
-// Release drops the Go callback. Minimal: no-op (id lives only in the JS
-// closure). Host may still call _jsCallback; the table entry stays until GC
-// of the whole module. Avoids ranging map[int32]Value (externref) which the
-// compiler does not yet lower.
-func (f Func) Release() {}
-
-// _jsCallback is exported as "_jsCallback" for the host (DCE seeds the export
-// when FuncOf/jsMakeFunc is live).
-func _jsCallback(id int32) {
-	fn := funcTable[id]
-	if fn == nil {
+// Release drops the Go callback so later host calls are no-ops.
+func (f Func) Release() {
+	id := int32(f.Get(goFuncIDProp).Int())
+	if id == 0 {
 		return
 	}
-	_ = fn(Undefined(), nil)
+	delete(funcTable, id)
+}
+
+// _jsCallback is exported as "_jsCallback" for the host (DCE seeds the export
+// when FuncOf/jsMakeFunc is live). The host passes the JS this value and an
+// Array of arguments as externrefs; the Go return becomes the JS return value.
+func _jsCallback(id int32, this Value, argsObj Value) Value {
+	fn := funcTable[id]
+	if fn == nil {
+		return Undefined()
+	}
+	var args []Value
+	if !argsObj.IsUndefined() && !argsObj.IsNull() {
+		n := argsObj.Length()
+		if n < 0 {
+			n = 0
+		}
+		args = make([]Value, n)
+		for i := 0; i < n; i++ {
+			args[i] = argsObj.Index(i)
+		}
+	}
+	result := fn(this, args)
+	if result == nil {
+		return Undefined()
+	}
+	return ValueOf(result)
 }
 
 // CopyBytesToGo copies bytes from a JS Uint8Array (or array-like) into dst.

@@ -186,6 +186,12 @@ func goexitDone() {
 	fatal("no goroutines (main called runtime.Goexit) - deadlock!")
 }
 
+// jsCallbacksLive reports whether the module exports _jsCallback (FuncOf).
+// Codegen fills this: 1 when syscall/js.FuncOf is reachable, else 0.
+// A JS event, setTimeout, or Promise reaction may then ready a parked
+// goroutine, so channel/mutex parks are not deadlocks.
+func jsCallbacksLive() int32
+
 // checkDeadlock panics if this park would leave nothing runnable and nothing
 // that can call ready. Host-callback parks are exempt (04).
 func checkDeadlock(reason int32) {
@@ -196,6 +202,10 @@ func checkDeadlock(reason int32) {
 	// permanent park. Treating it as one false-deadlocks ken/chan1
 	// (receivers parked, main Gosched before send).
 	if reason == waitReasonGosched {
+		return
+	}
+	// Live js.FuncOf → export _jsCallback: the host may ready a waiter.
+	if jsCallbacksLive() != 0 {
 		return
 	}
 	// Runnable after this park: other unparked goroutines, the run queue,

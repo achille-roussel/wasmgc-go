@@ -742,6 +742,11 @@ func (g *gen) synthesizeAssertItabs() {
 				}
 			}
 			for _, c := range cands {
+				// js.Value / js.Func are externref-backed; Stringer/any itab
+				// wrappers would emit illegal ref.cast across hierarchies.
+				if containsJSExtern(c.typ) {
+					continue
+				}
 				if !g.implementsForItab(c.typ, iface) {
 					continue
 				}

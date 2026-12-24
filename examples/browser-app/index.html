@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wasmgc-go browser app</title>
+<style>
+  :root { color-scheme: light; font-family: "IBM Plex Sans", "Segoe UI", sans-serif; }
+  body { margin: 2rem; background: linear-gradient(160deg, #f7f3ea, #d9e6ef 55%, #c5d4c8); min-height: 100vh; }
+  #app { max-width: 40rem; }
+  h1 { font-family: "IBM Plex Serif", Georgia, serif; font-weight: 600; letter-spacing: -0.02em; }
+  button { margin: 0 0.5rem 0.5rem 0; padding: 0.45rem 0.9rem; font: inherit; cursor: pointer; }
+  #out { background: rgba(255,255,255,0.7); padding: 1rem; min-height: 4rem; white-space: pre-wrap; }
+</style>
+<div id="app"></div>
+<script type="module">
+  // After: wasmgc-go build -target=browser -o app.wasm .
+  // Serve this directory and open index.html.
+  import { runWasm } from "./wasmgc.js";
+  const args = globalThis.goArgs ? Array.from(globalThis.goArgs) : [];
+  await runWasm(new URL("./app.wasm", import.meta.url), {
+    programArgs: args,
+    exitProcess: false,
+  });
+</script>
+</html>

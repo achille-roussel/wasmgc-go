@@ -18,6 +18,40 @@ func isJSValueType(t types.Type) bool {
 		n.Obj().Pkg().Path() == "syscall/js" && n.Obj().Name() == "Value"
 }
 
+// isJSFuncType reports syscall/js.Func (struct embedding externref Value).
+func isJSFuncType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	n, ok := t.(*types.Named)
+	return ok && n.Obj() != nil && n.Obj().Pkg() != nil &&
+		n.Obj().Pkg().Path() == "syscall/js" && n.Obj().Name() == "Func"
+}
+
+// containsJSExtern reports types that embed or are js.Value/Func. They cannot
+// participate in anyref itabs / Stringer wrappers (externref hierarchy).
+func containsJSExtern(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if isJSValueType(t) || isJSFuncType(t) {
+		return true
+	}
+	if n, ok := t.(*types.Named); ok {
+		t = n.Underlying()
+	}
+	if st, ok := t.(*types.Struct); ok {
+		for i := 0; i < st.NumFields(); i++ {
+			if containsJSExtern(st.Field(i).Type()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Kind-specific $extra shapes (docs/design/03, 05). Interned only when a
 // reachable type needs them so empty_main / println type sections stay small.
 

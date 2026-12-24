@@ -93,16 +93,21 @@ package js
 type Value externref // the real type is the compiler's extern mapping
 
 func (v Value) Get(name string) Value
-func (v Value) Set(name string, x any)
+func (v Value) Set(name string, x any)           // ValueOf; use SetValue for js.Value
+func (v Value) SetValue(name string, x Value)
 func (v Value) Call(name string, args ...any) Value
+func (v Value) CallValue(name string, args ...Value) Value // for Func.Value / js.Value args
 func (v Value) Invoke(args ...any) Value
+func (v Value) InvokeValue(args ...Value) Value
 func (v Value) New(args ...any) Value
+func (v Value) InstanceOf(t Value) bool
 func Global() Value
+func FuncOf(fn func(this Value, args []Value) any) Func
 ```
 
 `Call` is not suspending by default: the glue calls the function and, if the result is a `Promise`, returns it as an `externref` the Go code can hold. `js.Await(v Value) (Value, error)` is the suspending operation. It wraps `Promise.resolve(v)` and parks until it settles. A rejection becomes the `error`. This split is deliberate. wasm3 could not represent `js.Value` in the import ABI at all (`docs/wasm3-study/03-stdlib-and-unsafe.md`), because the import checker wanted numbers. `externref` is the representation that makes `Get` and `Call` one import each.
 
-`js.CopyBytesToGo` and `CopyBytesToJS` copy between a `[]byte` and a JS `Uint8Array` (indexed access until a bulk linear helper exists). The HTTP client uses them for request bodies and for each `ReadableStream` chunk. `func` values passed to JS are `//go:wasmexport` wrappers or a single imported `js.makeFunc` that registers a closure id; the host calls back through the export `_jsCallback(id i32)`, which the glue invokes as its own promising turn when no activation is running, and queues when one is. The callback does not preempt. That is the same single-activation rule as the mutex (`04`).
+`js.CopyBytesToGo` and `CopyBytesToJS` copy between a `[]byte` and a JS `Uint8Array` (indexed access until a bulk linear helper exists). The HTTP client uses them for request bodies and for each `ReadableStream` chunk. `func` values passed to JS are a single imported `js.makeFunc` that registers a closure id; the host calls back through the export `_jsCallback(id i32, this externref, args externref) → externref`, which the glue invokes as its own promising turn when no activation is running, and re-enters synchronously when the callback fires from inside a `go.*` import (for example `Array.forEach` during `js.call`). The callback does not preempt. That is the same single-activation rule as the mutex (`04`). `args` is a JS `Array` of the callback arguments; the Go return value becomes the JS return (via `ValueOf`).
 
 ## Browser and Node differences
 
