@@ -7,16 +7,25 @@ Exercises `flag` / `os.Args`, temp files, `httptest` + `net/http`, `encoding/jso
 
 ## Build and run
 
-From this directory (requires Node.js with Wasm GC + JSPI, e.g. 26.13.1+):
+Requires Node.js with Wasm GC + JSPI (e.g. 26.13.1+). Build the driver from the
+**wasmgc-go repo root** first (this directory is its own module, so
+`go run ../../cmd/wasmgc-go` will not work):
 
 ```bash
-# from the wasmgc-go module root, with wasmgc-go on PATH or via go run:
-go run ../../cmd/wasmgc-go -- build -o node-cli.wasm .
+# from the wasmgc-go repo root:
+go install ./cmd/wasmgc-go
+# or: go build -o /tmp/wasmgc-go ./cmd/wasmgc-go
+```
+
+Then from this directory:
+
+```bash
+wasmgc-go build -o node-cli.wasm .
 printf '[{"name":"b","score":2},{"name":"a","score":1}]\n' > records.json
 ./node-cli.wasm.js -in records.json
 
 # or compile-and-run:
-go run ../../cmd/wasmgc-go -- run . -- -in records.json
+wasmgc-go run . -- -in records.json
 ```
 
 Flags: `-in` (required JSON array of `{name,score}`), `-out` (optional),

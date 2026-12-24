@@ -50,25 +50,35 @@ module path.
 
 ## Quick start
 
-```bash
-# Compile and run under Node (JSPI required)
-wasmgc-go run ./cmd/wasmgc-go/testdata/println
+Examples and `cmd/wasmgc-go/testdata/*` are **nested modules** (each has its own
+`go.mod`). Run `wasmgc-go` from inside that directory with `.`, after installing
+the driver from the repo root:
 
-# Build a Node runner (default -target=node)
-wasmgc-go build -o hello.wasm ./cmd/wasmgc-go/testdata/println
+```bash
+go install ./cmd/wasmgc-go
+
+# Compile and run under Node (JSPI required)
+cd cmd/wasmgc-go/testdata/println
+wasmgc-go run .
+wasmgc-go build -o hello.wasm .
 ./hello.wasm.js
+cd -
 
 # Build for the browser (writes app.wasm, app.wasm.js, and wasmgc.js)
-wasmgc-go build -target=browser -o app.wasm ./examples/browser-app
+cd examples/browser-app
+wasmgc-go build -target=browser -o app.wasm .
+cd -
 
-# Run stdlib package tests under Node
+# Run stdlib package tests under Node (from the wasmgc-go module root)
 wasmgc-go test -short encoding/json
 
 # List rewrite APIs missing versus upstream
 wasmgc-go std gaps
 
 # Print compiler IR
-wasmgc-go dump-ir ./cmd/wasmgc-go/testdata/empty_main
+cd cmd/wasmgc-go/testdata/empty_main
+wasmgc-go dump-ir .
+cd -
 ```
 
 Use `wasmgc-go help` and `wasmgc-go help <command>` for flags and examples.
@@ -118,7 +128,7 @@ Hard CI ceilings are in [`testdata/size/budgets.txt`](testdata/size/budgets.txt)
 
 ## Test coverage
 
-- **`$GOROOT/test`**: language suite under Node + JSPI; **43** cases remain in
+- **`$GOROOT/test`**: language suite under Node + JSPI; **40** cases remain in
   [`testdata/gotest/skip.txt`](testdata/gotest/skip.txt) (down from 646 at M10).
   See [`docs/gotest-skip-categories.md`](docs/gotest-skip-categories.md).
 - **Stdlib package tests**: packages in

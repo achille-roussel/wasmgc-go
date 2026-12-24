@@ -75,10 +75,13 @@ Commands:
 Examples:
   wasmgc-go run .
   wasmgc-go build -o hello.wasm .
-  wasmgc-go build -target=browser -o app.wasm ./examples/browser-app
+  wasmgc-go build -target=browser -o app.wasm .
   wasmgc-go test encoding/json
   wasmgc-go std gaps
-  wasmgc-go dump-ir ./cmd/wasmgc-go/testdata/empty_main
+  wasmgc-go dump-ir .
+
+Nested modules (examples/, cmd/wasmgc-go/testdata/*) each have their own go.mod;
+cd into the module directory and pass "." (see the README quick start).
 
 Use "wasmgc-go help <command>" for details.
 JSPI (WebAssembly.Suspending / promising) is always required; there is no opt-out.
@@ -107,8 +110,8 @@ Flags:
 
 Examples:
   wasmgc-go build .
-  wasmgc-go build -o out/hello.wasm ./examples/node-cli
-  wasmgc-go build -target=browser -o app.wasm ./examples/browser-app
+  wasmgc-go build -o out/hello.wasm .
+  wasmgc-go build -target=browser -o app.wasm .
   wasmgc-go build -names -size -o hello.wasm .
 
 Exit codes: 0 ok, 1 compile/write failure, 2 usage or bad -target.
@@ -131,8 +134,8 @@ Flags:
 
 Examples:
   wasmgc-go run .
-  wasmgc-go run ./examples/node-cli -- -in records.json
-  wasmgc-go run -tags=demo ./cmd/wasmgc-go/testdata/println
+  wasmgc-go run . -- -in records.json
+  wasmgc-go run -tags=demo .
 
 Exit codes: 0 ok; 1 compile or host failure; program exit code on run failure; 2 usage.
 `)
@@ -175,7 +178,7 @@ Flags:
   -skip-stdlib     do not materialize GOROOT
 
 Examples:
-  wasmgc-go dump-ir ./cmd/wasmgc-go/testdata/empty_main
+  wasmgc-go dump-ir .
   wasmgc-go dump-ir -o /tmp/ir.txt .
 
 Exit codes: 0 ok, 1 compile failure, 2 usage.

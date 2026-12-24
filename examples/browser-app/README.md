@@ -7,8 +7,19 @@ from a click (`http.Get`, `time.Sleep`, channels).
 
 ## Build and serve
 
+Build the driver from the **wasmgc-go repo root** first (this directory is its
+own module, so `go run ../../cmd/wasmgc-go` will not work):
+
 ```bash
-go run ../../cmd/wasmgc-go -- build -target=browser -o app.wasm .
+# from the wasmgc-go repo root:
+go install ./cmd/wasmgc-go
+# or: go build -o /tmp/wasmgc-go ./cmd/wasmgc-go
+```
+
+Then from this directory:
+
+```bash
+wasmgc-go build -target=browser -o app.wasm .
 python3 -m http.server 8080
 # open http://127.0.0.1:8080/
 ```
