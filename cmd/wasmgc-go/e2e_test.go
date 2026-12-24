@@ -889,6 +889,14 @@ func TestM8FmtRecoverRuntimeE2E(t *testing.T) {
 	runM8Host(t, "fmt_recover_runtime")
 }
 
+// Packed fieldName blob uses u8 lengths; names >255 must fall back to if-chain.
+func TestM8FmtLongFieldNameE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "fmt_long_field_name")
+}
+
 // copyTestdataDir copies testdata/<name> into dst, including subpackages.
 func copyTestdataDir(t *testing.T, name, dst string) {
 	t.Helper()

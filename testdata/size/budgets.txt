@@ -14,13 +14,15 @@ println	2048
 # boxed-set closure for fmt. hello 169→96 KiB, quote 184→129, map 218→145,
 # float 291→253.
 # Round 3 (#97): pack panic kind-name blob; skip fmt.pp field closure; prune
-# verbs without scanning fmt internals (keep 'v' for badVerb); intern
-# duplicate data. printReachable collects any-boxes from all export-reachable
-# non-fmt/non-reflect funcs (sound for cross-package boxing / recover / log /
-# sync.Map / chan any). Earlier package-scoped Print* scan was unsound and
-# understated sizes. hello 96→90 KiB, quote 129→125, map 145→140, float 253→248.
+# verbs without scanning fmt internals; intern duplicate data; sound
+# printReachable from all reachable non-fmt/non-reflect boxes.
+# hello 96→90 KiB, quote 129→125, map 145→140, float 253→248.
+# Round 4 (#98): sparse $go.dispatchEq / $go.eq.* (only live boxed structs,
+# map keys, and nested field eqs); pack multi-field $go.fieldName.* into
+# length-prefixed passive blobs. hello 90→89 KiB, quote 125→124, map 140→132,
+# float 248→240.
 # Headroom ~1.5 KiB (builds jitter by tens of bytes).
-m8_fmt_hello	91300
-m8_fmt_map	141500
-m8_fmt_float	249300
-m8_fmt_quote	126300
+m8_fmt_hello	91000
+m8_fmt_map	133900
+m8_fmt_float	241700
+m8_fmt_quote	125900
