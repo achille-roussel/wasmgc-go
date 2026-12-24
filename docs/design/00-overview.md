@@ -126,22 +126,22 @@ The driver is `wasmgc-go`. It does not shell out to `cmd/compile`.
 
 ```
 wasmgc-go build [-o prog.wasm] [-target node|browser] [-tags a,b]
-                [-names] [-opt] [-size] [-vet-fail] [package]
+                [-names] [-size] [-vet-fail] [package]
 wasmgc-go run   [-tags a,b] [package] [-- args]
-wasmgc-go test  [-tags a,b] [-count n] [packages]
-wasmgc-go dump-ir  [-o dir] [package]
-wasmgc-go dump-wat [package]
-wasmgc-go std check
+wasmgc-go test  [-v] [-short] [-run regexp] [-tags a,b] [packages…]
+wasmgc-go dump-ir  [-o file] [package]
+wasmgc-go std check | materialize | inventory | gaps
 wasmgc-go version
+wasmgc-go help [command]
 ```
 
-`build` writes a Wasm module. `-target node` (the default) also writes the JS runner next to it. `-target browser` writes glue that installs the same imports on `globalThis`. `-names` emits the Wasm name section; `build` leaves it off, `run` and `test` leave it on. `-opt` runs `wasm-opt` if it is on `PATH` and accepts the module; a `wasm-opt` that rejects Wasm GC is skipped with a message, not treated as success. `-size` prints section sizes. `-vet-fail` turns the 32-bit `int` conversion warning into an error.
+`build` writes a Wasm module. `-target node` (the default) also writes the JS runner next to it. `-target browser` writes a page-loadable module and copies `wasmgc.js` beside the output. `-names` emits the Wasm name section; `build` leaves it off, `run` and `test` leave it on. `-size` prints section sizes. `-vet-fail` turns the 32-bit `int` conversion warning into an error.
 
 `run` and `test` require Node.js 25 or newer, where `WebAssembly.Suspending` exists without a flag. CI pins **Node.js 26.13.1**. Node 24 with `--experimental-wasm-jspi` is accepted if the constructor is present. Node 22 is rejected: on v22.23.4 the flag exposes `WebAssembly.Suspender` and does not expose `Suspending` (`07-host-and-js.md`). JSPI is always required (decision 13 in `10-open-questions.md`); there is no opt-out for non-parking programs.
 
 `dump-ir` prints the text format from `02-ir.md`. That format is the golden-test contract between the lowerer and the code generator.
 
-`std check` materializes the standard library for the pinned GOROOT and reports packages whose vendored sources use an unsupported `unsafe` operation. It is how a pin bump is reviewed (`06-stdlib-strategy.md`).
+`std check` materializes the standard library for the pinned GOROOT and reports packages whose vendored sources use an unsupported `unsafe` operation. It is how a pin bump is reviewed (`06-stdlib-strategy.md`). `std gaps` lists rewrite APIs missing versus upstream; see also `docs/stdlib-gaps.md`.
 
 ## Repository
 

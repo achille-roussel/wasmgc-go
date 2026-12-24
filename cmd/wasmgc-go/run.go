@@ -1,7 +1,6 @@
 package main
 
 import (
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -25,12 +24,19 @@ func cmdRun(args []string) int {
 		progArgs = args[dash+1:]
 	}
 
-	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	fs := newFlagSet("run", func() { printRunHelp(os.Stderr) })
 	tags := fs.String("tags", "", "comma-separated build tags")
 	vetFail := fs.Bool("vet-fail", false, "treat int64→int conversion warnings as errors")
 	goroot := fs.String("goroot", "", "override materialized GOROOT")
 	skipStd := fs.Bool("skip-stdlib", false, "do not materialize GOROOT")
-	_ = fs.Parse(flagArgs)
+	if code := parseFlags(fs, flagArgs); code >= 0 {
+		return code
+	}
+
+	if err := ensureNodeJSPI(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 
 	pkg := packageArg(fs)
 	res, err := pipeline.Compile(pipeline.Options{
@@ -43,26 +49,26 @@ func cmdRun(args []string) int {
 		SynthPrintRuntime: false, // std/src/runtime linked via rtlink
 	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, formatCompileError("run", err))
 		return 1
 	}
 	printWarnings(res.Warnings)
 
 	dir, err := os.MkdirTemp("", "wasmgc-run-*")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "wasmgc-go run: temp dir: %v\n", err)
 		return 1
 	}
 	defer os.RemoveAll(dir)
 	wasmPath := filepath.Join(dir, "prog.wasm")
 	if err := os.WriteFile(wasmPath, res.Wasm, 0o644); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "wasmgc-go run: write wasm: %v\n", err)
 		return 1
 	}
 
 	glue, err := findWasmgcJS()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "wasmgc-go run: locate wasmgc.js: %v\n", err)
 		return 1
 	}
 	// Match test.go: deep json cycle nests need growable Wasm + large JS stack.
@@ -79,7 +85,7 @@ func cmdRun(args []string) int {
 		if ee, ok := err.(*exec.ExitError); ok {
 			return ee.ExitCode()
 		}
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "wasmgc-go run: node: %v\n", err)
 		return 1
 	}
 	return 0

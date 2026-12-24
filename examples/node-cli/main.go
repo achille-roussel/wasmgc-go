@@ -2,6 +2,7 @@
 //
 // Exercises flag/os.Args, filesystem temp files, httptest + net/http client,
 // encoding/json, regexp, slices/sort, time, WaitGroup, and context timeouts.
+// See README.md for build and run commands.
 package main
 
 import (

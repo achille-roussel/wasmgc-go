@@ -14,7 +14,7 @@
 <div id="app"></div>
 <script type="module">
   // After: wasmgc-go build -target=browser -o app.wasm .
-  // Serve this directory and open index.html.
+  // Serve this directory over HTTP(S) and open index.html (see README.md).
   import { runWasm } from "./wasmgc.js";
   const args = globalThis.goArgs ? Array.from(globalThis.goArgs) : [];
   await runWasm(new URL("./app.wasm", import.meta.url), {

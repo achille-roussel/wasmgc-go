@@ -1,7 +1,6 @@
 package main
 
 import (
-	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,7 +10,7 @@ import (
 )
 
 func cmdBuild(args []string) int {
-	fs := flag.NewFlagSet("build", flag.ExitOnError)
+	fs := newFlagSet("build", func() { printBuildHelp(os.Stderr) })
 	out := fs.String("o", "", "output Wasm path (default: <name>.wasm)")
 	target := fs.String("target", "node", "host target: node|browser")
 	tags := fs.String("tags", "", "comma-separated build tags")
@@ -20,7 +19,14 @@ func cmdBuild(args []string) int {
 	vetFail := fs.Bool("vet-fail", false, "treat int64→int conversion warnings as errors")
 	goroot := fs.String("goroot", "", "override materialized GOROOT")
 	skipStd := fs.Bool("skip-stdlib", false, "do not materialize GOROOT (programs with no std imports)")
-	_ = fs.Parse(args)
+	if code := parseFlags(fs, args); code >= 0 {
+		return code
+	}
+
+	if err := validateTarget(*target); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
 
 	pkg := packageArg(fs)
 	res, err := pipeline.Compile(pipeline.Options{
@@ -33,7 +39,7 @@ func cmdBuild(args []string) int {
 		SynthPrintRuntime: false, // std/src/runtime linked via rtlink
 	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, formatCompileError("build", err))
 		return 1
 	}
 	printWarnings(res.Warnings)
@@ -44,12 +50,12 @@ func cmdBuild(args []string) int {
 	}
 	if dir := filepath.Dir(outPath); dir != "." && dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintf(os.Stderr, "wasmgc-go build: create output directory: %v\n", err)
 			return 1
 		}
 	}
 	if err := os.WriteFile(outPath, res.Wasm, 0o644); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "wasmgc-go build: write %s: %v\n", outPath, err)
 		return 1
 	}
 	fmt.Println(outPath)
@@ -57,18 +63,12 @@ func cmdBuild(args []string) int {
 		printSectionSizes(res.Wasm)
 	}
 
-	switch *target {
-	case "node", "browser":
-		jsPath := outPath + ".js"
-		if err := writeRunner(jsPath, outPath, *target); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		fmt.Println(jsPath)
-	default:
-		fmt.Fprintf(os.Stderr, "wasmgc-go build: unknown -target %q\n", *target)
-		return 2
+	jsPath := outPath + ".js"
+	if err := writeRunner(jsPath, outPath, *target); err != nil {
+		fmt.Fprintf(os.Stderr, "wasmgc-go build: write runner %s: %v\n", jsPath, err)
+		return 1
 	}
+	fmt.Println(jsPath)
 	return 0
 }
 

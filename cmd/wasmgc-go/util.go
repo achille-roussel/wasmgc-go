@@ -1,15 +1,18 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/achille-roussel/wasmgc-go/internal/check"
 	"github.com/achille-roussel/wasmgc-go/internal/jsglue"
 	"github.com/achille-roussel/wasmgc-go/internal/stdlib"
+	"github.com/achille-roussel/wasmgc-go/testdata/gotest"
 )
 
 func modulePaths() (stdlib.Paths, error) {
@@ -50,6 +53,71 @@ func packageArg(fs *flag.FlagSet) string {
 		return "."
 	}
 	return args[0]
+}
+
+// newFlagSet builds a FlagSet that returns parse errors instead of exiting,
+// so commands can print polished help and return exit code 2 consistently.
+func newFlagSet(name string, usage func()) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {
+		if usage != nil {
+			usage()
+			return
+		}
+		fmt.Fprintf(os.Stderr, "Usage of %s:\n", name)
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+// parseFlags parses args. Returns 0 after -h/--help, 2 on flag errors, -1 on success.
+func parseFlags(fs *flag.FlagSet, args []string) int {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	return -1
+}
+
+func validateTarget(target string) error {
+	switch target {
+	case "node", "browser":
+		return nil
+	default:
+		return fmt.Errorf("wasmgc-go: unknown -target %q (want node or browser)\nRun 'wasmgc-go help build' for usage.", target)
+	}
+}
+
+func formatCompileError(cmd string, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	// Common load failures → actionable hints.
+	switch {
+	case strings.Contains(msg, "no Go files"):
+		return fmt.Sprintf("wasmgc-go %s: %s\nHint: pass a package directory that contains .go files (for example './examples/node-cli').", cmd, msg)
+	case strings.Contains(msg, "directory not found") || strings.Contains(msg, "no such file or directory"):
+		return fmt.Sprintf("wasmgc-go %s: package or path not found: %s\nHint: check the path exists and is a Go package (try 'ls' / 'go list').", cmd, msg)
+	case strings.Contains(msg, "not a main package") || strings.Contains(msg, "no main package"):
+		return fmt.Sprintf("wasmgc-go %s: %s\nHint: build/run expect a main package; use 'wasmgc-go test' for library packages.", cmd, msg)
+	default:
+		return fmt.Sprintf("wasmgc-go %s: %s", cmd, msg)
+	}
+}
+
+// ensureNodeJSPI verifies Node is on PATH and exposes WebAssembly.Suspending.
+func ensureNodeJSPI() error {
+	if _, err := exec.LookPath("node"); err != nil {
+		return fmt.Errorf("wasmgc-go: node not found on PATH\nJSPI-capable Node.js is required (CI uses 26.13.1+; Node 22 is not supported).\nInstall Node and ensure `node` is available.")
+	}
+	if err := gotest.EnsureJSPI("node"); err != nil {
+		return fmt.Errorf("wasmgc-go: Node.js with Wasm GC and JSPI is required\nNeed WebAssembly.Suspending and WebAssembly.promising (CI: Node.js 26.13.1+).\nNode 22 is not supported even with --experimental-wasm-jspi.\n%v", err)
+	}
+	return nil
 }
 
 // findWasmgcJS locates lib/wasmgc.js for the Node runner.
