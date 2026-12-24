@@ -25,6 +25,7 @@ func RuntimeOps(mod *ir.Module) error {
 	if callsPanicIfNull(mod) {
 		rt.ensurePanicIfNull()
 	}
+	rt.ensureBoundCheckHelpers(mod)
 	n := 0
 	for _, f := range mod.Funcs {
 		if f.Body == nil {
@@ -1831,10 +1832,14 @@ func (rt *runtimeLower) expandSliceGet(s *ir.Assign, in *ir.Instr, n *int) ([]ir
 		&ir.Assign{Lhs: []ir.Dest{{Temp: offT, Name: offT.Name}}, Rhs: &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "off", Args: []ir.Expr{sl}}},
 		&ir.Assign{Lhs: []ir.Dest{{Temp: dataT, Name: dataT.Name}}, Rhs: &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "data", Args: []ir.Expr{sl}}},
 	)
-	pre = append(pre, &ir.If{
-		Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, &ir.Name{Temp: lenT, Raw: lenT.Name}}},
-		Then: &ir.Seq{Stmts: rt.panicIndex(idx, &ir.Name{Temp: lenT, Raw: lenT.Name})},
-	})
+	if !instrSkipBounds(in) {
+		rt.ensureCheckIndex(false)
+		pre = append(pre, &ir.ExprStmt{X: &ir.Instr{
+			Op:   ir.OpCall,
+			Func: "$go.checkIndex",
+			Args: []ir.Expr{idx, &ir.Name{Temp: lenT, Raw: lenT.Name}},
+		}})
+	}
 	at := &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{&ir.Name{Temp: offT, Raw: offT.Name}, idx}}
 	getOp := ir.OpArrayGet
 	switch arrName {
@@ -1896,10 +1901,14 @@ func (rt *runtimeLower) expandSliceSet(in *ir.Instr, n *int) ([]ir.Stmt, error) 
 		&ir.Assign{Lhs: []ir.Dest{{Temp: lenT, Name: lenT.Name}}, Rhs: &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "len", Args: []ir.Expr{slHdr}}},
 		&ir.Assign{Lhs: []ir.Dest{{Temp: offT, Name: offT.Name}}, Rhs: &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "off", Args: []ir.Expr{slHdr}}},
 		&ir.Assign{Lhs: []ir.Dest{{Temp: dataT, Name: dataT.Name}}, Rhs: &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "data", Args: []ir.Expr{slHdr}}},
-		&ir.If{
-			Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, &ir.Name{Temp: lenT, Raw: lenT.Name}}},
-			Then: &ir.Seq{Stmts: rt.panicIndex(idx, &ir.Name{Temp: lenT, Raw: lenT.Name})},
-		},
+		func() ir.Stmt {
+			rt.ensureCheckIndex(false)
+			return &ir.ExprStmt{X: &ir.Instr{
+				Op:   ir.OpCall,
+				Func: "$go.checkIndex",
+				Args: []ir.Expr{idx, &ir.Name{Temp: lenT, Raw: lenT.Name}},
+			}}
+		}(),
 		&ir.ExprStmt{X: &ir.Instr{
 			Op:   ir.OpArraySet,
 			Type: &ir.Ref{Named: arrName},
@@ -2448,6 +2457,322 @@ func (rt *runtimeLower) ensurePanicIfNull() {
 	})
 }
 
+// ensureBoundCheckHelpers materializes $go.checkIndex{,U} / $go.checkSlice{,3}
+// when package lower already emitted calls to them.
+func (rt *runtimeLower) ensureBoundCheckHelpers(mod *ir.Module) {
+	needed := map[string]bool{}
+	for _, f := range mod.Funcs {
+		if f.Body == nil {
+			continue
+		}
+		walkCallsNamed(f.Body, needed)
+	}
+	if needed["$go.checkIndex"] {
+		rt.ensureCheckIndex(false)
+	}
+	if needed["$go.checkIndexU"] {
+		rt.ensureCheckIndex(true)
+	}
+	if needed["$go.checkSlice"] {
+		rt.ensureCheckSlice()
+	}
+	if needed["$go.checkSlice3"] {
+		rt.ensureCheckSlice3()
+	}
+}
+
+func walkCallsNamed(r ir.Region, needed map[string]bool) {
+	if r == nil {
+		return
+	}
+	switch s := r.(type) {
+	case *ir.Seq:
+		for _, st := range s.Stmts {
+			walkCallsNamedStmt(st, needed)
+		}
+	case *ir.Block:
+		walkCallsNamed(s.Body, needed)
+	case *ir.Loop:
+		walkCallsNamed(s.Body, needed)
+	case *ir.If:
+		walkCallsNamedExpr(s.Cond, needed)
+		walkCallsNamed(s.Then, needed)
+		walkCallsNamed(s.Else, needed)
+	}
+}
+
+func walkCallsNamedStmt(st ir.Stmt, needed map[string]bool) {
+	switch s := st.(type) {
+	case *ir.ExprStmt:
+		walkCallsNamedExpr(s.X, needed)
+	case *ir.Assign:
+		walkCallsNamedExpr(s.Rhs, needed)
+	case *ir.Return:
+		for _, e := range s.Results {
+			walkCallsNamedExpr(e, needed)
+		}
+	case *ir.Br:
+		walkCallsNamedExpr(s.Cond, needed)
+	case ir.Region:
+		walkCallsNamed(s, needed)
+	}
+}
+
+func walkCallsNamedExpr(e ir.Expr, needed map[string]bool) {
+	if e == nil {
+		return
+	}
+	in, ok := e.(*ir.Instr)
+	if !ok {
+		return
+	}
+	if in.Op == ir.OpCall {
+		needed[in.Func] = true
+	}
+	for _, a := range in.Args {
+		walkCallsNamedExpr(a, needed)
+	}
+}
+
+func (rt *runtimeLower) ensureCheckIndex(unsigned bool) {
+	name := "$go.checkIndex"
+	panicFn := "runtime.panicIndex"
+	if unsigned {
+		name = "$go.checkIndexU"
+		panicFn = "runtime.panicIndexU"
+	}
+	if rt.mod.LookupFunc(name) != nil {
+		return
+	}
+	idx := &ir.Var{Name: "idx", Typ: ir.TypeI32}
+	ln := &ir.Var{Name: "len", Typ: ir.TypeI32}
+	idx64 := &ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{&ir.Name{Raw: "idx", Var: idx}}}
+	if unsigned {
+		idx64 = &ir.Instr{Op: ir.OpI64ExtendI32U, Args: []ir.Expr{&ir.Name{Raw: "idx", Var: idx}}}
+	}
+	rt.mod.Funcs = append(rt.mod.Funcs, &ir.Func{
+		Name:   name,
+		Params: []*ir.Var{idx, ln},
+		Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.If{
+				Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{
+					&ir.Name{Raw: "idx", Var: idx},
+					&ir.Name{Raw: "len", Var: ln},
+				}},
+				Then: &ir.Seq{Stmts: []ir.Stmt{
+					&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: panicFn, Args: []ir.Expr{
+						idx64,
+						&ir.Name{Raw: "len", Var: ln},
+					}}},
+					&ir.Unreachable{},
+				}},
+			},
+		}},
+	})
+}
+
+func (rt *runtimeLower) ensureCheckSlice() {
+	const name = "$go.checkSlice"
+	if rt.mod.LookupFunc(name) != nil {
+		return
+	}
+	lo := &ir.Var{Name: "lo", Typ: ir.TypeI64}
+	hi := &ir.Var{Name: "hi", Typ: ir.TypeI64}
+	bound := &ir.Var{Name: "bound", Typ: ir.TypeI32}
+	flags := &ir.Var{Name: "flags", Typ: ir.TypeI32}
+	useV := func(v *ir.Var) ir.Expr { return &ir.Name{Raw: v.Name, Var: v} }
+	bound64 := &ir.Instr{Op: ir.OpI64ExtendI32U, Args: []ir.Expr{useV(bound)}}
+	// flags: bit0=useCap, bit1=hiSigned, bit2=loSigned
+	hiSigned := &ir.Instr{Op: ir.OpI32And, Args: []ir.Expr{useV(flags), &ir.Const{Op: ir.OpI32Const, I64: 2}}}
+	loSigned := &ir.Instr{Op: ir.OpI32And, Args: []ir.Expr{useV(flags), &ir.Const{Op: ir.OpI32Const, I64: 4}}}
+	useCap := &ir.Instr{Op: ir.OpI32And, Args: []ir.Expr{useV(flags), &ir.Const{Op: ir.OpI32Const, I64: 1}}}
+	codeHi := &ir.Instr{Op: ir.OpSelect, Args: []ir.Expr{
+		useCap,
+		&ir.Const{Op: ir.OpI32Const, I64: int64(boundsSliceAcap)},
+		&ir.Const{Op: ir.OpI32Const, I64: int64(boundsSliceAlen)},
+	}}
+	// Build body matching prior inline order.
+	body := []ir.Stmt{
+		// hi < 0 when signed
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32And, Args: []ir.Expr{
+				&ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{hiSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+				&ir.Instr{Op: ir.OpI64LtS, Args: []ir.Expr{useV(hi), &ir.Const{Op: ir.OpI64Const, I64: 0}}},
+			}},
+			Then: &ir.Seq{Stmts: rt.panicBounds(boundsSliceAlen, useV(hi), useV(bound), true)},
+		},
+		// Note: signed hi<0 uses Alen as placeholder; rewrite to selected code via call.
+	}
+	// Prefer a simpler faithful expansion: recompute codes per branch.
+	body = []ir.Stmt{
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{hiSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI64LtS, Args: []ir.Expr{useV(hi), &ir.Const{Op: ir.OpI64Const, I64: 0}}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{
+						&ir.If{
+							Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{useCap, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+							Then: &ir.Seq{Stmts: rt.panicBounds(boundsSliceAcap, useV(hi), useV(bound), true)},
+							Else: &ir.Seq{Stmts: rt.panicBounds(boundsSliceAlen, useV(hi), useV(bound), true)},
+						},
+					}},
+				},
+			}},
+		},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI64GtU, Args: []ir.Expr{useV(hi), bound64}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{useCap, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{
+						&ir.If{
+							Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{hiSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+							Then: &ir.Seq{Stmts: rt.panicBounds(boundsSliceAcap, useV(hi), useV(bound), true)},
+							Else: &ir.Seq{Stmts: rt.panicBounds(boundsSliceAcap, useV(hi), useV(bound), false)},
+						},
+					}},
+					Else: &ir.Seq{Stmts: []ir.Stmt{
+						&ir.If{
+							Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{hiSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+							Then: &ir.Seq{Stmts: rt.panicBounds(boundsSliceAlen, useV(hi), useV(bound), true)},
+							Else: &ir.Seq{Stmts: rt.panicBounds(boundsSliceAlen, useV(hi), useV(bound), false)},
+						},
+					}},
+				},
+			}},
+		},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{loSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI64LtS, Args: []ir.Expr{useV(lo), &ir.Const{Op: ir.OpI64Const, I64: 0}}},
+					Then: &ir.Seq{Stmts: rt.panicBounds(boundsSliceB, useV(lo), &ir.Const{Op: ir.OpI32Const, I64: 0}, true)},
+				},
+			}},
+		},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI64GtU, Args: []ir.Expr{useV(lo), useV(hi)}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{loSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+					Then: &ir.Seq{Stmts: rt.panicBounds(boundsSliceB, useV(lo), &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{useV(hi)}}, true)},
+					Else: &ir.Seq{Stmts: rt.panicBounds(boundsSliceB, useV(lo), &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{useV(hi)}}, false)},
+				},
+			}},
+		},
+	}
+	_ = codeHi
+	rt.mod.Funcs = append(rt.mod.Funcs, &ir.Func{
+		Name:   name,
+		Params: []*ir.Var{lo, hi, bound, flags},
+		Body:   &ir.Seq{Stmts: body},
+	})
+}
+
+func (rt *runtimeLower) ensureCheckSlice3() {
+	const name = "$go.checkSlice3"
+	if rt.mod.LookupFunc(name) != nil {
+		return
+	}
+	lo := &ir.Var{Name: "lo", Typ: ir.TypeI64}
+	hi := &ir.Var{Name: "hi", Typ: ir.TypeI64}
+	max := &ir.Var{Name: "max", Typ: ir.TypeI64}
+	bound := &ir.Var{Name: "bound", Typ: ir.TypeI32}
+	flags := &ir.Var{Name: "flags", Typ: ir.TypeI32}
+	useV := func(v *ir.Var) ir.Expr { return &ir.Name{Raw: v.Name, Var: v} }
+	bound64 := &ir.Instr{Op: ir.OpI64ExtendI32U, Args: []ir.Expr{useV(bound)}}
+	hiSigned := &ir.Instr{Op: ir.OpI32And, Args: []ir.Expr{useV(flags), &ir.Const{Op: ir.OpI32Const, I64: 2}}}
+	loSigned := &ir.Instr{Op: ir.OpI32And, Args: []ir.Expr{useV(flags), &ir.Const{Op: ir.OpI32Const, I64: 4}}}
+	maxSigned := &ir.Instr{Op: ir.OpI32And, Args: []ir.Expr{useV(flags), &ir.Const{Op: ir.OpI32Const, I64: 8}}}
+	useCap := &ir.Instr{Op: ir.OpI32And, Args: []ir.Expr{useV(flags), &ir.Const{Op: ir.OpI32Const, I64: 1}}}
+	body := []ir.Stmt{
+		// 1) max vs 0 / bound
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{maxSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI64LtS, Args: []ir.Expr{useV(max), &ir.Const{Op: ir.OpI64Const, I64: 0}}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{
+						&ir.If{
+							Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{useCap, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+							Then: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3Acap, useV(max), useV(bound), true)},
+							Else: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3Alen, useV(max), useV(bound), true)},
+						},
+					}},
+				},
+			}},
+		},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI64GtU, Args: []ir.Expr{useV(max), bound64}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{useCap, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+					Then: &ir.Seq{Stmts: []ir.Stmt{
+						&ir.If{
+							Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{maxSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+							Then: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3Acap, useV(max), useV(bound), true)},
+							Else: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3Acap, useV(max), useV(bound), false)},
+						},
+					}},
+					Else: &ir.Seq{Stmts: []ir.Stmt{
+						&ir.If{
+							Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{maxSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+							Then: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3Alen, useV(max), useV(bound), true)},
+							Else: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3Alen, useV(max), useV(bound), false)},
+						},
+					}},
+				},
+			}},
+		},
+		// 2) hi vs 0 / max
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{hiSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI64LtS, Args: []ir.Expr{useV(hi), &ir.Const{Op: ir.OpI64Const, I64: 0}}},
+					Then: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3B, useV(hi), &ir.Const{Op: ir.OpI32Const, I64: 0}, true)},
+				},
+			}},
+		},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI64GtU, Args: []ir.Expr{useV(hi), useV(max)}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{hiSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+					Then: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3B, useV(hi), &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{useV(max)}}, true)},
+					Else: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3B, useV(hi), &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{useV(max)}}, false)},
+				},
+			}},
+		},
+		// 3) lo vs 0 / hi
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{loSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI64LtS, Args: []ir.Expr{useV(lo), &ir.Const{Op: ir.OpI64Const, I64: 0}}},
+					Then: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3C, useV(lo), &ir.Const{Op: ir.OpI32Const, I64: 0}, true)},
+				},
+			}},
+		},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI64GtU, Args: []ir.Expr{useV(lo), useV(hi)}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{loSigned, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+					Then: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3C, useV(lo), &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{useV(hi)}}, true)},
+					Else: &ir.Seq{Stmts: rt.panicBounds(boundsSlice3C, useV(lo), &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{useV(hi)}}, false)},
+				},
+			}},
+		},
+	}
+	rt.mod.Funcs = append(rt.mod.Funcs, &ir.Func{
+		Name:   name,
+		Params: []*ir.Var{lo, hi, max, bound, flags},
+		Body:   &ir.Seq{Stmts: body},
+	})
+}
+
 func (rt *runtimeLower) ensureFatPtr(kind string) {
 	getName := "$go.get." + kind
 	setName := "$go.set." + kind
@@ -2668,52 +2993,38 @@ func expandStringAssign(m *ir.Module, s *ir.Assign, str string, n *int) ([]ir.St
 	if len(s.Lhs) != 1 {
 		return nil, fmt.Errorf("string literal assign wants 1 lhs")
 	}
-	// Unique temp names via pointer identity (empty strings do not append Data,
-	// so len(m.Data)-based counters would collide).
-	dataT := &ir.Temp{Typ: &ir.Ref{Named: "$go.bytes"}}
-	dataT.Name = fmt.Sprintf("%%strdata_%p", dataT)
-
-	var mkData ir.Stmt
+	// Nest array.new_data inside struct.new — no single-use %strdata_* temp
+	// (Round 7). Codegen evaluates nested Instr args before the parent op.
+	var data ir.Expr
 	if str == "" {
 		// Canonical empty backing so unsafe.StringData of every empty string
 		// compares equal (strings.TestClone).
 		ensureEmptyBytesGlobal(m)
-		mkData = &ir.Assign{
-			Lhs: []ir.Dest{{Temp: dataT, Name: dataT.Name}},
-			Rhs: &ir.Instr{Op: ir.OpGlobalGet, Global: "$go.emptyBytes"},
-		}
+		data = &ir.Instr{Op: ir.OpGlobalGet, Global: "$go.emptyBytes"}
 	} else {
-		// Use module-wide unique names: a second RuntimeOps pass (after Ensure*)
-		// must not reuse $lit0… and clobber earlier string data (e.g. "main" →
-		// "runtime error: …" printing as "runt").
 		litName := fmt.Sprintf("$lit%d", len(m.Data))
 		m.Data = append(m.Data, &ir.Data{Name: litName, Bytes: []byte(str)})
 		if n != nil && *n < len(m.Data)+1 {
 			*n = len(m.Data) + 1
 		}
-		mkData = &ir.Assign{
-			Lhs: []ir.Dest{{Temp: dataT, Name: dataT.Name}},
-			Rhs: &ir.Instr{
-				Op:   ir.OpArrayNewData,
-				Type: &ir.Ref{Named: "$go.bytes"},
-				Data: litName,
-			},
+		data = &ir.Instr{
+			Op:   ir.OpArrayNewData,
+			Type: &ir.Ref{Named: "$go.bytes"},
+			Data: litName,
 		}
 	}
 	strNew := &ir.Instr{
 		Op:   ir.OpStructNew,
 		Type: &ir.Ref{Named: "$go.string"},
 		Args: []ir.Expr{
-			&ir.Name{Temp: dataT, Raw: dataT.Name},
+			data,
 			&ir.Const{Op: ir.OpI32Const, I64: 0},
 			&ir.Const{Op: ir.OpI32Const, I64: int64(len(str))},
 		},
 	}
-	// Preserve var destinations; only synthesize a temp when the lhs is already a temp
-	// or a bare name that is not a module var (call-arg materialization).
 	lhs := s.Lhs[0]
 	if lhs.Var != nil {
-		return []ir.Stmt{mkData, &ir.Assign{Lhs: []ir.Dest{lhs}, Rhs: strNew}}, nil
+		return []ir.Stmt{&ir.Assign{Lhs: []ir.Dest{lhs}, Rhs: strNew}}, nil
 	}
 	strT := lhs.Temp
 	if strT == nil {
@@ -2725,9 +3036,8 @@ func expandStringAssign(m *ir.Module, s *ir.Assign, str string, n *int) ([]ir.St
 	} else {
 		strT.Typ = &ir.Ref{Named: "$go.string"}
 	}
-	mkStr := &ir.Assign{
+	return []ir.Stmt{&ir.Assign{
 		Lhs: []ir.Dest{{Temp: strT, Name: strT.Name}},
 		Rhs: strNew,
-	}
-	return []ir.Stmt{mkData, mkStr}, nil
+	}}, nil
 }

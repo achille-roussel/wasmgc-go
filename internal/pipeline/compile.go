@@ -260,6 +260,9 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	if err := desc.Populate(mod, prog); err != nil {
 		return nil, err
 	}
+	// Round 7: cache multi-use string literals as globals before RuntimeOps
+	// expands OpStringLit into array.new_data + struct.new.
+	ir.CacheRepeatedStringLits(mod)
 	if err := lower.RuntimeOps(mod); err != nil {
 		return nil, err
 	}
@@ -344,6 +347,8 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	// Collapse identical passive data payloads (digit alphabets, "<nil>",
 	// kind-name blobs) onto one segment after unused-data scrub.
 	ir.InternDuplicateData(mod)
+	// Round 7: hottest defined funcs get the lowest Wasm indices (1-byte LEB).
+	ir.OrderFuncsByCallFrequency(mod)
 	return mod, nil
 }
 

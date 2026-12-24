@@ -3934,18 +3934,29 @@ func (fl *funcLower) methodRecv(x ast.Expr, recvType types.Type, want ir.Type) (
 		if err != nil {
 			return nil, nil, err
 		}
-		ptrT := fl.newTemp(ptrIR)
-		stmts = append(stmts, fl.assignTemp(ptrT, ex))
-		stmts = append(stmts, fl.panicIfNilRef(fl.useTemp(ptrT)))
+		obj := fl.exprObject(x)
+		skipNil := fl.maybeSkipNilCheck(obj)
+		var ptrEx ir.Expr
+		if ptrBaseIsLocalName(ex) {
+			ptrEx = ex
+		} else {
+			ptrT := fl.newTemp(ptrIR)
+			stmts = append(stmts, fl.assignTemp(ptrT, ex))
+			ptrEx = fl.useTemp(ptrT)
+		}
+		if !skipNil {
+			stmts = append(stmts, fl.panicIfNilRef(ptrEx))
+			fl.noteNilCheck(obj)
+		}
 		// *NamedStruct / *[N]T share the object ref with T — no OpDeref.
 		if isObjectPointer(xt) {
 			if want != nil {
-				return &ir.Instr{Op: ir.OpRefCast, Type: want, Args: []ir.Expr{fl.useTemp(ptrT)}}, stmts, nil
+				return &ir.Instr{Op: ir.OpRefCast, Type: want, Args: []ir.Expr{ptrEx}}, stmts, nil
 			}
-			return fl.useTemp(ptrT), stmts, nil
+			return ptrEx, stmts, nil
 		}
 		t := fl.newTemp(want)
-		stmts = append(stmts, fl.assignTemp(t, &ir.Instr{Op: ir.OpDeref, Args: []ir.Expr{fl.useTemp(ptrT)}, Type: want}))
+		stmts = append(stmts, fl.assignTemp(t, &ir.Instr{Op: ir.OpDeref, Args: []ir.Expr{ptrEx}, Type: want}))
 		return fl.useTemp(t), stmts, nil
 	}
 	return fl.expr(x, want)

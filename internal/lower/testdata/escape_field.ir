@@ -2,9 +2,13 @@ func main.main() {
   var s refnull $go.struct.main.S
   var vcr refnull $go.struct.main.S
   var p refnull $go.ptr.i32
-  s = struct.new $go.struct.main.S 0
+  s = struct.new_default $go.struct.main.S
   vcr = literal $go.struct.main.S 3
-  call $go.vcopy._go.struct.main.S(s, vcr)
+  if ref.is_null s {
+    s = call $go.vclone._go.struct.main.S(vcr)
+  } else {
+    call $go.vcopy._go.struct.main.S(s, vcr)
+  }
   call runtime.printint(struct.get $go.struct.main.S X s)
   call runtime.printnl()
   return

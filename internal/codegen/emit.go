@@ -195,26 +195,16 @@ func (fe *funcEmitter) assignGroupedLocals(pending []pendingLocal) {
 	}
 }
 
-// configureTeeFuse enables set→tee fusion only for numeric (non-ref) locals.
-// Ref locals must keep set+get so WASM-GC subtyping retypes the value to the
-// local's declared type (tee would leave the narrower operand type on stack).
+// configureTeeFuse enables set→tee fusion for all locals, including refs.
+// Wasm 3.0 validation: local.tee x has type [t]→[t] where t is the local's
+// declared type — identical to local.set then local.get. Round 5 excluded
+// refs under an outdated "tee preserves operand subtype" reading; enabling
+// refs is type-safe and shrinks ref-heavy fmt code.
 func (fe *funcEmitter) configureTeeFuse() {
 	n := uint32(len(fe.fn.Params)) + uint32(countLocals(fe.locals))
 	ok := make([]bool, n)
-	for i, p := range fe.fn.Params {
-		vt, err := fe.g.valType(p.Typ)
-		if err != nil {
-			continue
-		}
-		ok[i] = !vt.IsRef()
-	}
-	idx := uint32(len(fe.fn.Params))
-	for _, loc := range fe.locals {
-		numeric := !loc.Type.IsRef()
-		for c := uint32(0); c < loc.Count; c++ {
-			ok[idx] = numeric
-			idx++
-		}
+	for i := range ok {
+		ok[i] = true
 	}
 	fe.enc.SetTeeFuseOK(ok)
 }

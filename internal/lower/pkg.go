@@ -317,33 +317,10 @@ func (l *pkgLower) lower() error {
 			// entry or V8 rejects the synthetic init ("uninitialized
 			// non-defaultable local"). Branch-only assigns in bytesToString are
 			// not enough for Wasm GC validation.
-			for _, v := range fl.extraLocals {
-				if fl.scratch[v] {
-					continue
-				}
-				if r, ok := v.Typ.(*ir.Ref); ok && strings.HasPrefix(r.Named, "$go.cell.") {
-					continue
-				}
-				if goTy := fl.goTypeOfLocal(v); goTy != nil {
-					if z, ok := fl.goZeroValue(goTy, v.Typ); ok {
-						preamble = append(preamble, fl.assignVar(v, z))
-					} else if needsZeroInit(v.Typ) {
-						z, err := fl.zeroValue(v.Typ)
-						if err != nil {
-							return err
-						}
-						preamble = append(preamble, fl.assignVar(v, z))
-					}
-					continue
-				}
-				if !needsZeroInit(v.Typ) && !isNamedStructRef(v.Typ) {
-					continue
-				}
-				z, err := fl.zeroValue(v.Typ)
-				if err != nil {
-					return err
-				}
-				preamble = append(preamble, fl.assignVar(v, z))
+			var zerr error
+			preamble, zerr = fl.appendLocalZeroInits(preamble, fl.extraLocals, nil)
+			if zerr != nil {
+				return zerr
 			}
 		}
 		body := &ir.Seq{Stmts: append(preamble, append(initStmts, &ir.Return{})...)}
@@ -752,6 +729,7 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 		}
 	}
 
+	fl.setDABody(fd.Body)
 	var preamble []ir.Stmt
 	for _, v := range fl.namedResults {
 		preamble = append(preamble, &ir.VarDef{Var: v})
@@ -762,33 +740,9 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	// Zero-init non-defaultable locals and Go value zeros that Wasm leaves
 	// null (named struct values, strings). *T shares $go.struct.* IR with T —
 	// use the Go type so pointer locals stay null (e.g. var errInit *SemanticError).
-	for _, v := range append(fl.namedResults, fl.extraLocals...) {
-		if fl.scratch[v] {
-			continue
-		}
-		if r, ok := v.Typ.(*ir.Ref); ok && strings.HasPrefix(r.Named, "$go.cell.") {
-			continue
-		}
-		if goTy := fl.goTypeOfLocal(v); goTy != nil {
-			if z, ok := fl.goZeroValue(goTy, v.Typ); ok {
-				preamble = append(preamble, fl.assignVar(v, z))
-			} else if needsZeroInit(v.Typ) {
-				z, err := fl.zeroValue(v.Typ)
-				if err != nil {
-					return nil, err
-				}
-				preamble = append(preamble, fl.assignVar(v, z))
-			}
-			continue
-		}
-		if !needsZeroInit(v.Typ) && !isNamedStructRef(v.Typ) {
-			continue
-		}
-		z, err := fl.zeroValue(v.Typ)
-		if err != nil {
-			return nil, err
-		}
-		preamble = append(preamble, fl.assignVar(v, z))
+	preamble, err = fl.appendLocalZeroInits(preamble, append(fl.namedResults, fl.extraLocals...), nil)
+	if err != nil {
+		return nil, err
 	}
 	// Allocate capture cells and copy initial values.
 	for _, ci := range fl.cellInits {

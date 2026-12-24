@@ -533,11 +533,11 @@ func (fl *funcLower) deferClosure(call *ast.CallExpr) (ir.Expr, []ir.Stmt, error
 	var preamble []ir.Stmt
 	for _, v := range child.extraLocals {
 		preamble = append(preamble, &ir.VarDef{Var: v})
-		if needsZeroInit(v.Typ) || isNamedStructRef(v.Typ) {
-			if z, zerr := child.zeroValue(v.Typ); zerr == nil {
-				preamble = append(preamble, child.assignVar(v, z))
-			}
-		}
+	}
+	var zerr error
+	preamble, zerr = child.appendLocalZeroInits(preamble, child.extraLocals, nil)
+	if zerr != nil {
+		return nil, nil, zerr
 	}
 	body := &ir.Seq{Stmts: append(preamble, bodyStmts...)}
 	fl.mod.Funcs = append(fl.mod.Funcs, &ir.Func{

@@ -973,6 +973,16 @@ func (fl *funcLower) assignStmt(s *ast.AssignStmt) ([]ir.Stmt, error) {
 			return nil, err
 		}
 		out = append(out, as...)
+		// p := new(T) / p := &x — prove non-null after the assign.
+		if isFreshNonNullExpr(s.Rhs[i]) {
+			if id, ok := s.Lhs[i].(*ast.Ident); ok {
+				obj := fl.info.Defs[id]
+				if obj == nil {
+					obj = fl.info.Uses[id]
+				}
+				fl.markNonNull(obj)
+			}
+		}
 	}
 	if parallel {
 		for i := range slots {
@@ -1927,14 +1937,21 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 		if baseTy != nil && (isStruct(baseTy) || isObjectPointer(baseTy)) {
 			// p.f = x on nil *struct must panic (issue23017), same as field get.
 			if isPointer(baseTy) && isObjectPointer(baseTy) {
-				ptrTy, err := fl.mapType(baseTy)
-				if err != nil {
-					return nil, err
+				obj := fl.exprObject(lhs.X)
+				skipNil := fl.maybeSkipNilCheck(obj)
+				if !ptrBaseIsLocalName(base) {
+					ptrTy, err := fl.mapType(baseTy)
+					if err != nil {
+						return nil, err
+					}
+					pv := fl.newScratch("psf", ptrTy)
+					stmts = append(stmts, fl.assignVar(pv, base))
+					base = fl.useVar(pv)
 				}
-				pv := fl.newVar("psf", ptrTy)
-				stmts = append(stmts, fl.assignVar(pv, base))
-				stmts = append(stmts, fl.panicIfNilRef(fl.useVar(pv)))
-				base = fl.useVar(pv)
+				if !skipNil {
+					stmts = append(stmts, fl.panicIfNilRef(base))
+					fl.noteNilCheck(obj)
+				}
 				if p, ok := types.Unalias(baseTy).(*types.Pointer); ok {
 					baseTy = p.Elem()
 				}
@@ -2422,6 +2439,12 @@ func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) 
 		})
 	}
 
+	if sliceObj, indexObj, ok := fl.matchCStyleBCE(s); ok {
+		fl.pushBCE(bceLoop{sliceObj: sliceObj, indexObj: indexObj})
+		fl.scanBCEMutations(s.Body, sliceObj, indexObj)
+		defer fl.popBCE()
+	}
+	fl.clearNonNullProofs()
 	inner, err := fl.stmtBlock(s.Body)
 	if err != nil {
 		return nil, err
@@ -2861,6 +2884,8 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 		} else {
 			elem = &ir.Instr{Op: ir.OpSliceGet, Type: elemIR, Args: []ir.Expr{fl.useVar(xv), fl.useVar(i)}}
 		}
+		// Range induction proves 0 ≤ ri < rlen; skip RuntimeOps re-check.
+		markInstrSkipBounds(elem)
 		if valVar != nil {
 			if elemGo != nil && needsValueClone(elemGo) {
 				cloned, cst, cerr := fl.cloneIfValue(elem, elemGo)
@@ -2904,7 +2929,19 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 	}
 	// Same as forStmt: body locals are per-iteration (issue19113 args/n capture).
 	fl.markForBodyIterVars(s.Body)
+	// BCE: s[i] inside the body is proven in-range while neither is mutated.
+	sliceObj := fl.objectOfExpr(s.X)
+	fl.pushBCE(bceLoop{
+		sliceObj: sliceObj,
+		indexObj: keyObj,
+		sliceVar: xv,
+		indexVar: i,
+		lenVar:   lenV,
+	})
+	fl.scanBCEMutations(s.Body, sliceObj, keyObj)
+	fl.clearNonNullProofs() // loop join: drop straight-line nil proofs
 	inner, err := fl.stmtBlock(s.Body)
+	fl.popBCE()
 	if err != nil {
 		return nil, err
 	}

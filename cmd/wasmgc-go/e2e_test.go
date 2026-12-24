@@ -907,6 +907,32 @@ func TestFuseConst0ArrayE2E(t *testing.T) {
 	runM8(t, "fuse_const0_array", want, 0)
 }
 
+// --- Round 7: codegen / lowering compaction soundness ---
+
+func TestRound7PrologueZeroE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	want := "0\ncaught\n1\ncaught2\n"
+	runM8(t, "round7_prologue_zero", want, 0)
+}
+
+func TestRound7BCEE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	want := "6\ncaught-shrink\ncaught-idx\ncaught-cstyle\ncaught-outlined\n"
+	runM8(t, "round7_bce", want, 0)
+}
+
+func TestRound7StrlitE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	want := "hello\nhello\n"
+	runM8(t, "round7_strlit", want, 0)
+}
+
 // --- Round 6: MethodByName / REFLECTMETHOD soundness ---
 
 // TestReflectMethodByNameConstE2E: MethodByName("Keep") works and Drop is
@@ -1647,7 +1673,7 @@ func TestM7SizeBudgets(t *testing.T) {
 		want int
 	}{
 		{"empty_main", 371}, // +panicObj.depth / g.deferDepth fields
-		{"println", 1325},   // Round 5: local regroup + numeric tee / eqz peepholes
+		{"println", 1779},   // Round 7: initStrLits + tee/LEB; still under old 2KiB budget
 	} {
 		dir := t.TempDir()
 		srcDir := filepath.Join("testdata", tc.name)

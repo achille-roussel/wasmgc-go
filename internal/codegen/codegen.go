@@ -187,10 +187,12 @@ func (g *gen) build() error {
 	}
 	g.ensurePanicStubs()
 	g.addDeclarativeRefFuncs()
-	if err := g.emitGlobals(); err != nil {
+	// Register data indices before globals so const exprs can use
+	// array.new_data (Round 7 string-literal globals).
+	if err := g.emitData(); err != nil {
 		return err
 	}
-	if err := g.emitData(); err != nil {
+	if err := g.emitGlobals(); err != nil {
 		return err
 	}
 	if err := g.emitFuncBodies(); err != nil {
