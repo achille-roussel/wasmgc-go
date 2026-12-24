@@ -1,8 +1,8 @@
 # Recorded names-off Wasm sizes (bytes). Update when a change moves size by
 # more than ±4096 B (TestSizeCorpus slack). Budgets are the hard CI ceilings.
 empty_main	371
-println	1391
-m8_fmt_hello	89492
-m8_fmt_map	132307
-m8_fmt_float	240111
-m8_fmt_quote	124312
+println	1325
+m8_fmt_hello	84079
+m8_fmt_map	124467
+m8_fmt_float	224308
+m8_fmt_quote	116723

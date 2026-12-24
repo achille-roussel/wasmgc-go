@@ -3,6 +3,7 @@ package codegen
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
@@ -69,26 +70,57 @@ func newFuncEmitter(g *gen, f *ir.Func) *funcEmitter {
 	return fe
 }
 
+type pendingLocal struct {
+	name string
+	vt   wasm.ValType
+	uses int
+}
+
 func (fe *funcEmitter) emit() error {
-	// Collect var locals and temps → wasm locals after params.
-	for _, v := range fe.fn.Locals {
-		if err := fe.addLocal(v.Name, v.Typ); err != nil {
-			return err
+	// Collect locals first without assigning indices so we can regroup by
+	// value type (minimal local-decl runs) and put hot locals at low indices
+	// (1-byte LEB128 for local.get/set when idx < 128).
+	var pending []pendingLocal
+	seen := map[string]int{} // name → index in pending
+	addPending := func(name string, typ ir.Type) {
+		if name == "" {
+			return
 		}
+		if _, isParam := fe.localOf[name]; isParam {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		if typ == nil {
+			typ = ir.TypeI32
+		}
+		vt, err := fe.g.valType(typ)
+		if err != nil {
+			vt = wasm.I32()
+		}
+		seen[name] = len(pending)
+		pending = append(pending, pendingLocal{name: name, vt: vt})
+	}
+	for _, v := range fe.fn.Locals {
+		addPending(v.Name, v.Typ)
 	}
 	collectTemps(fe.fn.Body, func(name string, typ ir.Type) {
-		if _, ok := fe.localOf[name]; ok {
-			return
-		}
-		_ = fe.addLocal(name, typ)
+		addPending(name, typ)
 	})
-	// Also collect VarDefs not listed in Locals (belt and suspenders).
 	collectVarDefs(fe.fn.Body, func(v *ir.Var) {
-		if _, ok := fe.localOf[v.Name]; ok {
-			return
-		}
-		_ = fe.addLocal(v.Name, v.Typ)
+		addPending(v.Name, v.Typ)
 	})
+
+	// Count uses (gets + sets) for frequency ordering within each type group.
+	uses := map[string]int{}
+	countLocalUses(fe.fn.Body, uses)
+	for i := range pending {
+		pending[i].uses = uses[pending[i].name]
+	}
+
+	fe.assignGroupedLocals(pending)
+	fe.configureTeeFuse()
 
 	if fe.fn.Body != nil {
 		if err := fe.emitRegion(fe.fn.Body); err != nil {
@@ -105,18 +137,100 @@ func (fe *funcEmitter) emit() error {
 	return nil
 }
 
+// assignGroupedLocals sorts non-param locals into type groups (hottest type
+// group first; within a group, hottest locals first) and builds coalesced
+// local runs + localOf indices.
+func (fe *funcEmitter) assignGroupedLocals(pending []pendingLocal) {
+	if len(pending) == 0 {
+		return
+	}
+	// Group by value type.
+	type group struct {
+		vt   wasm.ValType
+		locs []pendingLocal
+		uses int
+	}
+	var groups []group
+	idxOf := map[string]int{} // vt key → group index
+	vtKey := func(vt wasm.ValType) string {
+		return fmt.Sprintf("%d:%d", vt.Kind(), vt.HeapCode())
+	}
+	for _, p := range pending {
+		k := vtKey(p.vt)
+		gi, ok := idxOf[k]
+		if !ok {
+			gi = len(groups)
+			idxOf[k] = gi
+			groups = append(groups, group{vt: p.vt})
+		}
+		g := &groups[gi]
+		g.locs = append(g.locs, p)
+		g.uses += p.uses
+	}
+	// Hot type groups first so their locals get low indices.
+	sort.SliceStable(groups, func(i, j int) bool {
+		if groups[i].uses != groups[j].uses {
+			return groups[i].uses > groups[j].uses
+		}
+		return vtKey(groups[i].vt) < vtKey(groups[j].vt)
+	})
+	for gi := range groups {
+		locs := groups[gi].locs
+		sort.SliceStable(locs, func(i, j int) bool {
+			if locs[i].uses != locs[j].uses {
+				return locs[i].uses > locs[j].uses
+			}
+			return locs[i].name < locs[j].name
+		})
+		groups[gi].locs = locs
+	}
+
+	base := uint32(len(fe.fn.Params))
+	for _, g := range groups {
+		fe.locals = append(fe.locals, wasm.Local{Count: uint32(len(g.locs)), Type: g.vt})
+		for _, p := range g.locs {
+			fe.localOf[p.name] = base
+			base++
+		}
+	}
+}
+
+// configureTeeFuse enables set→tee fusion only for numeric (non-ref) locals.
+// Ref locals must keep set+get so WASM-GC subtyping retypes the value to the
+// local's declared type (tee would leave the narrower operand type on stack).
+func (fe *funcEmitter) configureTeeFuse() {
+	n := uint32(len(fe.fn.Params)) + uint32(countLocals(fe.locals))
+	ok := make([]bool, n)
+	for i, p := range fe.fn.Params {
+		vt, err := fe.g.valType(p.Typ)
+		if err != nil {
+			continue
+		}
+		ok[i] = !vt.IsRef()
+	}
+	idx := uint32(len(fe.fn.Params))
+	for _, loc := range fe.locals {
+		numeric := !loc.Type.IsRef()
+		for c := uint32(0); c < loc.Count; c++ {
+			ok[idx] = numeric
+			idx++
+		}
+	}
+	fe.enc.SetTeeFuseOK(ok)
+}
+
 func (fe *funcEmitter) addLocal(name string, typ ir.Type) error {
+	// Kept for stubs that allocate locals after emit() starts; appends one
+	// slot without regrouping.
 	if typ == nil {
 		typ = ir.TypeI32
 	}
 	vt, err := fe.g.valType(typ)
 	if err != nil {
-		// Temps may not have types filled if verifier skipped; default i32.
 		vt = wasm.I32()
 	}
 	idx := uint32(len(fe.fn.Params)) + uint32(countLocals(fe.locals))
 	fe.localOf[name] = idx
-	// Coalesce into runs.
 	if n := len(fe.locals); n > 0 {
 		last := &fe.locals[n-1]
 		if sameValType(last.Type, vt) {
@@ -128,12 +242,126 @@ func (fe *funcEmitter) addLocal(name string, typ ir.Type) error {
 	return nil
 }
 
+// countLocalUses tallies Name / Assign references to locals and temps.
+func countLocalUses(r ir.Region, uses map[string]int) {
+	if r == nil {
+		return
+	}
+	var walkExpr func(ir.Expr)
+	var walkStmt func(ir.Stmt)
+	var walkRegion func(ir.Region)
+	walkExpr = func(e ir.Expr) {
+		if e == nil {
+			return
+		}
+		switch e := e.(type) {
+		case *ir.Name:
+			uses[e.String()]++
+		case *ir.Instr:
+			for _, a := range e.Args {
+				walkExpr(a)
+			}
+		case *ir.Const:
+		default:
+			// Other expr kinds are walked via Instr/Name only for size.
+		}
+	}
+	walkStmt = func(s ir.Stmt) {
+		switch s := s.(type) {
+		case ir.Region:
+			walkRegion(s)
+		case *ir.Assign:
+			walkExpr(s.Rhs)
+			for _, d := range s.Lhs {
+				uses[d.String()]++
+			}
+		case *ir.ExprStmt:
+			walkExpr(s.X)
+		case *ir.Return:
+			for _, e := range s.Results {
+				walkExpr(e)
+			}
+		case *ir.Br:
+			walkExpr(s.Cond)
+			for _, e := range s.Args {
+				walkExpr(e)
+			}
+		}
+	}
+	walkRegion = func(r ir.Region) {
+		switch r := r.(type) {
+		case *ir.Seq:
+			for _, s := range r.Stmts {
+				walkStmt(s)
+			}
+		case *ir.Block:
+			walkRegion(r.Body)
+		case *ir.Loop:
+			walkRegion(r.Body)
+		case *ir.If:
+			walkExpr(r.Cond)
+			walkRegion(r.Then)
+			if r.Else != nil {
+				walkRegion(r.Else)
+			}
+		case *ir.Switch:
+			walkExpr(r.Tag)
+			for _, c := range r.Cases {
+				walkRegion(c.Body)
+			}
+			if r.Default != nil {
+				walkRegion(r.Default)
+			}
+		case *ir.Try:
+			walkRegion(r.Body)
+			walkRegion(r.Handler)
+		case *ir.Dispatch:
+			if r.State != nil {
+				uses[r.State.Name]++
+			}
+			for _, a := range r.Arms {
+				if a != nil {
+					walkRegion(a)
+				}
+			}
+		}
+	}
+	walkRegion(r)
+}
+
 func countLocals(ls []wasm.Local) int {
 	n := 0
 	for _, l := range ls {
 		n += int(l.Count)
 	}
 	return n
+}
+
+// regionEmpty reports whether r has no executable statements (skip empty else).
+func regionEmpty(r ir.Region) bool {
+	if r == nil {
+		return true
+	}
+	switch r := r.(type) {
+	case *ir.Seq:
+		for _, s := range r.Stmts {
+			switch s := s.(type) {
+			case *ir.VarDef:
+				continue
+			case ir.Region:
+				if !regionEmpty(s) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	case *ir.Block:
+		return regionEmpty(r.Body)
+	default:
+		return false
+	}
 }
 
 func sameValType(a, b wasm.ValType) bool {
@@ -293,7 +521,8 @@ func (fe *funcEmitter) emitRegion(r ir.Region) error {
 				return err
 			}
 		}
-		if r.Else != nil {
+		// Skip empty else (else; end → end) — saves one opcode per site.
+		if r.Else != nil && !regionEmpty(r.Else) {
 			fe.enc.Else()
 			if err := fe.emitRegion(r.Else); err != nil {
 				return err
@@ -672,7 +901,9 @@ func (fe *funcEmitter) emitInstr(in *ir.Instr) error {
 		// If Instr form: last arg is value (emitted), first is name (also emitted as get — wrong).
 		return fmt.Errorf("local.set as instr not supported; use assignment")
 	case ir.OpLocalTee:
-		return fmt.Errorf("local.tee as instr not supported yet")
+		// Assign emission + Encoder LocalGet fusion rewrites set+get → tee.
+		// Instr-form tee is not used by lower; reject rather than mis-emit.
+		return fmt.Errorf("local.tee as instr not used; assignment emit fuses set+get→tee")
 
 	case ir.OpGlobalGet:
 		idx, ok := fe.g.globals[in.Global]

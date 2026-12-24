@@ -21,8 +21,12 @@ println	2048
 # map keys, and nested field eqs); pack multi-field $go.fieldName.* into
 # length-prefixed passive blobs. hello 90→89 KiB, quote 125→124, map 140→132,
 # float 248→240.
+# Round 5 (#99): WASM codegen compaction — regroup locals by type (hot first
+# for 1-byte LEB), numeric local.set+get→tee (refs excluded: GC subtyping),
+# i32/i64.const0+eq→eqz, elide i32.const0+ne before if/br_if, skip empty else.
+# hello 89→84 KiB, quote 124→117, map 132→124, float 240→224.
 # Headroom ~1.5 KiB (builds jitter by tens of bytes).
-m8_fmt_hello	91000
-m8_fmt_map	133900
-m8_fmt_float	241700
-m8_fmt_quote	125900
+m8_fmt_hello	85700
+m8_fmt_map	126000
+m8_fmt_float	225800
+m8_fmt_quote	118300
