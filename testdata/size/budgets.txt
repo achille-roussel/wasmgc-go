@@ -16,9 +16,10 @@ println	2048
 # Round 3: pack panic kind-name blob; skip fmt.pp field closure; prune verbs
 # without scanning fmt internals (keep 'v' for badVerb); user-call-site
 # printReachable for printArg/printValue kinds; intern duplicate data.
-# hello 96→75 KiB, quote 129→111, map 145→135, float 253→238.
+# Struct prints keep Array/Slice for zero-size fields (convT64/convF).
+# hello 96→76 KiB, quote 129→111, map 145→135, float 253→246.
 # Headroom ~1.5 KiB (builds jitter by tens of bytes).
 m8_fmt_hello	77000
 m8_fmt_map	136800
-m8_fmt_float	239500
+m8_fmt_float	248000
 m8_fmt_quote	112200

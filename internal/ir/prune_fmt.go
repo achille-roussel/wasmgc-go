@@ -772,12 +772,17 @@ func kindsFromBoxed(m *Module, boxed map[string]bool) map[int64]bool {
 	}
 	if hasStruct {
 		live[kindStruct] = true
+		// Zero-size [0]T / [0]struct{} fields are omitted from
+		// $go.struct.* layouts (convT64_criteria / convF_criteria) but
+		// still surface via reflect.Field; keep Array/Slice walks.
+		live[kindArray] = true
+		live[kindSlice] = true
 	}
 	// Array/slice %s/%q/%x/%X paths check elem.Kind()==Uint8 before
 	// fmtBytes. That i32.eq shares the kind-arm shape; blanking Uint8
 	// when only [N]byteFormatter (named byte) is boxed broke %s→string
 	// (fmt_array_formatter e2e).
-	if hasSlice || hasArray {
+	if hasSlice || hasArray || live[kindArray] || live[kindSlice] {
 		live[kindUint8] = true
 	}
 	live[kindUnsafePtr] = boxed["unsafe.Pointer"]
