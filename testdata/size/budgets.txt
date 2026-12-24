@@ -42,3 +42,5 @@ m8_fmt_hello	65000
 m8_fmt_map	97000
 m8_fmt_float	179000
 m8_fmt_quote	89000
+# encoding/json pull (reflect + json/v2). Headroom ~10 KiB.
+json_roundtrip	1385000
