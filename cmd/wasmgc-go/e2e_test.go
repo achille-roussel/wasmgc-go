@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/achille-roussel/wasmgc-go/internal/pipeline"
@@ -248,25 +249,47 @@ func runEmptyMainM1(t *testing.T) {
 	}
 }
 
+var (
+	driverOnce sync.Once
+	driverExe  string
+	driverGlue string
+	driverErr  error
+)
+
 func buildDriver(t *testing.T) string {
 	t.Helper()
-	exe := filepath.Join(t.TempDir(), "wasmgc-go")
-	cmd := exec.Command("go", "build", "-o", exe, ".")
-	cmd.Dir = "."
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go build driver: %v\n%s", err, out)
+	driverOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "wasmgc-go-driver-*")
+		if err != nil {
+			driverErr = err
+			return
+		}
+		exe := filepath.Join(dir, "wasmgc-go")
+		cmd := exec.Command("go", "build", "-o", exe, ".")
+		cmd.Dir = "."
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			driverErr = fmt.Errorf("go build driver: %v\n%s", err, out)
+			return
+		}
+		// Point the driver at the repo glue; the test package lives in a temp module.
+		glue, err := filepath.Abs(filepath.Join("..", "..", "lib", "wasmgc.js"))
+		if err != nil {
+			driverErr = err
+			return
+		}
+		if _, err := os.Stat(glue); err != nil {
+			driverErr = fmt.Errorf("lib/wasmgc.js: %v", err)
+			return
+		}
+		driverExe = exe
+		driverGlue = glue
+	})
+	if driverErr != nil {
+		t.Fatal(driverErr)
 	}
-	// Point the driver at the repo glue; the test package lives in a temp module.
-	glue, err := filepath.Abs(filepath.Join("..", "..", "lib", "wasmgc.js"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(glue); err != nil {
-		t.Fatalf("lib/wasmgc.js: %v", err)
-	}
-	t.Setenv("WASMGC_JS", glue)
-	return exe
+	t.Setenv("WASMGC_JS", driverGlue)
+	return driverExe
 }
 
 func TestVersion(t *testing.T) {

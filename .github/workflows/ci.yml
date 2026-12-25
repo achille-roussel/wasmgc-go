@@ -84,7 +84,7 @@ jobs:
           node std/src/runtime/testdata/run_m7.mjs
 
       - name: E2E programs + size corpus
-        run: go test ./cmd/wasmgc-go/ -count=1 -skip TestBrowserE2E
+        run: go test ./cmd/wasmgc-go/ -count=1 -skip TestBrowserE2E -timeout 20m
 
   browser:
     name: "2b. Browser e2e"
