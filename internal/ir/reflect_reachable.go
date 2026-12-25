@@ -45,7 +45,10 @@ func ifaceIsAny(iface string) bool {
 // any, passed to an any-sink, returned into an any-consuming caller, or passed
 // as an argument whose callee parameter itself reaches any. Tracks iface keys
 // on params, locals, and package globals so I → J → any across //go:noinline
-// calls and package-level vars is visible.
+// calls and package-level vars is visible. Channel receives, slice/map loads,
+// and similar sites resolve iface identity from static TypeKeys on IR instrs.
+// When a widening to any cannot resolve the source iface key in app/test code,
+// all non-empty interfaces from module itabs are marked (fail-safe).
 func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) map[string]bool {
 	can := map[string]bool{"any": true, "interface{}": true}
 	if m == nil {
@@ -75,12 +78,16 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 	}
 
 	globalIface := ifaceKeysHeldByGlobals(m)
+	allIfaces := nonEmptyIfaceKeysFromItabs(m)
+	testPkgs := packagesWithGoTests(m)
+	failSafe := false
 
 	type fnInfo struct {
 		f       *Func
 		holders map[string]map[string]bool
 		params  map[string]int
 		copies  map[string][]int
+		app     bool
 	}
 	var infos []fnInfo
 	for _, f := range m.Funcs {
@@ -93,6 +100,7 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 			holders: ifaceLocalHolders(f, globalIface),
 			params:  params,
 			copies:  namesCopiedFromParams(f.Body, params),
+			app:     allowIfaceFailSafe(f.Name, testPkgs),
 		})
 	}
 
@@ -125,8 +133,16 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 			f := info.f
 			consumed := namesConsumedAsAny(f, paramAny, resultAny)
 
-			consumeAny := func(e Expr) {
-				for iface := range ifaceKeysHeld(e, info.holders, globalIface) {
+			// allowFailSafe: unresolved iface→any (not error→panic) in app code.
+			consumeAny := func(e Expr, allowFailSafe bool) {
+				keys := ifaceKeysHeld(e, info.holders, globalIface)
+				if len(keys) == 0 {
+					if allowFailSafe && info.app && exprMayHoldIface(e) {
+						failSafe = true
+					}
+					return
+				}
+				for iface := range keys {
 					markCan(iface)
 				}
 			}
@@ -139,7 +155,7 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 			walkRegionStmts(f.Body, func(s Stmt) {
 				if ret, ok := s.(*Return); ok && resultAny[f.Name] {
 					for _, e := range ret.Results {
-						consumeAny(e)
+						consumeAny(e, true)
 						markParamsOf(e)
 					}
 				}
@@ -148,12 +164,31 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 					return
 				}
 				in, ok := as.Rhs.(*Instr)
-				if !ok || in.Op != OpCall || resultAny[in.Func] || isAnySinkCall(in.Func) {
+				if !ok {
 					return
 				}
-				for _, d := range as.Lhs {
-					if consumed[destKey(d)] {
-						markResult(in.Func)
+				switch in.Op {
+				case OpCall:
+					if resultAny[in.Func] || isAnySinkCall(in.Func) {
+						return
+					}
+					for _, d := range as.Lhs {
+						if consumed[destKey(d)] {
+							markResult(in.Func)
+							return
+						}
+					}
+				case OpCallRef:
+					// Closure call_ref whose result flows into any: markResult
+					// every RefFunc packed into closures in this function so
+					// their returns (capture cell TypeKeys) are consumeAny'd.
+					for _, d := range as.Lhs {
+						if !consumed[destKey(d)] {
+							continue
+						}
+						for _, name := range refFuncsInRegion(f.Body) {
+							markResult(name)
+						}
 						return
 					}
 				}
@@ -171,7 +206,7 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 						return
 					}
 					for _, a := range in.Args {
-						consumeAny(a)
+						consumeAny(a, true)
 					}
 				case OpIfaceAssert:
 					dst := strings.TrimPrefix(in.Global, "$go.type.")
@@ -180,11 +215,20 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 					}
 					if ifaceIsAny(dst) || can[dst] {
 						for _, a := range in.Args {
-							consumeAny(a)
+							consumeAny(a, true)
 							markParamsOf(a)
 						}
 					}
 				case OpCall:
+					// panic(err) / throwPanic: do not fail-safe — unresolved
+					// error values must not mark every interface in the module.
+					if isPanicAnySink(in.Func) {
+						for _, a := range in.Args {
+							consumeAny(a, false)
+							markParamsOf(a)
+						}
+						return
+					}
 					calleeAny := isAnySinkCall(in.Func)
 					cparams := paramAny[in.Func]
 					for i, a := range in.Args {
@@ -192,7 +236,7 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 						if !argReaches {
 							continue
 						}
-						consumeAny(a)
+						consumeAny(a, true)
 						markParamsOf(a)
 					}
 				}
@@ -203,7 +247,126 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 			break
 		}
 	}
+	if failSafe {
+		for iface := range allIfaces {
+			can[iface] = true
+		}
+	}
 	return can
+}
+
+// refFuncsInRegion collects OpRefFunc target names in r (closure bodies packed
+// into clos values in the same function as a call_ref).
+func refFuncsInRegion(r Region) []string {
+	var out []string
+	seen := map[string]bool{}
+	walkRegionVals(r, func(e Expr) {
+		in, ok := e.(*Instr)
+		if !ok || in.Op != OpRefFunc || in.Func == "" || seen[in.Func] {
+			return
+		}
+		seen[in.Func] = true
+		out = append(out, in.Func)
+	})
+	return out
+}
+
+
+// nonEmptyIfaceKeysFromItabs collects interface TypeKeys from $go.itab.I.@.C
+// globals (excluding any / interface{}).
+func nonEmptyIfaceKeysFromItabs(m *Module) map[string]bool {
+	out := map[string]bool{}
+	if m == nil {
+		return out
+	}
+	for _, g := range m.Globals {
+		if g == nil || !strings.HasPrefix(g.Name, "$go.itab.") {
+			continue
+		}
+		iface := ifaceKeyFromItab(g.Name)
+		if iface == "" || ifaceIsAny(iface) {
+			continue
+		}
+		out[iface] = true
+	}
+	return out
+}
+
+// exprMayHoldIface is true when e might be an interface value whose concrete
+// iface key we failed to resolve. Concrete non-iface typed Names (string,
+// structs, …) must not trip the fail-safe — js.FuncOf closures commonly pass
+// strings into any-typed DOM APIs without any interface flow.
+func exprMayHoldIface(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	if isIfaceTyped(e) {
+		return true
+	}
+	switch e := e.(type) {
+	case *Name:
+		// Typed as a concrete non-iface → cannot hold an unresolved iface key.
+		return false
+	case *Instr:
+		// Known non-iface result type → not an iface carrier.
+		if e.Type != nil && !isIfaceTyped(e) {
+			return false
+		}
+		switch e.Op {
+		case OpCall:
+			// Untyped calls (e.g. $go.eq.*) are not iface carriers; typed
+			// iface returns are handled by isIfaceTyped above.
+			return false
+		case OpCallRef, OpChanRecv, OpMapGet, OpSliceGet,
+			OpArrayGet, OpArrayGetU, OpArrayGetS, OpDeref,
+			OpStructGet, OpStructGetS, OpStructGetU,
+			OpRefCast, OpRefAsNonNull, OpIfaceAssert, OpIfaceMake,
+			OpStructNew, OpStructNewDefault:
+			return true
+		}
+	}
+	return false
+}
+
+func isPanicAnySink(name string) bool {
+	if name == "" {
+		return false
+	}
+	return strings.HasPrefix(name, "runtime.throwPanic") ||
+		strings.HasPrefix(name, "runtime.gopanic") ||
+		strings.HasPrefix(name, "runtime.panic")
+}
+
+// allowIfaceFailSafe reports whether unresolved iface→any in name should
+// conservatively mark every non-empty interface. App and GOROOT-test packages
+// yes; stdlib (including encoding/json/v2 emitted as package "json") and
+// compiler-generated $go.* helpers no — those bodies routinely pass opaque
+// $go.iface values into any sinks.
+func allowIfaceFailSafe(name string, testPkgs map[string]bool) bool {
+	if name == "" {
+		return false
+	}
+	if strings.HasPrefix(name, "$go.") || strings.HasPrefix(name, "$") {
+		return false
+	}
+	if funcInPackages(name, testPkgs) || isGoTestFuncName(name) {
+		return true
+	}
+	if isStdlibBufferSeedFunc(name) || isFoldableStdlibSeedFunc(name) {
+		return false
+	}
+	// encoding/json/v2 IR uses package prefix "json." (not "encoding.json.").
+	if strings.HasPrefix(name, "json.") || strings.HasPrefix(name, "(*json.") {
+		return false
+	}
+	pkg := irFuncPackage(name)
+	if pkg == "" || pkg == "main" {
+		return true
+	}
+	if isStdlibInternalType(pkg + ".X") {
+		return false
+	}
+	return true
 }
 
 func namesConsumedAsAny(f *Func, paramAny map[string][]bool, resultAny map[string]bool) map[string]bool {
@@ -486,6 +649,11 @@ func collectIfaceKeysHeld(e Expr, local, globals map[string]map[string]bool, out
 		if iface, ok := ifaceKeyFromItabExpr(e); ok {
 			out[iface] = true
 		}
+		// Static Go interface type on chan.recv / map.get / slice.get / their
+		// RuntimeOps expansions (Call Global / ArrayGet Global).
+		if iface := ifaceTypeKeyFromInstr(e); iface != "" {
+			out[iface] = true
+		}
 		if e.Op == OpGlobalGet && globals != nil {
 			for iface := range globals[e.Global] {
 				out[iface] = true
@@ -507,19 +675,36 @@ func collectIfaceKeysHeld(e Expr, local, globals map[string]map[string]bool, out
 			return
 		}
 		if e.Op == OpStructGet || e.Op == OpStructGetS || e.Op == OpStructGetU {
-			if len(e.Args) > 0 {
-				collectIfaceKeysHeld(e.Args[0], local, globals, out)
-			}
+			// Field load result identity comes from ifaceTypeKeyFromInstr /
+			// itab above — not from the base object (which may hold other ifaces).
 			return
 		}
-		if e.Op == OpCall {
-			// Result iface keys are filled by a later interprocedural pass if needed;
-			// still pick up itab args.
-			for _, a := range e.Args {
-				collectIfaceKeysHeld(a, local, globals, out)
-			}
-		}
+		// Call / CallRef / chan.recv / map.get / slice.get / deref results
+		// hold whatever ifaceTypeKeyFromInstr / itab recorded above. Do NOT
+		// inherit keys from arguments: foo(ctx) returning []byte must not
+		// report holding context.Context.
 	}
+}
+
+// ifaceTypeKeyFromInstr returns a Go interface TypeKey recorded on an instr
+// (chan/map/slice element type, closure-capture cell load) when the result is
+// that interface value. RuntimeOps copies Global onto Calls/ArrayGets for
+// interface elements; closure lowering stamps it on cell struct.get v.
+func ifaceTypeKeyFromInstr(e *Instr) string {
+	if e == nil || e.Global == "" || strings.HasPrefix(e.Global, "$") {
+		return ""
+	}
+	switch e.Op {
+	case OpChanRecv, OpMapGet, OpSliceGet, OpArrayGet, OpArrayGetU, OpArrayGetS,
+		OpDeref, OpCall, OpStructGet, OpStructGetS, OpStructGetU:
+		// Reject container spellings mistakenly left on Global; allow named
+		// interfaces (main.Box) and synthetic iface.interface{…} keys.
+		if strings.HasPrefix(e.Global, "[]") || strings.HasPrefix(e.Global, "map[") {
+			return ""
+		}
+		return e.Global
+	}
+	return ""
 }
 
 func ifaceKeyFromItabExpr(e Expr) (string, bool) {
@@ -1269,6 +1454,9 @@ func closeValueReflectSet(m *Module, s *InstantiatedSet, vrr map[string]bool) {
 					add(typeKeyFromIRType(f.Type))
 				}
 			}
+			for _, c := range typeDescConstituentKeys(m, sk) {
+				add(c)
+			}
 		}
 		if s != nil && s.ReflectPointerTo && !bareIfaceToken(k) {
 			ptr := "*" + strings.TrimPrefix(k, "*")
@@ -1315,6 +1503,11 @@ func closeTypeKeySet(m *Module, s *InstantiatedSet, rr map[string]bool) {
 				add(typeKeyFromIRType(f.Type))
 			}
 		}
+		// Named defined types (type NeverSlice []Pair[string]) are opaque to
+		// typeKeyConstituents; walk $go.type.* extras for elem/key/fields.
+		for _, c := range typeDescConstituentKeys(m, sk) {
+			add(c)
+		}
 		if s != nil && s.ReflectPointerTo && !bareIfaceToken(k) {
 			ptr := "*" + strings.TrimPrefix(k, "*")
 			if m.LookupGlobal("$go.type."+ptr) != nil || (s.Instantiated != nil && s.Instantiated[ptr]) {
@@ -1322,6 +1515,74 @@ func closeTypeKeySet(m *Module, s *InstantiatedSet, rr map[string]bool) {
 			}
 		}
 	}
+}
+
+// typeDescConstituentKeys reads $go.type.KEY extras to recover elem/key/field
+// TypeKeys for named defined types (slices, arrays, pointers, maps, chans,
+// structs) that typeKeyConstituents cannot parse from the key spelling alone.
+func typeDescConstituentKeys(m *Module, key string) []string {
+	if m == nil || key == "" {
+		return nil
+	}
+	g := m.LookupGlobal("$go.type." + key)
+	if g == nil || g.Init == nil {
+		return nil
+	}
+	in, ok := g.Init.(*Instr)
+	if !ok || in.Op != OpStructNew || len(in.Args) < 4 {
+		return nil
+	}
+	kindC, ok := in.Args[1].(*Const)
+	if !ok {
+		return nil
+	}
+	extra, ok := in.Args[3].(*Instr)
+	if !ok || extra.Op != OpStructNew || len(extra.Args) == 0 {
+		return nil
+	}
+	keyOf := func(e Expr) string {
+		gg, ok := e.(*Instr)
+		if !ok || gg.Op != OpGlobalGet || !strings.HasPrefix(gg.Global, "$go.type.") {
+			return ""
+		}
+		return strings.TrimPrefix(gg.Global, "$go.type.")
+	}
+	var out []string
+	switch kindC.I64 {
+	case reflectKindSlice, reflectKindArray, reflectKindPointer, reflectKindChan:
+		if k := keyOf(extra.Args[0]); k != "" {
+			out = append(out, k)
+		}
+	case reflectKindMap:
+		if len(extra.Args) >= 2 {
+			if k := keyOf(extra.Args[0]); k != "" {
+				out = append(out, k)
+			}
+			if k := keyOf(extra.Args[1]); k != "" {
+				out = append(out, k)
+			}
+		}
+	case reflectKindStruct:
+		// Prefer fieldTypeGoKeys; extras may still embed $go.type.* globals.
+		var walk func(Expr)
+		walk = func(e Expr) {
+			if e == nil {
+				return
+			}
+			if k := keyOf(e); k != "" && k != key {
+				out = append(out, k)
+			}
+			if in, ok := e.(*Instr); ok {
+				for _, a := range in.Args {
+					walk(a)
+				}
+			}
+		}
+		for _, a := range extra.Args {
+			walk(a)
+		}
+	}
+	return out
 }
 
 // typeReflectReachable reports whether key is in ReflectReachable. Falls back

@@ -94,6 +94,13 @@ func (rt *runtimeLower) expandChanRecv(s *ir.Assign, in *ir.Instr, n *int) ([]ir
 		Func: "runtime.chanRecv",
 		Args: []ir.Expr{ch, useV(opsT), &ir.Const{Op: ir.OpI32Const, I64: 1}},
 	}
+	// Preserve interface element TypeKey so ReflectReachable can track
+	// iface→any through channel receives after RuntimeOps.
+	if in.Global != "" {
+		if r, ok := in.Type.(*ir.Ref); ok && r.Named == "$go.iface" {
+			call.Global = in.Global
+		}
+	}
 	pre = append(pre, &ir.Assign{
 		Lhs: []ir.Dest{{Var: ifaceV, Name: ifaceV.Name}, {Var: okV, Name: okV.Name}},
 		Rhs: call,

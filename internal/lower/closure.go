@@ -2140,12 +2140,20 @@ func (fl *funcLower) syncCellsToPlain() []ir.Stmt {
 		if !ok {
 			continue
 		}
-		out = append(out, fl.assignVar(v, &ir.Instr{
+		get := &ir.Instr{
 			Op:    ir.OpStructGet,
 			Type:  &ir.Ref{Named: cellTy.Named},
 			Field: "v",
 			Args:  []ir.Expr{fl.useVar(cv)},
-		}))
+		}
+		if obj != nil {
+			if _, ok := obj.Type().Underlying().(*types.Interface); ok {
+				if key := desc.TypeKey(obj.Type()); key != "" {
+					get.Global = key
+				}
+			}
+		}
+		out = append(out, fl.assignVar(v, get))
 	}
 	return out
 }
@@ -2219,12 +2227,22 @@ func (fl *funcLower) readVar(obj types.Object) (ir.Expr, error) {
 	if fl.cells != nil {
 		if cv, ok := fl.cells[obj]; ok {
 			cellTy := cv.Typ.(*ir.Ref).Named
-			return &ir.Instr{
+			get := &ir.Instr{
 				Op:    ir.OpStructGet,
 				Type:  &ir.Ref{Named: cellTy},
 				Field: "v",
 				Args:  []ir.Expr{fl.useVar(cv)},
-			}, nil
+			}
+			// Stamp Go interface TypeKey so ReflectReachable can track
+			// iface→any through closure capture cell loads (main.Box, …).
+			if obj != nil {
+				if _, ok := obj.Type().Underlying().(*types.Interface); ok {
+					if key := desc.TypeKey(obj.Type()); key != "" {
+						get.Global = key
+					}
+				}
+			}
+			return get, nil
 		}
 	}
 	v, ok := fl.vars[obj]

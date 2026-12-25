@@ -448,6 +448,8 @@ func isFoldableStdlibSeedFunc(name string) bool {
 		"encoding.base64.", "encoding.base32.", "encoding.hex.",
 		"bytes.", "(*bytes.",
 		"encoding.json.", "(*encoding.json.",
+		// encoding/json/v2 is emitted with package path "json".
+		"json.", "(*json.",
 	} {
 		if strings.HasPrefix(name, p) {
 			return true
@@ -1353,7 +1355,8 @@ func isStdlibInternalType(key string) bool {
 			"reflect", "runtime", "sync", "os", "io", "path", "time",
 			"syscall", "internal", "unique", "weak", "maps", "slices",
 			"cmp", "iter", "log", "errors", "sort", "utf8", "utf16",
-			"net", "mime", "hash", "crypto":
+			"net", "mime", "hash", "crypto",
+			"json": // encoding/json/v2 IR package path
 			return true
 		}
 		// encoding.json.* / encoding.base64.* / …
@@ -1495,7 +1498,7 @@ func typeForCallKey(e Expr) string {
 		return ""
 	}
 	if strings.HasPrefix(in.Func, "reflect.TypeFor$") {
-		return strings.TrimPrefix(in.Func, "reflect.TypeFor$")
+		return normalizeTypeForKey(strings.TrimPrefix(in.Func, "reflect.TypeFor$"))
 	}
 	return ""
 }
@@ -1572,9 +1575,12 @@ func hasUint8ElemFromTypeDescs(m *Module, inst map[string]bool) bool {
 const (
 	reflectKindUint8     = 8
 	reflectKindArray     = 17
-	reflectKindMap       = 21
-	reflectKindSlice     = 23
+	reflectKindChan      = 18
 	reflectKindInterface = 20 // also in instantiate_fold.go; keep in sync
+	reflectKindMap       = 21
+	reflectKindPointer   = 22
+	reflectKindSlice     = 23
+	reflectKindStruct    = 25
 )
 
 func typeDescIsUint8ElemSliceOrArray(m *Module, key string) bool {
