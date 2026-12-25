@@ -66,10 +66,9 @@ func foldMakeDefaultBytesKind(m *Module, s *InstantiatedSet) bool {
 	if s.HasUint8Elem || hasByteSliceKey(s.Instantiated) {
 		return false
 	}
-	// SliceOf/ArrayOf can mint []byte only when a uint8/byte TypeFor token
-	// can flow into them. Instantiated "uint8" as a scalar constituent of
-	// fmt.buffer must not keep makeBytesArshaler.
-	if s.DynReflect && tokenKeysInclude(s, "uint8", "byte") {
+	// SliceOf/ArrayOf can mint []byte from TypeFor[byte]() or an unknown
+	// reflect.Type. Known non-uint8 SliceOf calls (json []string) may fold.
+	if s.SliceOfMayMintUint8 || (s.DynReflect && tokenKeysInclude(s, "uint8", "byte")) {
 		return false
 	}
 	changed := false
@@ -297,15 +296,13 @@ func blankDeadPackageInits(m *Module, s *InstantiatedSet) bool {
 	for _, pkg := range []string{
 		"encoding.base64", "encoding.base32", "encoding.hex", "time",
 	} {
-		if packageHasInstantiated(s, pkg) {
-			continue
-		}
 		if s.TokenUsedForAlloc && packageHasToken(s, pkg) {
 			continue
 		}
 		// makeBytesArshaler still needs StdEncoding / hex tables when Uint8
 		// elems are Instantiated — blanking init leaves those globals nil and
-		// AppendEncode nil-derefs.
+		// AppendEncode nil-derefs. StdEncoding / Location existing as package
+		// globals does not by itself keep these inits.
 		if bytesLive && (pkg == "encoding.base64" || pkg == "encoding.base32" || pkg == "encoding.hex") {
 			continue
 		}
@@ -969,27 +966,34 @@ func thenCallsMakeBytes(r Region) bool {
 	return found
 }
 
-// foldDeadTokenIfaceEq sets iface-eq results against non-instantiated TypeFor
-// token globals to 0 when the token cannot flow into the other operand.
-// Pattern: global.get <tokenGlobal> appears in the eq expansion block; if the
-// token's type is not Instantiated, blank the then-arm that uses the eq.
+// foldDeadTokenIfaceEq folds x == tokenGlobal to false only when tokenGlobal
+// holds a TypeFor token whose concrete type is not Instantiated, the token
+// does not escape, and x cannot itself be TypeFor[T](). TypeFor[T]() ==
+// TypeFor[T]() is never folded. The scan is linear in IR size.
 func foldDeadTokenIfaceEq(m *Module, s *InstantiatedSet) bool {
-	if len(s.TokenGlobals) == 0 {
+	if m == nil || s == nil || len(s.TokenGlobals) == 0 {
 		return false
 	}
-	deadTokens := map[string]bool{}
+	deadTokens := map[string]string{} // global → type key
+	escaping := tokenGlobalsThatEscape(m, s.TokenGlobals)
 	for gname, key := range s.TokenGlobals {
 		base := strings.TrimPrefix(key, "*")
 		if s.Instantiated[key] || s.Instantiated[base] || s.Instantiated["*"+base] {
 			continue
 		}
-		// When ReflectNew is live we cannot yet prove tokens never flow into
-		// it; skip equality folds for safety. makeTimeArshaler identity fold
-		// does not depend on this map.
+		if escaping[gname] {
+			continue
+		}
+		// reflect.New / Make* can mint values from tokens; do not fold
+		// equality while those helpers are live. Interface TypeFor tokens
+		// (json isZeroerType) are never Instantiated concretes.
 		if s.TokenUsedForAlloc {
 			continue
 		}
-		deadTokens[gname] = true
+		if typeKeyIsInterface(m, key) {
+			continue
+		}
+		deadTokens[gname] = key
 	}
 	if len(deadTokens) == 0 {
 		return false
@@ -999,104 +1003,85 @@ func foldDeadTokenIfaceEq(m *Module, s *InstantiatedSet) bool {
 		if f == nil || f.Body == nil {
 			continue
 		}
-		if foldTokenEqInRegion(f.Body, deadTokens) {
+		if foldTokenEqInFunc(f, deadTokens) {
 			changed = true
 		}
 	}
 	return changed
 }
 
-func foldTokenEqInRegion(r Region, deadTokens map[string]bool) bool {
-	if r == nil {
+func typeKeyIsInterface(m *Module, key string) bool {
+	if m == nil || key == "" {
 		return false
 	}
+	kinds := typeKeyKind(m)
+	base := strings.TrimPrefix(key, "*")
+	return kinds[key] == reflectKindInterface || kinds[base] == reflectKindInterface
+}
+
+func tokenGlobalsThatEscape(m *Module, tokens map[string]string) map[string]bool {
+	escaping := map[string]bool{}
+	if m == nil {
+		return escaping
+	}
+	check := func(e Expr) {
+		in, ok := e.(*Instr)
+		if !ok {
+			return
+		}
+		if in.Op == OpCall {
+			for _, a := range in.Args {
+				if g := globalGetName(a); g != "" && tokens[g] != "" {
+					// Comparison helpers may load the token; alloc/other calls escape.
+					if !isReflectTypeInspectCall(in.Func) && in.Func != "" {
+						escaping[g] = true
+					}
+				}
+			}
+		}
+		if in.Op == OpGlobalSet && in.Global != "" && len(in.Args) > 0 {
+			if g := globalGetName(in.Args[0]); g != "" && tokens[g] != "" && in.Global != g {
+				escaping[g] = true
+			}
+		}
+	}
+	for _, f := range m.Funcs {
+		if f == nil || f.Body == nil {
+			continue
+		}
+		walkRegionVals(f.Body, check)
+	}
+	return escaping
+}
+
+func globalGetName(e Expr) string {
+	switch e := e.(type) {
+	case *Instr:
+		if e.Op == OpGlobalGet {
+			return e.Global
+		}
+		if e.Op == OpRefCast && len(e.Args) == 1 {
+			return globalGetName(e.Args[0])
+		}
+	}
+	return ""
+}
+
+func foldTokenEqInFunc(f *Func, deadTokens map[string]string) bool {
+	typeForKeys := map[string]bool{}
+	tokenLoads := map[string]int{}
+	walkRegionVals(f.Body, func(e Expr) {
+		if key := typeForCallKey(e); key != "" {
+			typeForKeys[key] = true
+			typeForKeys[strings.TrimPrefix(key, "*")] = true
+		}
+		if g := globalGetName(e); g != "" {
+			if _, ok := deadTokens[g]; ok {
+				tokenLoads[g]++
+			}
+		}
+	})
 	changed := false
-	switch r := r.(type) {
-	case *Seq:
-		// Look for blocks that assign eq from a comparison involving a dead
-		// token global, then `if eq { … }` — set eq to 0 / blank then.
-		for i := 0; i < len(r.Stmts); i++ {
-			if reg, ok := r.Stmts[i].(Region); ok {
-				if foldTokenEqInRegion(reg, deadTokens) {
-					changed = true
-				}
-			}
-			iff, ok := r.Stmts[i].(*If)
-			if !ok {
-				continue
-			}
-			if foldTokenEqInRegion(iff.Then, deadTokens) {
-				changed = true
-			}
-			if foldTokenEqInRegion(iff.Else, deadTokens) {
-				changed = true
-			}
-			// If the if's then/else subtree loads a dead token into an iface.eq
-			// style compare used as this cond — detect: cond is Name, and a
-			// prior stmt in this Seq assigned that name from a block containing
-			// global.get deadToken.
-			if nm, ok := iff.Cond.(*Name); ok && nm.Raw != "" {
-				if seqUsesDeadTokenEq(r.Stmts[:i], nm.Raw, deadTokens) {
-					iff.Cond = &Const{Op: OpI32Const, I64: 0}
-					iff.Then = &Seq{}
-					changed = true
-				}
-			}
-		}
-	case *Block:
-		changed = foldTokenEqInRegion(r.Body, deadTokens) || changed
-	case *Loop:
-		changed = foldTokenEqInRegion(r.Body, deadTokens) || changed
-	case *If:
-		changed = foldTokenEqInRegion(r.Then, deadTokens) || changed
-		changed = foldTokenEqInRegion(r.Else, deadTokens) || changed
-	case *Switch:
-		for i := range r.Cases {
-			changed = foldTokenEqInRegion(r.Cases[i].Body, deadTokens) || changed
-		}
-		changed = foldTokenEqInRegion(r.Default, deadTokens) || changed
-	case *Try:
-		changed = foldTokenEqInRegion(r.Body, deadTokens) || changed
-		changed = foldTokenEqInRegion(r.Handler, deadTokens) || changed
-	case *Dispatch:
-		for i := range r.Arms {
-			changed = foldTokenEqInRegion(r.Arms[i], deadTokens) || changed
-		}
-	}
-	return changed
-}
-
-func seqUsesDeadTokenEq(stmts []Stmt, eqName string, deadTokens map[string]bool) bool {
-	for _, s := range stmts {
-		as, ok := s.(*Assign)
-		if !ok || as.Rhs == nil || len(as.Lhs) == 0 {
-			// Also: nested Seq/Block that defines eqName
-			if reg, ok := s.(Region); ok {
-				if regionDefinesDeadTokenEq(reg, eqName, deadTokens) {
-					return true
-				}
-			}
-			continue
-		}
-		if as.Lhs[0].Name != eqName && (as.Lhs[0].Var == nil || as.Lhs[0].Var.Name != eqName) {
-			continue
-		}
-		// Rhs is the eq temp copy; look backward — handled by regionDefines.
-	}
-	// Scan whole prefix regionally.
-	for _, s := range stmts {
-		if reg, ok := s.(Region); ok {
-			if regionDefinesDeadTokenEq(reg, eqName, deadTokens) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func regionDefinesDeadTokenEq(r Region, eqName string, deadTokens map[string]bool) bool {
-	foundAssign := false
-	usesDead := false
 	var walk func(Region)
 	walk = func(r Region) {
 		if r == nil {
@@ -1104,33 +1089,92 @@ func regionDefinesDeadTokenEq(r Region, eqName string, deadTokens map[string]boo
 		}
 		switch r := r.(type) {
 		case *Seq:
-			for _, s := range r.Stmts {
-				if as, ok := s.(*Assign); ok {
-					for _, d := range as.Lhs {
-						if d.Name == eqName || (d.Var != nil && d.Var.Name == eqName) {
-							foundAssign = true
-						}
+			loadsInSeq := map[string]int{}
+			walkRegionVals(r, func(e Expr) {
+				if g := globalGetName(e); g != "" {
+					if _, ok := deadTokens[g]; ok {
+						loadsInSeq[g]++
 					}
 				}
-				if reg, ok := s.(Region); ok {
+			})
+			for i, stmt := range r.Stmts {
+				iff, ok := stmt.(*If)
+				if !ok {
+					continue
+				}
+				nm, ok := iff.Cond.(*Name)
+				if !ok || nm.Raw == "" {
+					continue
+				}
+				gname, key, ok := deadTokenEqCandidate(r.Stmts[:i], nm.Raw, deadTokens)
+				if !ok {
+					continue
+				}
+				// Never fold TypeFor[T]()==TypeFor[T]() or a compare whose
+				// other operand can be the same TypeFor token.
+				if typeForKeys[key] || typeForKeys[strings.TrimPrefix(key, "*")] {
+					continue
+				}
+				if loadsInSeq[gname] != 1 && tokenLoads[gname] != 1 {
+					continue
+				}
+				iff.Cond = &Const{Op: OpI32Const, I64: 0}
+				iff.Then = &Seq{}
+				changed = true
+			}
+			for _, stmt := range r.Stmts {
+				if reg, ok := stmt.(Region); ok {
 					walk(reg)
 				}
 			}
-			walkRegionVals(r, func(e Expr) {
-				in, ok := e.(*Instr)
-				if ok && in.Op == OpGlobalGet && deadTokens[in.Global] {
-					usesDead = true
-				}
-			})
 		case *Block:
+			walk(r.Body)
+		case *Loop:
 			walk(r.Body)
 		case *If:
 			walk(r.Then)
 			walk(r.Else)
-		case *Loop:
+		case *Switch:
+			for i := range r.Cases {
+				walk(r.Cases[i].Body)
+			}
+			walk(r.Default)
+		case *Try:
 			walk(r.Body)
+			walk(r.Handler)
+		case *Dispatch:
+			for i := range r.Arms {
+				walk(r.Arms[i])
+			}
 		}
 	}
-	walk(r)
-	return foundAssign && usesDead
+	walk(f.Body)
+	return changed
+}
+
+func deadTokenEqCandidate(stmts []Stmt, eqName string, deadTokens map[string]string) (string, string, bool) {
+	foundEq := false
+	var gname, key string
+	nLoad := 0
+	for _, s := range stmts {
+		walkStmtVals(s, func(e Expr) {
+			if g := globalGetName(e); g != "" {
+				if k, ok := deadTokens[g]; ok {
+					gname, key = g, k
+					nLoad++
+				}
+			}
+		})
+		if as, ok := s.(*Assign); ok {
+			for _, d := range as.Lhs {
+				if destKey(d) == eqName {
+					foundEq = true
+				}
+			}
+		}
+	}
+	if !foundEq || nLoad != 1 || gname == "" {
+		return "", "", false
+	}
+	return gname, key, true
 }

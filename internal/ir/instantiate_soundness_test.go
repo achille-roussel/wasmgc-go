@@ -1,0 +1,112 @@
+package ir
+
+import (
+	"testing"
+	"time"
+)
+
+func TestNamesHoldingItabGlobalsConvergesOnMulti(t *testing.T) {
+	tv := &Var{Name: "t"}
+	body := &Seq{Stmts: []Stmt{
+		&Assign{Lhs: []Dest{{Var: tv, Name: "t"}}, Rhs: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.time.Time"}},
+		&Assign{Lhs: []Dest{{Var: tv, Name: "t"}}, Rhs: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.[]uint8"}},
+		&Assign{Lhs: []Dest{{Var: tv, Name: "t"}}, Rhs: &Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.time.Time"}},
+	}}
+	done := make(chan map[string]string, 1)
+	go func() { done <- namesHoldingItabGlobals(body) }()
+	select {
+	case got := <-done:
+		if got["t"] != "<multi>" {
+			t.Fatalf("multi-itab local = %q, want <multi>", got["t"])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("namesHoldingItabGlobals did not converge")
+	}
+}
+
+func TestFoldDeadTokenIfaceEqKeepsTypeForIdentity(t *testing.T) {
+	eq := &Var{Name: "eq"}
+	body := &Seq{Stmts: []Stmt{
+		&Assign{Lhs: []Dest{{Var: eq, Name: "eq"}}, Rhs: &Instr{
+			Op: OpI32Eq,
+			Args: []Expr{
+				&Instr{Op: OpCall, Func: "reflect.TypeFor$time.Time"},
+				&Instr{Op: OpGlobalGet, Global: "encoding.json.v2.timeTimeType"},
+			},
+		}},
+		&If{
+			Cond: &Name{Raw: "eq", Var: eq},
+			Then: &Seq{Stmts: []Stmt{&ExprStmt{X: &Instr{Op: OpCall, Func: "keep"}}}},
+			Else: &Seq{},
+		},
+	}}
+	f := &Func{Name: "main.main", Body: body}
+	m := &Module{
+		Funcs: []*Func{
+			f,
+			{Name: "encoding.json.v2.init.0", Body: &Seq{Stmts: []Stmt{
+				&Assign{Rhs: &Instr{Op: OpGlobalSet, Global: "encoding.json.v2.timeTimeType", Args: []Expr{
+					&Instr{Op: OpCall, Func: "reflect.TypeFor$time.Time"},
+				}}},
+			}}},
+		},
+		Globals: []*Global{{Name: "encoding.json.v2.timeTimeType"}},
+	}
+	s := &InstantiatedSet{
+		Instantiated: map[string]bool{},
+		TokenGlobals: map[string]string{"encoding.json.v2.timeTimeType": "time.Time"},
+	}
+	_ = foldDeadTokenIfaceEq(m, s)
+	iff := f.Body.(*Seq).Stmts[1].(*If)
+	if _, ok := iff.Cond.(*Const); ok {
+		t.Fatal("must not fold TypeFor[T]()==token / TypeFor identity to false")
+	}
+}
+
+func TestFoldDeadTokenIfaceEqLinearOnNestedRegions(t *testing.T) {
+	var nest Region = &Seq{}
+	for i := 0; i < 20; i++ {
+		nest = &Seq{Stmts: []Stmt{
+			&If{Cond: &Const{Op: OpI32Const, I64: 1}, Then: nest, Else: &Seq{}},
+		}}
+	}
+	eq := &Var{Name: "eq"}
+	body := &Seq{Stmts: []Stmt{
+		nest,
+		&Assign{Lhs: []Dest{{Var: eq, Name: "eq"}}, Rhs: &Instr{Op: OpGlobalGet, Global: "tok"}},
+		&If{Cond: &Name{Raw: "eq", Var: eq}, Then: &Seq{}, Else: &Seq{}},
+	}}
+	m := &Module{Funcs: []*Func{{Name: "main.main", Body: body}}}
+	s := &InstantiatedSet{
+		Instantiated: map[string]bool{},
+		TokenGlobals: map[string]string{"tok": "time.Time"},
+	}
+	done := make(chan struct{})
+	go func() {
+		foldDeadTokenIfaceEq(m, s)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("foldDeadTokenIfaceEq hung on nested regions")
+	}
+}
+
+func TestBufferishIncludesNestedByteSlices(t *testing.T) {
+	if !isBufferishUint8Type("[256][]uint8") {
+		t.Fatal("[256][]uint8 should be treated as a stdlib byte buffer")
+	}
+	if !isStdlibBufferSeedFunc("io.clos.37") {
+		t.Fatal("io closures that box []byte buffers must not seed Instantiated")
+	}
+	if skipFoldableSeedFunc("encoding.json.Marshal", map[string]bool{"[]uint8": true}, nil) {
+		t.Fatal("must not skip encoding/json when []byte is Instantiated")
+	}
+	if skipFoldableSeedFunc("time.Now", map[string]bool{"time.Time": true}, nil) {
+		t.Fatal("must not skip time when time.Time is Instantiated")
+	}
+	if !skipFoldableSeedFunc("encoding.json.Marshal", map[string]bool{}, nil) {
+		t.Fatal("json internals may be skipped until []byte is Instantiated")
+	}
+}

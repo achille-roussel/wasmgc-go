@@ -1,6 +1,7 @@
 package pipeline_test
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -88,6 +89,37 @@ func TestJsonRoundtripPrunesTimeAndEncodingHooks(t *testing.T) {
 		t.Fatalf("appendEncode hooks still live: sets=%d gets=%d", nSet, nGet)
 	}
 	t.Logf("json_roundtrip.wasm size=%d", len(r.Wasm))
+}
+
+// TestGOROOTFilesKeepRuntimeDataAfterInstantiatedDCE compiles GOROOT tests
+// that keep map/synthaddr runtime live. Instantiated DCE must not drop
+// string-literal data that late EnsureSynthAddr reintroduces.
+func TestGOROOTFilesKeepRuntimeDataAfterInstantiatedDCE(t *testing.T) {
+	srcRoot := os.Getenv("WASMGC_GOROOT")
+	if srcRoot == "" {
+		srcRoot = "/home/ubuntu/.local/go-src"
+	}
+	if _, err := os.Stat(filepath.Join(srcRoot, "test")); err != nil {
+		t.Skip("Go test sources not available")
+	}
+	goroot, err := pipeline.Default.Stdlib.GOROOT(t.Context())
+	if err != nil {
+		t.Skip("materialize GOROOT: " + err.Error())
+	}
+	for _, rel := range []string{"test/typeparam/settable.go", "test/fixedbugs/bug260.go"} {
+		src := filepath.Join(srcRoot, rel)
+		if _, err := os.Stat(src); err != nil {
+			t.Skip(rel + " missing")
+		}
+		_, err := pipeline.Compile(pipeline.Options{
+			Files:  []string{src},
+			Dir:    filepath.Dir(src),
+			GOROOT: goroot,
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+	}
 }
 
 func walkInstr(r ir.Region, fn func(*ir.Instr)) {

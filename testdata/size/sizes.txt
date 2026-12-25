@@ -6,4 +6,4 @@ m8_fmt_hello	62361
 m8_fmt_map	94269
 m8_fmt_float	176222
 m8_fmt_quote	86127
-json_roundtrip	1007592
+json_roundtrip	1000223

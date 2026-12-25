@@ -24,6 +24,39 @@ func TestStdlibBufferCloseHelpers(t *testing.T) {
 	if isStdlibBufferSeedFunc("main.main") {
 		t.Fatal("main must not be buffer seed")
 	}
+	if !isStdlibBufferSeedFunc("io.Copy") {
+		t.Fatal("io should be buffer seed func")
+	}
+	if !isBufferishUint8Type("[256][]uint8") {
+		t.Fatal("[256][]uint8 should be bufferish")
+	}
+}
+
+func TestGoTestFuncPackageDetection(t *testing.T) {
+	if !isGoTestFuncName("encoding.json.TestEncodeBytekind") {
+		t.Fatal("encoding.json.TestEncodeBytekind")
+	}
+	if !isGoTestFuncName("time.TestUnmarshalJSON.func1") {
+		t.Fatal("time.TestUnmarshalJSON.func1")
+	}
+	if isGoTestFuncName("time.Time.UnmarshalJSON") {
+		t.Fatal("Time.UnmarshalJSON is not a test func")
+	}
+	if got := irFuncPackage("encoding.json.TestEncodeBytekind"); got != "encoding.json" {
+		t.Fatalf("pkg = %q", got)
+	}
+	if got := irFuncPackage("(*time.Time).UnmarshalJSON"); got != "time" {
+		t.Fatalf("method pkg = %q", got)
+	}
+	if got := typeKeyPackage("encoding.json.ByteSlice"); got != "encoding.json" {
+		t.Fatalf("type pkg = %q", got)
+	}
+	if typeKeyFromIRTypeBytes(&Ref{Named: "$go.slice.i8"}) != "[]uint8" {
+		t.Fatal("test seed must map $go.slice.i8")
+	}
+	if typeKeyFromIRType(&Ref{Named: "$go.slice.i8"}) != "" {
+		t.Fatal("app seed must not map $go.slice.i8")
+	}
 }
 
 func TestCloseSkipsBuilderBuf(t *testing.T) {
@@ -39,7 +72,7 @@ func TestCloseSkipsBuilderBuf(t *testing.T) {
 		}}},
 	}
 	inst := map[string]bool{"strings.Builder": true}
-	closeInstantiated(m, inst)
+	closeInstantiated(m, inst, nil)
 	if inst["[]uint8"] {
 		t.Fatalf("close must not Instantiated []uint8 from Builder, got %v", inst)
 	}
