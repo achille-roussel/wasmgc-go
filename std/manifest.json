@@ -67,6 +67,13 @@
       "tier": "out",
       "notes": "Unused; sync is rewrite-tier"
     },
+    "crypto/internal/fips140": {
+      "tier": "overlay",
+      "overlays": [
+        "indicator.go"
+      ],
+      "notes": "wasmgc: package-level FIPS indicator; go:linkname to runtime is not wired"
+    },
     "crypto/internal/fips140/alias": {
       "tier": "overlay",
       "overlays": [

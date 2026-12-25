@@ -29,6 +29,7 @@ func cmdRun(args []string) int {
 	vetFail := fs.Bool("vet-fail", false, "treat int64→int conversion warnings as errors")
 	goroot := fs.String("goroot", "", "override materialized GOROOT")
 	skipStd := fs.Bool("skip-stdlib", false, "do not materialize GOROOT")
+	pure := fs.Bool("pure", false, "use pure-Go package loader (no go list)")
 	optFlag := fs.String("opt", "none", "wasm-opt post-pass: none|auto|s|z (default none)")
 	wasmOptBin := fs.String("wasm-opt", "", "path to wasm-opt (default: WASM_OPT or PATH)")
 	if code := parseFlags(fs, flagArgs); code >= 0 {
@@ -53,6 +54,7 @@ func cmdRun(args []string) int {
 		VetFail:           *vetFail,
 		GOROOT:            *goroot,
 		SkipStdlib:        *skipStd,
+		Pure:              *pure,
 		SynthPrintRuntime: false, // std/src/runtime linked via rtlink
 	})
 	if err != nil {

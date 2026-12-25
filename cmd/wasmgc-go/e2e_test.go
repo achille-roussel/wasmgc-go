@@ -1646,6 +1646,15 @@ func TestGoTypesBasicE2E(t *testing.T) {
 	runM8(t, "go_types_basic", "ok\n", 0)
 }
 
+// TestSha256SumE2E: crypto/sha256.Sum256 must not trap on fips140.getIndicator
+// (wasmgc overlays indicator.go; upstream go:linkname is not wired).
+func TestSha256SumE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "sha256_sum", "ok\n", 0)
+}
+
 // TestPkgStringBytesE2E: package-level string([]byte{…}) must validate under
 // V8 (synthetic init zero-inits non-defaultable $go.string temps).
 func TestPkgStringBytesE2E(t *testing.T) {
