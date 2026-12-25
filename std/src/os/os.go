@@ -400,6 +400,111 @@ func errPermission() error { return fs.ErrPermission }
 
 func Exit(code int) { syscall.Exit(code) }
 
+// UserCacheDir returns the default root directory for user-specific
+// cached data (unix-shaped: $XDG_CACHE_HOME or $HOME/.cache).
+func UserCacheDir() (string, error) {
+	dir := Getenv("XDG_CACHE_HOME")
+	if dir == "" {
+		dir = Getenv("HOME")
+		if dir == "" {
+			return "", errInvalid()
+		}
+		dir += "/.cache"
+	} else if dir[0] != '/' {
+		return "", errInvalid()
+	}
+	return dir, nil
+}
+
+// Executable returns the path of the current executable when known.
+// On wasmgc this is typically unavailable; Args[0] is returned when set.
+func Executable() (string, error) {
+	if len(Args) > 0 && Args[0] != "" {
+		return Args[0], nil
+	}
+	return "", errInvalid()
+}
+
+// Process stores information about a process created by StartProcess.
+// wasmgc does not spawn processes; Kill is a stub.
+type Process struct {
+	Pid int
+}
+
+// Kill is unsupported on wasmgc.
+func (p *Process) Kill() error {
+	if p == nil {
+		return ErrInvalid
+	}
+	return errInvalid()
+}
+
+// ProcessState holds information about an exited process.
+type ProcessState struct {
+	pid    int
+	status int
+}
+
+// Pid returns the process id.
+func (p *ProcessState) Pid() int {
+	if p == nil {
+		return 0
+	}
+	return p.pid
+}
+
+// Exited reports whether the process has exited.
+func (p *ProcessState) Exited() bool { return true }
+
+// Success reports whether the program exited successfully.
+func (p *ProcessState) Success() bool {
+	return p != nil && p.status == 0
+}
+
+// Sys returns system-dependent exit information (nil on wasmgc).
+func (p *ProcessState) Sys() any { return nil }
+
+// SysUsage returns system-dependent resource usage (nil on wasmgc).
+func (p *ProcessState) SysUsage() any { return nil }
+
+// String describes the process state.
+func (p *ProcessState) String() string {
+	if p == nil {
+		return "<nil>"
+	}
+	return "exit status " + itoa(p.status)
+}
+
+// ExitCode returns the exit code, or -1 if unknown.
+func (p *ProcessState) ExitCode() int {
+	if p == nil {
+		return -1
+	}
+	return p.status
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
 func Getenv(key string) string {
 	v, ok := runtime.Getenv(key)
 	if !ok {

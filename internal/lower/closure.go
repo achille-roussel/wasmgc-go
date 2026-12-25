@@ -291,8 +291,16 @@ func (fl *funcLower) ensureLocalCell(obj types.Object, cellName string, elem ir.
 	if _, ok := fl.cells[obj]; ok {
 		return nil
 	}
-	cellVar := &ir.Var{Name: v.Name + "$cell", Typ: &ir.Ref{Named: cellName}}
-	fl.extraLocals = append(fl.extraLocals, cellVar)
+	// Recv()/Params and Uses may be distinct types.Object keys for the same
+	// IR local (origSig vs checker Uses). Sharing one cell avoids duplicate
+	// x$cell VarDefs (go/types.(*operand).assignableTo IR verify).
+	for other, cv := range fl.cells {
+		if fl.vars[other] == v {
+			fl.cells[obj] = cv
+			return nil
+		}
+	}
+	cellVar := fl.newVar(v.Name+"$cell", &ir.Ref{Named: cellName})
 	fl.cells[obj] = cellVar
 	// At first use we need the cell allocated; emit at start via cellInit.
 	fl.cellInits = append(fl.cellInits, cellInit{obj: obj, cell: cellVar, elem: elem, cellTy: cellName, orig: v})

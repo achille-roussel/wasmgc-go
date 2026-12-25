@@ -119,7 +119,9 @@ func (fl *funcLower) rangeFuncStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt,
 		deferListObj = outer.deferListObj
 	}
 
-	stateObj := fl.syntheticLocal("#rfstate", types.Typ[types.Int32], ir.TypeI32)
+	// Unique name per nesting level so nested yield closures can capture
+	// every frame's state without IR verify "duplicate var #rfstate".
+	stateObj := fl.syntheticLocal("#rfstate"+strconv.Itoa(len(fl.rangeFrames)), types.Typ[types.Int32], ir.TypeI32)
 	fl.markAssigned(stateObj)
 	if err := fl.ensureLocalCell(stateObj, mustCell(fl, ir.TypeI32), ir.TypeI32); err != nil {
 		return nil, err
@@ -317,8 +319,12 @@ func (fl *funcLower) appendRangeFrameCaptures(caps []captureInfo, rf *rangeFrame
 		caps = append(caps, extra...)
 		return nil
 	}
-	if err := add(rf.stateObj); err != nil {
-		return nil, err
+	// Capture every nested frame's state so rangeYieldReturn can mark outer
+	// frames DONE (nested FieldsSeq/SplitSeq return).
+	for _, fr := range fl.rangeFrames {
+		if err := add(fr.stateObj); err != nil {
+			return nil, err
+		}
 	}
 	if err := add(rf.retObj); err != nil {
 		return nil, err
@@ -561,6 +567,8 @@ func (fl *funcLower) emitRangeYieldBody(name string, s *ast.RangeStmt, yieldSig 
 
 	child.breakStack = append(child.breakStack, rf.breakL)
 	child.continueStack = append(child.continueStack, rf.contL)
+	// Only this range's labeled break/continue — outer loop labels live in the
+	// enclosing function and are not valid br targets inside the yield closure.
 	for name, lt := range fl.labels {
 		if lt.breakLabel == rf.breakL || lt.continueLabel == rf.contL {
 			child.labels[name] = lt

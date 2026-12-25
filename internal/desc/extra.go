@@ -259,11 +259,18 @@ func (g *gen) ensureFuncExtraShapes() {
 // needsFieldByIndex reports whether Type.FieldByIndex is reached by a real
 // call. FieldByIndex is last on reflect.Type so its itab slot can be omitted
 // when unused (fmt hello/float size); issue48318 needs the slot.
+// Cached: filterIfaceMethods calls this once per emitItab; re-walking every
+// reachable body each time is O(itabs×IR) and hung Stage-1 Populate.
 func (g *gen) needsFieldByIndex() bool {
+	if g.fieldByIndexSet {
+		return g.fieldByIndex
+	}
+	g.fieldByIndexSet = true
 	live := g.reachableFuncs()
 	for name := range live {
 		if name == "reflect.(*rtype).FieldByIndex" ||
 			strings.HasSuffix(name, ".FieldByIndex") && strings.Contains(name, "rtype") {
+			g.fieldByIndex = true
 			return true
 		}
 		f := g.mod.LookupFunc(name)
@@ -284,6 +291,7 @@ func (g *gen) needsFieldByIndex() bool {
 			}
 		})
 		if found {
+			g.fieldByIndex = true
 			return true
 		}
 	}

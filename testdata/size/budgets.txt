@@ -65,6 +65,6 @@ empty_main	369
 println	1544
 m8_fmt_hello	57764
 m8_fmt_map	88694
-m8_fmt_float	166433
+m8_fmt_float	166500
 m8_fmt_quote	80738
 json_roundtrip	768913

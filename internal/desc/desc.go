@@ -158,6 +158,10 @@ type gen struct {
 	// cached needsDynReflect (StructOf/SliceOf/… call-reachable).
 	dynReflect    bool
 	dynReflectSet bool
+	// cached needsFieldByIndex (emitItab × filterIfaceMethods must not
+	// re-walk every reachable body — O(itabs×IR) hung Stage-1 Populate).
+	fieldByIndex    bool
+	fieldByIndexSet bool
 	// reachableFuncs / callsFunc caches: both walk the whole call graph;
 	// emitAll invokes them per-type (slice Cap/SetLen, struct Addr, …).
 	reachableCache map[string]bool

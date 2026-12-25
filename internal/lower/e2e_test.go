@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/achille-roussel/wasmgc-go/internal/codegen"
@@ -119,4 +120,196 @@ func main() {
 }
 `)
 	runNode(t, b, "1\n2\n")
+}
+
+// High-IR unit checks (full Node coverage lives in cmd/wasmgc-go e2e).
+
+func TestIRNestedRangeFuncReturn(t *testing.T) {
+	m := mustCompile(t, `package main
+func outer(yield func(string) bool) {
+	for _, s := range []string{"a,b", "c,wasm"} {
+		if !yield(s) {
+			return
+		}
+	}
+}
+func split(s string) func(func(string) bool) {
+	return func(yield func(string) bool) {
+		start := 0
+		for i := 0; i < len(s); i++ {
+			if s[i] == ',' {
+				if !yield(s[start:i]) {
+					return
+				}
+				start = i + 1
+			}
+		}
+		yield(s[start:])
+	}
+}
+func find() bool {
+	for f := range outer {
+		for t := range split(f) {
+			if t == "wasm" {
+				return true
+			}
+		}
+	}
+	return false
+}
+func main() {
+	_ = find()
+}
+`)
+	text := ir.Format(m)
+	if !strings.Contains(text, "#rfstate0") || !strings.Contains(text, "#rfstate1") {
+		t.Fatalf("expected unique nested #rfstateN vars\n%s", text)
+	}
+}
+
+func TestIRMapRangeContinue(t *testing.T) {
+	// continue inside for-range-map must br to a $cont that wraps the body.
+	m := mustCompile(t, `package main
+func main() {
+	m := map[string]int{"a": 1, "skip": 99, "b": 2}
+	sum := 0
+	for k, v := range m {
+		if k == "skip" {
+			continue
+		}
+		sum += v
+	}
+	_ = sum
+}
+`)
+	fn := m.LookupFunc("main.main")
+	if fn == nil {
+		t.Fatal("missing main.main")
+	}
+	if !contWrapsBodyContinue(fn.Body) {
+		t.Fatalf("map-range continue $cont does not wrap body\n%s", ir.Format(m))
+	}
+}
+
+func TestIRFieldPtrLocate(t *testing.T) {
+	m := mustCompile(t, `package main
+type node struct {
+	key         int
+	left, right *node
+}
+type tree struct{ root *node }
+func (t *tree) locate(k int) (pos **node, parent *node) {
+	pos, x := &t.root, t.root
+	for x != nil {
+		if k < x.key {
+			pos, x, parent = &x.left, x.left, x
+		} else if k > x.key {
+			pos, x, parent = &x.right, x.right, x
+		} else {
+			break
+		}
+	}
+	return pos, parent
+}
+func main() {
+	var t tree
+	pos, _ := t.locate(1)
+	*pos = &node{key: 1}
+	_, _ = t.locate(1)
+}
+`)
+	_ = m
+}
+
+// contWrapsBodyContinue reports whether every br $cont.* is nested inside a
+// Block named that same $cont (the range-map lowering bug put an empty $cont
+// after the body, leaving continue out of scope).
+func contWrapsBodyContinue(r ir.Region) bool {
+	ok := true
+	var walk func(ir.Region, map[string]bool)
+	walk = func(r ir.Region, inCont map[string]bool) {
+		if r == nil || !ok {
+			return
+		}
+		switch r := r.(type) {
+		case *ir.Seq:
+			for _, s := range r.Stmts {
+				walkStmt(s, inCont, &ok, walk)
+			}
+		case *ir.Block:
+			next := inCont
+			if strings.HasPrefix(r.Name, "$cont") {
+				next = copyStrSet(inCont)
+				next[r.Name] = true
+			}
+			walk(r.Body, next)
+		case *ir.Loop:
+			walk(r.Body, inCont)
+		case *ir.If:
+			walk(r.Then, inCont)
+			walk(r.Else, inCont)
+		case *ir.Switch:
+			for _, c := range r.Cases {
+				walk(c.Body, inCont)
+			}
+			walk(r.Default, inCont)
+		case *ir.Try:
+			walk(r.Body, inCont)
+			walk(r.Handler, inCont)
+		case *ir.Dispatch:
+			for _, a := range r.Arms {
+				walk(a, inCont)
+			}
+		}
+	}
+	walk(r, map[string]bool{})
+	return ok
+}
+
+func walkStmt(s ir.Stmt, inCont map[string]bool, ok *bool, walk func(ir.Region, map[string]bool)) {
+	if s == nil || !*ok {
+		return
+	}
+	switch s := s.(type) {
+	case *ir.Br:
+		if strings.HasPrefix(s.Label, "$cont") && !inCont[s.Label] {
+			*ok = false
+		}
+	case *ir.Block:
+		next := inCont
+		if strings.HasPrefix(s.Name, "$cont") {
+			next = copyStrSet(inCont)
+			next[s.Name] = true
+		}
+		walk(s.Body, next)
+	case *ir.Loop:
+		walk(s.Body, inCont)
+	case *ir.If:
+		walk(s.Then, inCont)
+		walk(s.Else, inCont)
+	case *ir.Switch:
+		for _, c := range s.Cases {
+			walk(c.Body, inCont)
+		}
+		walk(s.Default, inCont)
+	case *ir.Try:
+		walk(s.Body, inCont)
+		walk(s.Handler, inCont)
+	case *ir.Dispatch:
+		for _, a := range s.Arms {
+			walk(a, inCont)
+		}
+	case *ir.Seq:
+		for _, st := range s.Stmts {
+			walkStmt(st, inCont, ok, walk)
+		}
+	}
+}
+
+func copyStrSet(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m)+1)
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }

@@ -105,8 +105,14 @@ func markEscaping(r ir.Region, addrs map[string]*addrInfo) {
 			}
 			if n, ok := s.Rhs.(*ir.Name); ok {
 				if info, ok := addrs[n.String()]; ok {
-					// Share the same addrInfo so escape via a copy (e.g. fat-ptr
-					// compare temps) keeps the original OpAddr materialization.
+					// A plain copy of a fat-pointer temp/var needs the
+					// materialization to remain — otherwise rewrite drops
+					// `%0 = addr` while leaving `pos = %0` (go/token.locate:
+					// pos, x := &t.root, t.root then pos = &x.left in a loop).
+					info.escapes = true
+					if prev, exists := addrs[lhs]; exists && prev != info {
+						prev.escapes = true
+					}
 					addrs[lhs] = info
 				}
 			}
@@ -117,6 +123,7 @@ func markEscaping(r ir.Region, addrs map[string]*addrInfo) {
 				for _, a := range in.Args {
 					if n, ok := a.(*ir.Name); ok {
 						if info, ok := addrs[n.String()]; ok {
+							info.escapes = true
 							addrs[lhs] = info
 						}
 					}

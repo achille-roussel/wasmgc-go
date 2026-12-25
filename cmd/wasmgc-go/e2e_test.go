@@ -1600,6 +1600,52 @@ func TestM10MapsKeysE2E(t *testing.T) {
 	runM8(t, "m10_maps_keys", "2\n2\n3\n", 0)
 }
 
+// Stage-1 self-host blockers: nested range-over-func return, locate-style
+// **node field pointers, map-range $cont continue, hash/maphash overlay.
+
+func TestNestedRangeFuncReturnE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM2(t, "nested_rangefunc_return", "ok\n", 0)
+}
+
+func TestFieldPtrLocateE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM2(t, "field_ptr_locate", "ok\n", 0)
+}
+
+func TestContLabelSwitchE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM2(t, "cont_label_switch", "ok\n", 0)
+}
+
+func TestMaphashBasicE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "maphash_basic", "ok\n", 0)
+}
+
+func TestGoParserTypesE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	// Compiles and runs go/parser under Node (Stage-1 stdlib path).
+	runM8(t, "go_parser_types", "ok\n", 0)
+}
+
+func TestGoTypesBasicE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "go_types_basic", "ok\n", 0)
+}
+
 // TestPkgStringBytesE2E: package-level string([]byte{…}) must validate under
 // V8 (synthetic init zero-inits non-defaultable $go.string temps).
 func TestPkgStringBytesE2E(t *testing.T) {
