@@ -57,3 +57,43 @@ func TestTypeForDoesNotSeedLiveAny(t *testing.T) {
 	}
 	_ = strings.Contains
 }
+
+func TestEscapedTypeForSeedsLiveAny(t *testing.T) {
+	m := &ir.Module{}
+	m.Funcs = []*ir.Func{
+		{Name: "main.run", Export: "run", Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.ExprStmt{X: &ir.Instr{
+				Op:   ir.OpCall,
+				Func: "reflect.New",
+				Args: []ir.Expr{&ir.Instr{Op: ir.OpCall, Func: "reflect.TypeFor$main.OnlyReflect"}},
+			}},
+			&ir.Return{},
+		}}},
+		{Name: "reflect.New", Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{}}}},
+		{Name: "reflect.TypeFor$main.OnlyReflect", Body: &ir.Seq{Stmts: []ir.Stmt{
+			&ir.ExprStmt{X: &ir.Instr{
+				Op:     ir.OpIfaceMake,
+				Global: "$go.itab.any.@.*main.OnlyReflect",
+				Str:    "type:*main.OnlyReflect",
+				Args:   []ir.Expr{&ir.Instr{Op: ir.OpRefNull}},
+			}},
+			&ir.Return{},
+		}}},
+	}
+	g := &gen{
+		mod:              m,
+		types:            map[string]*typeRec{},
+		itabs:            map[string]*itabRec{},
+		ifaces:           map[string]bool{},
+		asserts:          map[string]bool{},
+		liveAnyConcretes: map[string]bool{},
+		assertItabs:      map[string]bool{},
+	}
+	g.scanModule()
+	if !g.liveAnyConcretes["*main.OnlyReflect"] || !g.liveAnyConcretes["main.OnlyReflect"] {
+		t.Fatalf("escaped TypeFor must seed T and *T, got %v", g.liveAnyConcretes)
+	}
+	if !g.assertItabs["$go.itab.any.@.*main.OnlyReflect"] {
+		t.Fatal("escaped TypeFor must seed assertItabs for *T")
+	}
+}

@@ -260,6 +260,7 @@ func (g *gen) scanModule() {
 	// so synthesizeAssertItabs and expandIfaceToIfaceAssert do not keep
 	// methods for types only boxed in dead code (time.NewTicker leak).
 	live := g.reachableFuncs()
+	escapedTypeFor := ir.TypeForEscapedKeys(g.mod, live, len(live) == 0)
 	for _, f := range g.mod.Funcs {
 		if f.Body == nil {
 			continue
@@ -272,7 +273,17 @@ func (g *gen) scanModule() {
 		// TypeFor[T] / TypeOf((*T)(nil)) build a typed-nil *T as a reflect.Type
 		// token only — that must not seed liveAnyConcretes / assert itabs for
 		// Marshaler×time.Time (Round 9 closed-world instantiated types).
+		// When T escapes into New/Zero/StructOf/return/composites, the
+		// allocated *T / T values need those itabs.
 		typeTokenOnly := isReflectTypeTokenFunc(f.Name)
+		if typeTokenOnly {
+			key := strings.TrimPrefix(f.Name, "reflect.TypeFor$")
+			if typeForKeyEscaped(escapedTypeFor, key) {
+				typeTokenOnly = false
+				g.liveAnyConcretes[key] = true
+				g.liveAnyConcretes["*"+strings.TrimPrefix(key, "*")] = true
+			}
+		}
 		walkRegion(f.Body, func(e ir.Expr) {
 			in, ok := e.(*ir.Instr)
 			if !ok {

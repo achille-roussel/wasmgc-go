@@ -110,3 +110,43 @@ func TestBufferishIncludesNestedByteSlices(t *testing.T) {
 		t.Fatal("json internals may be skipped until []byte is Instantiated")
 	}
 }
+
+func TestTypeForEscapedKeysReturnStructSlice(t *testing.T) {
+	ret := &Func{Name: "main.getT", Body: &Seq{Stmts: []Stmt{
+		&Return{Results: []Expr{&Instr{Op: OpCall, Func: "reflect.TypeFor$time.Time"}}},
+	}}}
+	st := &Func{Name: "main.structof", Body: &Seq{Stmts: []Stmt{
+		&Assign{Lhs: []Dest{{Name: "sf"}}, Rhs: &Instr{
+			Op:   OpStructNew,
+			Type: &Ref{Named: "$go.struct.reflect.StructField"},
+			Args: []Expr{&Instr{Op: OpCall, Func: "reflect.TypeFor$time.Time"}},
+		}},
+	}}}
+	sl := &Func{Name: "main.slice", Body: &Seq{Stmts: []Stmt{
+		&Assign{Lhs: []Dest{{Name: "a"}}, Rhs: &Instr{
+			Op:   OpArrayNewFixed,
+			Type: &Ref{Named: "$go.array.go.iface"},
+			Args: []Expr{&Instr{Op: OpCall, Func: "reflect.TypeFor$time.Time"}},
+		}},
+	}}}
+	cmp := &Func{Name: "main.cmp", Body: &Seq{Stmts: []Stmt{
+		&Assign{Lhs: []Dest{{Name: "eq"}}, Rhs: &Instr{
+			Op:  OpConv,
+			Str: "iface.eq",
+			Args: []Expr{
+				&Instr{Op: OpCall, Func: "reflect.TypeFor$time.Time"},
+				&Instr{Op: OpGlobalGet, Global: "encoding.json.v2.timeTimeType"},
+			},
+		}},
+	}}}
+	m := &Module{Funcs: []*Func{ret, st, sl, cmp}}
+	got := TypeForEscapedKeys(m, nil, true)
+	if !got["time.Time"] {
+		t.Fatalf("expected time.Time escaped, got %v", got)
+	}
+
+	onlyCmp := &Module{Funcs: []*Func{cmp}}
+	if TypeForEscapedKeys(onlyCmp, nil, true)["time.Time"] {
+		t.Fatal("TypeFor equality compare must not count as escape")
+	}
+}

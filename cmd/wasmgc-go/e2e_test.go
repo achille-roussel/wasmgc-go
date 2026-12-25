@@ -1386,6 +1386,41 @@ func TestR9MarshalerNewE2E(t *testing.T) {
 	runM8Host(t, "r9_marshaler_new")
 }
 
+func TestR9MarshalerIfaceE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_marshaler_iface")
+}
+
+func TestR9UnmarshalerNewE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_unmarshaler_new")
+}
+
+func TestR9TypeForStructOfE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_typefor_structof")
+}
+
+func TestR9TypeForHelperE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_typefor_helper")
+}
+
+func TestR9TypeForSliceE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_typefor_slice")
+}
+
 // --- M9: encoding/json marshal/unmarshal (docs/design/06, 09) ---
 
 func TestM9JsonStructE2E(t *testing.T) {

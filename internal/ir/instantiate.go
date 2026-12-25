@@ -138,10 +138,35 @@ func AnalyzeInstantiatedTypes(m *Module) *InstantiatedSet {
 			}
 			byteIR := funcInPackages(f.Name, testPkgs) || isGoTestFuncName(f.Name)
 			collectInstantiatedFromFunc(f, s.Instantiated, byteIR)
-			seedTypeForEscapes(f.Body, s.Instantiated, s.TokenGlobals)
 		}
 		seedLiveGlobalTypes(m, seedGl, scanAll, s.Instantiated, testPkgs)
-		seedTypeForEscapesFromGlobals(m, seedGl, scanAll, s.Instantiated, s.TokenGlobals)
+		glHolders := typeForGlobalHolders(m)
+		seedTypeForEscapesFromGlobals(m, seedGl, scanAll, s.Instantiated, glHolders)
+		escapeFn := map[string]bool{}
+		considerEscape := func(name string) {
+			if name == "" || strings.HasPrefix(name, "reflect.TypeFor$") {
+				return
+			}
+			if isReflectTypeTableFunc(name) || isTimeArshalerSeedFunc(name) {
+				return
+			}
+			if skipFoldableSeedFunc(name, s.Instantiated, testPkgs) {
+				return
+			}
+			escapeFn[name] = true
+		}
+		if scanAll {
+			for _, f := range m.Funcs {
+				if f != nil {
+					considerEscape(f.Name)
+				}
+			}
+		} else {
+			for name := range seedFn {
+				considerEscape(name)
+			}
+		}
+		markEscapedTypeForKeys(s.Instantiated, TypeForEscapedKeys(m, escapeFn, false))
 		closeInstantiated(m, s.Instantiated, testPkgs)
 		if round > 0 && len(s.Instantiated) == before {
 			break
@@ -781,10 +806,11 @@ func seedLiveGlobalTypes(m *Module, liveGl map[string]bool, scanAll bool, inst m
 	}
 }
 
-func seedTypeForEscapesFromGlobals(m *Module, liveGl map[string]bool, scanAll bool, inst map[string]bool, tokens map[string]string) {
+func seedTypeForEscapesFromGlobals(m *Module, liveGl map[string]bool, scanAll bool, inst map[string]bool, globals map[string]string) {
 	if m == nil {
 		return
 	}
+	escaped := map[string]bool{}
 	for _, g := range m.Globals {
 		if g == nil || g.Init == nil {
 			continue
@@ -792,8 +818,9 @@ func seedTypeForEscapesFromGlobals(m *Module, liveGl map[string]bool, scanAll bo
 		if !scanAll && liveGl != nil && !liveGl[g.Name] {
 			continue
 		}
-		seedTypeForEscapesExpr(g.Init, inst, tokens)
+		collectTypeForEscapesExpr(g.Init, globals, nil, escaped)
 	}
+	markEscapedTypeForKeys(inst, escaped)
 }
 
 func collectInstantiatedFromExpr(e Expr, out map[string]bool, owner string, byteIR bool, keyOf func(Type) string) {
@@ -837,103 +864,6 @@ func collectInstantiatedFromExpr(e Expr, out map[string]bool, owner string, byte
 	walkExprVals(e, visit)
 }
 
-// seedTypeForEscapes marks T Instantiated when reflect.TypeFor[T]() flows into
-// reflect.New / Zero / Make* / SliceOf / ArrayOf / MapOf / StructOf / FuncOf
-// or any non-comparison consumer.
-func seedTypeForEscapes(r Region, inst map[string]bool, tokens map[string]string) {
-	if r == nil || inst == nil {
-		return
-	}
-	fromTypeFor := map[string]string{}
-	walkRegionStmts(r, func(s Stmt) {
-		as, ok := s.(*Assign)
-		if !ok || as.Rhs == nil {
-			return
-		}
-		key := typeForCallKey(as.Rhs)
-		if key == "" {
-			if nm, ok := as.Rhs.(*Name); ok {
-				key = fromTypeFor[nm.Raw]
-				if key == "" && nm.Var != nil {
-					key = fromTypeFor[nm.Var.Name]
-				}
-				if key == "" && nm.Temp != nil {
-					key = fromTypeFor[nm.Temp.Name]
-				}
-			}
-		}
-		if key == "" {
-			return
-		}
-		for _, d := range as.Lhs {
-			if n := destKey(d); n != "" {
-				fromTypeFor[n] = key
-			}
-		}
-	})
-	walkRegionVals(r, func(e Expr) {
-		seedTypeForEscapesInstr(e, inst, fromTypeFor, tokens)
-	})
-}
-
-func seedTypeForEscapesExpr(e Expr, inst map[string]bool, tokens map[string]string) {
-	if e == nil || inst == nil {
-		return
-	}
-	fromTypeFor := map[string]string{}
-	seedTypeForEscapesInstr(e, inst, fromTypeFor, tokens)
-	walkExprVals(e, func(x Expr) {
-		seedTypeForEscapesInstr(x, inst, fromTypeFor, tokens)
-	})
-}
-
-func seedTypeForEscapesInstr(e Expr, inst map[string]bool, fromTypeFor map[string]string, tokens map[string]string) {
-	in, ok := e.(*Instr)
-	if !ok {
-		return
-	}
-	if in.Op != OpCall || in.Func == "" {
-		return
-	}
-	if isReflectTypeInspectCall(in.Func) {
-		return
-	}
-	if !isReflectAllocOrOfCall(in.Func) && isReflectPkgCall(in.Func) {
-		return
-	}
-	for _, a := range in.Args {
-		key := typeForKeyFromExpr(a, fromTypeFor)
-		if key == "" {
-			key = typeForKeyFromTokenGlobal(a, tokens)
-		}
-		if key == "" {
-			continue
-		}
-		instantiateTypeForKey(inst, key, in.Func)
-	}
-}
-
-func typeForKeyFromTokenGlobal(e Expr, tokens map[string]string) string {
-	if len(tokens) == 0 {
-		return ""
-	}
-	switch e := e.(type) {
-	case *Instr:
-		if e.Op == OpGlobalGet {
-			return tokens[e.Global]
-		}
-		if e.Op == OpRefCast && len(e.Args) == 1 {
-			return typeForKeyFromTokenGlobal(e.Args[0], tokens)
-		}
-	}
-	return ""
-}
-
-func isReflectPkgCall(name string) bool {
-	return strings.HasPrefix(name, "reflect.") || strings.HasPrefix(name, "(*reflect.") ||
-		strings.HasPrefix(name, "runtime.Reflect")
-}
-
 func isReflectTypeInspectCall(name string) bool {
 	if isReflectTypeCompareCall(name) {
 		return true
@@ -947,6 +877,13 @@ func isReflectTypeInspectCall(name string) bool {
 		"reflect.Type.Elem", "reflect.Type.Key", "reflect.Type.Field",
 		"reflect.Type.In", "reflect.Type.Out", "reflect.Type.Method":
 		return true
+	}
+	if strings.Contains(name, "reflect") {
+		for _, m := range reflectTypeInspectMethods {
+			if strings.HasSuffix(name, "."+m) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -997,23 +934,6 @@ func instantiateTypeForKey(inst map[string]bool, key, callee string) {
 	if isUint8ElemKey(strings.TrimPrefix(key, "*")) && (strings.Contains(callee, "SliceOf") || strings.Contains(callee, "ArrayOf") || strings.Contains(callee, "MakeSlice")) {
 		inst["[]uint8"] = true
 	}
-}
-
-func isReflectAllocOrOfCall(name string) bool {
-	switch name {
-	case "reflect.New", "reflect.Zero", "reflect.NewAt",
-		"reflect.MakeSlice", "reflect.MakeMap", "reflect.MakeChan",
-		"reflect.SliceOf", "reflect.ArrayOf", "reflect.MapOf",
-		"reflect.ChanOf", "reflect.StructOf", "reflect.FuncOf",
-		"reflect.PointerTo", "reflect.PtrTo",
-		"runtime.ReflectNew", "runtime.ReflectMakeSlice", "runtime.ReflectMakeMap",
-		"runtime.ReflectMakeChan", "runtime.ReflectSliceOf", "runtime.ReflectArrayOf",
-		"runtime.ReflectMapOf", "runtime.ReflectPointerTo":
-		return true
-	}
-	return strings.Contains(name, "reflect.New") || strings.Contains(name, "reflect.Zero") ||
-		strings.Contains(name, "SliceOf") || strings.Contains(name, "ArrayOf") ||
-		strings.Contains(name, "MakeSlice") || strings.Contains(name, "StructOf")
 }
 
 func isReflectTypeCompareCall(name string) bool {

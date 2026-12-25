@@ -30,6 +30,14 @@ func isReflectTypeTokenFunc(name string) bool {
 	return strings.HasPrefix(name, "reflect.TypeFor$")
 }
 
+func typeForKeyEscaped(escaped map[string]bool, key string) bool {
+	if len(escaped) == 0 || key == "" {
+		return false
+	}
+	base := strings.TrimPrefix(key, "*")
+	return escaped[key] || escaped[base] || escaped["*"+base]
+}
+
 // rewriteReflectInterfaceKinds blanks Value.Interface kind-switch arms for
 // kinds that this program never otherwise boxes as any, then registers itabs
 // only for the arms that remain. Call after scanModule + closeLiveConcreteFields
