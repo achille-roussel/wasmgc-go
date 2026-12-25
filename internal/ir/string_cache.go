@@ -5,7 +5,11 @@ import (
 	"sort"
 )
 
-const strLitInitFunc = "$go.initStrLits"
+const (
+	strLitInitFunc     = "$go.initStrLits"
+	strLitPoolData     = "$go.strlit.pool"
+	strLitFromPoolFunc = "$go.stringFromPool"
+)
 
 // CacheRepeatedStringLits replaces multi-use OpStringLit sites with
 // global.get of $go.strlit.N globals. Globals are mutable refnull and filled
@@ -61,6 +65,12 @@ func CacheRepeatedStringLits(mod *Module) {
 	})
 
 	ensureEmptyBytesGlobal(mod)
+	var poolOrder []string
+	for _, it := range multi {
+		poolOrder = append(poolOrder, it.s)
+	}
+	pool := ensureStrLitPool(mod, poolOrder)
+	ensureStringFromPoolHelper(mod)
 	globals := map[string]string{} // lit → global name
 	var initStmts []Stmt
 	strTy := &Ref{Null: true, Named: "$go.string"}
@@ -76,7 +86,7 @@ func CacheRepeatedStringLits(mod *Module) {
 		initStmts = append(initStmts, &ExprStmt{X: &Instr{
 			Op:     OpGlobalSet,
 			Global: gname,
-			Args:   []Expr{stringLitInit(mod, it.s)},
+			Args:   []Expr{stringLitInit(mod, it.s, pool)},
 		}})
 	}
 	initStmts = append(initStmts, &Return{})
@@ -154,27 +164,114 @@ func ensureEmptyBytesGlobal(mod *Module) {
 	})
 }
 
-func stringLitInit(mod *Module, s string) Expr {
-	var data Expr
-	if s == "" {
-		data = &Instr{Op: OpGlobalGet, Global: "$go.emptyBytes"}
-	} else {
-		litName := fmt.Sprintf("$lit%d", len(mod.Data))
-		for _, d := range mod.Data {
-			if d != nil && string(d.Bytes) == s {
-				litName = d.Name
-				goto found
-			}
+type strPoolEntry struct {
+	off int
+	len int
+}
+
+// ensureStrLitPool packs distinct non-empty literal payloads into one passive
+// data segment (deterministic append order follows the ordered string list).
+func ensureStrLitPool(mod *Module, ordered []string) map[string]strPoolEntry {
+	seen := map[string]strPoolEntry{}
+	var buf []byte
+	for _, s := range ordered {
+		if s == "" {
+			continue
 		}
-		mod.Data = append(mod.Data, &Data{Name: litName, Bytes: []byte(s)})
-	found:
-		data = &Instr{Op: OpArrayNewData, Type: &Ref{Named: "$go.bytes"}, Data: litName}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = strPoolEntry{off: len(buf), len: len(s)}
+		buf = append(buf, []byte(s)...)
 	}
+	if len(buf) == 0 {
+		return seen
+	}
+	if d := mod.LookupData(strLitPoolData); d != nil {
+		d.Bytes = buf
+	} else {
+		mod.Data = append(mod.Data, &Data{Name: strLitPoolData, Bytes: buf})
+	}
+	return seen
+}
+
+func ensureStringFromPoolHelper(mod *Module) {
+	if mod.LookupFunc(strLitFromPoolFunc) != nil {
+		return
+	}
+	off := &Var{Name: "off", Typ: TypeI32}
+	ln := &Var{Name: "len", Typ: TypeI32}
+	offN := &Name{Var: off}
+	lnN := &Name{Var: ln}
+	bytesTy := &Ref{Named: "$go.bytes"}
+	strTy := &Ref{Named: "$go.string"}
+	data := &Instr{
+		Op:   OpArrayNewData,
+		Type: bytesTy,
+		Data: strLitPoolData,
+		Args: []Expr{
+			&Instr{Op: OpLocalGet, Args: []Expr{offN}},
+			&Instr{Op: OpLocalGet, Args: []Expr{lnN}},
+		},
+	}
+	mod.Funcs = append(mod.Funcs, &Func{
+		Name:    strLitFromPoolFunc,
+		Params:  []*Var{off, ln},
+		Results: []Type{strTy},
+		Body: &Seq{Stmts: []Stmt{&Return{Results: []Expr{&Instr{
+			Op:   OpStructNew,
+			Type: strTy,
+			Args: []Expr{
+				data,
+				&Const{Op: OpI32Const, I64: 0},
+				&Instr{Op: OpLocalGet, Args: []Expr{lnN}},
+			},
+		}}}}},
+	})
+}
+
+func stringLitInit(mod *Module, s string, pool map[string]strPoolEntry) Expr {
+	if s == "" {
+		return &Instr{
+			Op:   OpStructNew,
+			Type: &Ref{Named: "$go.string"},
+			Args: []Expr{
+				&Instr{Op: OpGlobalGet, Global: "$go.emptyBytes"},
+				&Const{Op: OpI32Const, I64: 0},
+				&Const{Op: OpI32Const, I64: 0},
+			},
+		}
+	}
+	pe, ok := pool[s]
+	if !ok {
+		// Fallback if pool missed a string (should not happen).
+		return stringLitInitInline(mod, s)
+	}
+	return &Instr{
+		Op:   OpCall,
+		Func: strLitFromPoolFunc,
+		Args: []Expr{
+			&Const{Op: OpI32Const, I64: int64(pe.off)},
+			&Const{Op: OpI32Const, I64: int64(pe.len)},
+		},
+	}
+}
+
+func stringLitInitInline(mod *Module, s string) Expr {
+	litName := fmt.Sprintf("$lit%d", len(mod.Data))
+	for _, d := range mod.Data {
+		if d != nil && string(d.Bytes) == s {
+			litName = d.Name
+			goto found
+		}
+	}
+	mod.Data = append(mod.Data, &Data{Name: litName, Bytes: []byte(s)})
+found:
 	return &Instr{
 		Op:   OpStructNew,
 		Type: &Ref{Named: "$go.string"},
 		Args: []Expr{
-			data,
+			&Instr{Op: OpArrayNewData, Type: &Ref{Named: "$go.bytes"}, Data: litName},
 			&Const{Op: OpI32Const, I64: 0},
 			&Const{Op: OpI32Const, I64: int64(len(s))},
 		},

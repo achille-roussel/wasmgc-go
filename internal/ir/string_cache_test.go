@@ -54,6 +54,15 @@ func main.run() {
 	if strings.Count(text, "global.get $go.strlit.0") < 2 {
 		t.Fatalf("expected two global.get uses:\n%s", text)
 	}
+	if !strings.Contains(text, "$go.strlit.pool") {
+		t.Fatalf("expected concatenated strlit pool data:\n%s", text)
+	}
+	if !strings.Contains(text, "func $go.stringFromPool") {
+		t.Fatalf("expected stringFromPool helper:\n%s", text)
+	}
+	if strings.Contains(text, `data $lit`) && strings.Contains(text, `"hello"`) {
+		t.Fatalf("expected hello in pool not per-lit segment:\n%s", text)
+	}
 }
 
 func TestCacheRepeatedStringLitsSkipsWithoutEntryPoint(t *testing.T) {
@@ -127,6 +136,49 @@ func main.run() {
 		if strings.Contains(text, "ref.as_non_null") || strings.Contains(text, "global.get $go.strlit") {
 			t.Fatalf("Global.Init must stay a plain string lit:\n%s", text)
 		}
+	}
+}
+
+func TestCacheRepeatedStringLitsPoolUTF8AndNUL(t *testing.T) {
+	src := `
+type $go.bytes array mut i8
+type $go.string struct {
+  data ref $go.bytes
+  off i32
+  len i32
+}
+
+func main.main() {
+  var a ref $go.string
+  var b ref $go.string
+  var c ref $go.string
+  a = string ""
+  b = string "a\x00b"
+  c = string "a\x00b"
+  return
+}
+
+func main.run() {
+  call main.main()
+  return
+}
+`
+	m, err := Parse("t.ir", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range m.Funcs {
+		if f.Name == "main.run" {
+			f.Export = "run"
+		}
+	}
+	CacheRepeatedStringLits(m)
+	d := m.LookupData("$go.strlit.pool")
+	if d == nil {
+		t.Fatal("missing strlit pool")
+	}
+	if string(d.Bytes) != "a\x00b" {
+		t.Fatalf("pool bytes %q", d.Bytes)
 	}
 }
 
