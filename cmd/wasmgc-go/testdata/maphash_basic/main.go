@@ -8,6 +8,19 @@ import (
 type NS string
 type NI int
 
+type unexp struct {
+	p *int
+	s string
+}
+
+type unexpNest struct {
+	u unexp
+}
+
+type unexpPP struct {
+	p **int
+}
+
 func mustEq(name string, a, b uint64) {
 	if a != b {
 		panic(name)
@@ -103,6 +116,19 @@ func main() {
 	x, y := 1, 2
 	mustNe("pointers", maphash.Comparable(seed, &x), maphash.Comparable(seed, &y))
 	mustEq("same pointer", maphash.Comparable(seed, &x), maphash.Comparable(seed, &x))
+
+	// Unexported pointer fields: a == b must imply equal hashes. UnsafePointer
+	// conversions are not identity-stable on wasmgc, so hashing must box *T.
+	mustEq("unexported ptr field",
+		maphash.Comparable(seed, unexp{&x, "a"}),
+		maphash.Comparable(seed, unexp{&x, "a"}))
+	mustEq("nested unexported ptr",
+		maphash.Comparable(seed, unexpNest{unexp{&x, "a"}}),
+		maphash.Comparable(seed, unexpNest{unexp{&x, "a"}}))
+	px := &x
+	mustEq("unexported **int",
+		maphash.Comparable(seed, unexpPP{&px}),
+		maphash.Comparable(seed, unexpPP{&px}))
 
 	maphash.WriteComparable(&h, int64(42))
 	_ = h.Sum64()

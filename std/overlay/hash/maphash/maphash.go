@@ -325,15 +325,14 @@ func reflectHash(v reflect.Value, s uint64) uint64 {
 		return rthashString(v.String(), s)
 	case reflect.Pointer, reflect.UnsafePointer:
 		// Value.Pointer() is a wasmgc placeholder (always 1 for non-nil heap
-		// refs). Hash by GC reference identity via interface == instead.
+		// refs). Hash by boxing the pointer value itself: two conversions of
+		// the same *T to unsafe.Pointer are not identity-stable on wasmgc, so
+		// UnsafePointer cannot key the identity table (including unexported
+		// fields, where this rewrite's Interface still returns the *T).
 		if v.IsNil() {
 			return mix64(s, 0)
 		}
-		if v.CanInterface() {
-			return mix64(s, pointerIdentity(v.Interface()))
-		}
-		// Unexported field: stored pointer word is stable (not a temp box).
-		return mix64(s, pointerIdentity(any(v.UnsafePointer())))
+		return mix64(s, pointerIdentity(v.Interface()))
 	case reflect.Array:
 		n := v.Len()
 		s = mix64(s, uint64(n))
