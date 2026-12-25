@@ -3,7 +3,10 @@
 // real process spawning is unsupported (GOOS=js language tests early-out).
 package exec
 
-import "errors"
+import (
+	"errors"
+	"os"
+)
 
 // ErrNotFound is the error resulting if a path search failed to find an
 // executable file.
@@ -21,20 +24,53 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Err }
 
+// ExitError reports an unsuccessful exit by a command.
+type ExitError struct {
+	ProcessState *os.ProcessState
+	Stderr       []byte
+}
+
+func (e *ExitError) Error() string {
+	if e == nil || e.ProcessState == nil {
+		return "exit status unknown"
+	}
+	return e.ProcessState.String()
+}
+
+// ExitCode returns the exit code of the exited process, or -1 if unknown.
+func (e *ExitError) ExitCode() int {
+	if e == nil || e.ProcessState == nil {
+		return -1
+	}
+	return e.ProcessState.ExitCode()
+}
+
 // Cmd represents an external command being prepared or run.
 type Cmd struct {
-	Path   string
-	Args   []string
-	Env    []string
-	Dir    string
-	Stdin  any
-	Stdout any
-	Stderr any
+	Path    string
+	Args    []string
+	Env     []string
+	Dir     string
+	Stdin   any
+	Stdout  any
+	Stderr  any
+	Process *os.Process
 }
 
 // Command returns the Cmd struct to execute the named program with args.
 func Command(name string, arg ...string) *Cmd {
 	return &Cmd{Path: name, Args: append([]string{name}, arg...)}
+}
+
+// Environ returns a copy of the environment in which the command would be run.
+// When Env is nil, this is os.Environ(); otherwise Env is returned as-is.
+func (c *Cmd) Environ() []string {
+	if c != nil && c.Env != nil {
+		out := make([]string, len(c.Env))
+		copy(out, c.Env)
+		return out
+	}
+	return os.Environ()
 }
 
 // CombinedOutput runs stub and returns an unsupported error.

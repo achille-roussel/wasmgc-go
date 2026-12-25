@@ -277,11 +277,25 @@
     },
     "os": {
       "tier": "rewrite",
-      "notes": "Node host FS and process env; browsers keep an empty env and return ENOSYS for file I/O"
+      "notes": "Node host FS and process env; browsers keep an empty env and return ENOSYS for file I/O; UserCacheDir/Executable/Process stubs for self-host"
     },
     "os/exec": {
       "tier": "rewrite",
-      "notes": "Stub Command/CombinedOutput; no process spawn (const7 GOOS=js early-out)"
+      "notes": "Stub Command/CombinedOutput/Environ/ExitError/Process; no process spawn (const7 GOOS=js early-out)"
+    },
+    "hash/maphash": {
+      "tier": "overlay",
+      "overlays": [
+        "maphash.go"
+      ],
+      "notes": "wasmgc: pure-Go FNV; no runtime.rand/memhash linkname or abi.EscapeNonString"
+    },
+    "internal/buildcfg": {
+      "tier": "overlay",
+      "overlays": [
+        "zbootstrap.go"
+      ],
+      "notes": "wasmgc: zbootstrap for js/wasm (missing from upstream src tarball)"
     },
     "unique": {
       "tier": "rewrite",

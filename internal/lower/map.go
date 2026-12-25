@@ -515,8 +515,10 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 	if err != nil {
 		return nil, err
 	}
-	bodySeq.Stmts = append(bodySeq.Stmts, inner.(*ir.Seq).Stmts...)
-	bodySeq.Stmts = append(bodySeq.Stmts, &ir.Block{Name: contL, Body: &ir.Seq{}})
+	// Wrap the body in $cont so continue (br $cont) is in scope — same as
+	// for/range-slice. An empty $cont block after the body leaves continue
+	// targeting a sibling label that verify rejects (callsFunc range-map).
+	bodySeq.Stmts = append(bodySeq.Stmts, &ir.Block{Name: contL, Body: inner})
 	bodySeq.Stmts = append(bodySeq.Stmts, &ir.Br{Label: loopL})
 
 	out = append(out, &ir.Block{

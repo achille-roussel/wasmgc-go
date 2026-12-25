@@ -386,7 +386,11 @@ func (v *verifier) stmt(s Stmt) {
 	case *Br:
 		info, depth, ok := v.findLabel(s.Label)
 		if !ok {
-			v.errorf(s.Pos, "br target %s not in scope", s.Label)
+			fn := "?"
+			if v.fn != nil {
+				fn = v.fn.Name
+			}
+			v.errorf(s.Pos, "br target %s not in scope in %s", s.Label, fn)
 		} else {
 			s.Depth = depth
 			if len(s.Args) != len(info.results) {
