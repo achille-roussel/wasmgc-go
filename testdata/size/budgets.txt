@@ -51,9 +51,9 @@ println	2300
 # Headroom ~2–3 KiB on fmt programs; ~25 KiB on json.
 # Round 10: outline slice/string helpers; ReflectMakeSlice nocheck;
 # ReflectTypeAt/PointerTo array tables; fieldType shared walker;
-# local live-range coalescing; freq type/global indices; strlit pool.
+# freq type/global indices; strlit pool.
 # json ~1008→909 KiB; browser ~1231→1099 KiB; node ~1662→1492 KiB;
-# float ~176→167 KiB. Local coalescing landed behind a flag (e2e soundness).
+# float ~176→167 KiB.
 m8_fmt_hello	60000
 m8_fmt_map	91500
 m8_fmt_float	170000

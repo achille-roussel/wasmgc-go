@@ -723,9 +723,10 @@ func (rt *runtimeLower) expandMakeSlice(s *ir.Assign, in *ir.Instr, n *int) ([]i
 	// when cap exceeds the engine's array.new limit (V8 rejects around 2^27;
 	// keep maxZeroAllocElems at 2^26). Modest caps still allocate so &s[i] works.
 	//
-	// Field "nocheck": ReflectMakeSlice already emitted shared len/cap checks
-	// (including maxMakeElems once before the switch). Skip all bound tests
-	// here — repeating them in every arm was ~21–27 KiB of dead code.
+	// Field "nocheck": ReflectMakeSlice already emitted shared basic checks
+	// (len < 0 / cap < 0 / len > cap) once before the switch. Skip those here.
+	// Still enforce maxMakeElems for non-zero-size elems — zero-sized elems
+	// (e.g. struct{}) may use MaxInt and must not hit the engine limit.
 	const maxMakeElems = 1 << 28
 	const maxZeroAllocElems = 1 << 26
 	zeroSize := rt.isZeroSizeArrayElem(arrName)
@@ -762,6 +763,17 @@ func (rt *runtimeLower) expandMakeSlice(s *ir.Assign, in *ir.Instr, n *int) ([]i
 		}
 		pre = append(pre, &ir.If{
 			Cond: capBad,
+			Then: &ir.Seq{Stmts: rt.panicMakeSliceCap()},
+		})
+	} else if !zeroSize {
+		// Shared basic checks already ran; only the per-elem-size engine limit remains.
+		maxC := &ir.Const{Op: ir.OpI32Const, I64: maxMakeElems}
+		pre = append(pre, &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(lenV), maxC}},
+			Then: &ir.Seq{Stmts: rt.panicMakeSliceLen()},
+		})
+		pre = append(pre, &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(capV), maxC}},
 			Then: &ir.Seq{Stmts: rt.panicMakeSliceCap()},
 		})
 	}
@@ -1791,9 +1803,10 @@ func (rt *runtimeLower) ensureSliceSliceHelper(sliceName, arrName string, three 
 	use := func(v *ir.Var) ir.Expr { return &ir.Name{Raw: v.Name, Var: v} }
 	nullSlice := &ir.Instr{Op: ir.OpRefNull, Type: st}
 	newLen := &ir.Instr{Op: ir.OpI32Sub, Args: []ir.Expr{use(hi), use(lo)}}
-	nilBad := ir.Expr(use(hi))
+	// nil[:0] / nil[:0:0] → nil; any non-zero lo/hi/max on a nil slice panics.
+	nilBad := &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{use(lo), use(hi)}}
 	if three {
-		nilBad = &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{use(hi), use(max)}}
+		nilBad = &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{nilBad, use(max)}}
 	}
 	var newCap ir.Expr
 	boundChecks := []ir.Stmt{

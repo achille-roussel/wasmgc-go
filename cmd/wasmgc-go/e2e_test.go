@@ -1301,6 +1301,15 @@ func TestM9ReflectMakeE2E(t *testing.T) {
 	runM8(t, "m9_reflect_make", "7\n3\n1\n", 0)
 }
 
+// TestR10MakeSliceZeroSizeE2E: reflect.MakeSlice on []struct{} may use
+// len/cap > 1<<28 (no backing store); non-zero elem types still panic.
+func TestR10MakeSliceZeroSizeE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "r10_makeslice_zerosize", "ok\n", 0)
+}
+
 func TestM9ReflectNestedArrayE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")

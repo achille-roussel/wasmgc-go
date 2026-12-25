@@ -18,13 +18,17 @@ const (
 // CompactReflectTables rebuilds ReflectTypeAt and ReflectPointerTo as dense
 // array lookups after Instantiated-arm pruning (Round 10). Replaces giant
 // br_table bodies with bounds-check + array.get.
+// Field-type packing depends on the dense ReflectTypeAt rewrite; skip it when
+// that rewrite was aborted (no entry hook / too few types).
 func CompactReflectTables(m *ir.Module) {
 	if m == nil {
 		return
 	}
-	compactReflectTypeAt(m)
+	typeAtOK := compactReflectTypeAt(m)
 	compactReflectPointerTo(m)
-	packFieldMetaTables(m)
+	if typeAtOK {
+		packFieldMetaTables(m)
+	}
 }
 
 func ensureTypeArr(m *ir.Module) {
@@ -39,19 +43,25 @@ func ensureTypeArr(m *ir.Module) {
 	})
 }
 
-func hookInitBeforeEntry(m *ir.Module, initName string) {
-	var entry *ir.Func
+func findEntryFunc(m *ir.Module) *ir.Func {
 	for _, f := range m.Funcs {
 		if f == nil || f.Body == nil {
 			continue
 		}
 		if f.Name == "main.run" || f.Export == "run" {
-			entry = f
-			break
+			return f
 		}
 	}
+	return nil
+}
+
+// hookInitBeforeEntry prepends a call to initName in the program entry
+// (main.run / Export=="run"). Returns false when no entry function exists so
+// callers can abort rewrites that would leave table globals permanently null.
+func hookInitBeforeEntry(m *ir.Module, initName string) bool {
+	entry := findEntryFunc(m)
 	if entry == nil {
-		return
+		return false
 	}
 	seq, ok := entry.Body.(*ir.Seq)
 	if !ok {
@@ -65,7 +75,7 @@ func hookInitBeforeEntry(m *ir.Module, initName string) {
 		}
 		in, ok := es.X.(*ir.Instr)
 		if ok && in.Op == ir.OpCall && in.Func == initName {
-			return
+			return true
 		}
 	}
 	call := &ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: initName}}
@@ -73,11 +83,12 @@ func hookInitBeforeEntry(m *ir.Module, initName string) {
 		if es, ok := seq.Stmts[0].(*ir.ExprStmt); ok {
 			if in, ok := es.X.(*ir.Instr); ok && in.Op == ir.OpCall && in.Func == "$go.initStrLits" {
 				seq.Stmts = append([]ir.Stmt{seq.Stmts[0], call}, seq.Stmts[1:]...)
-				return
+				return true
 			}
 		}
 	}
 	seq.Stmts = append([]ir.Stmt{call}, seq.Stmts...)
+	return true
 }
 
 func liveTypeGlobals(m *ir.Module) []*ir.Global {
@@ -107,14 +118,17 @@ func assignVar(v *ir.Var, rhs ir.Expr) *ir.Assign {
 	return &ir.Assign{Lhs: []ir.Dest{{Name: v.Name, Var: v}}, Rhs: rhs}
 }
 
-func compactReflectTypeAt(m *ir.Module) {
+// compactReflectTypeAt rewrites ReflectTypeAt to a dense array lookup.
+// Returns true only when the dense rewrite (and its entry init hook) succeeded;
+// callers use that to gate packFieldTypeStubs, which indexes via ReflectTypeAt.
+func compactReflectTypeAt(m *ir.Module) bool {
 	atName := "runtime.ReflectTypeAt"
 	f := m.LookupFunc(atName)
 	if f == nil || f.Body == nil {
-		return
+		return false
 	}
 	if m.LookupFunc("runtime.ReflectTypeCount") == nil {
-		return
+		return false
 	}
 	recs := liveTypeGlobals(m)
 	n := len(recs)
@@ -129,10 +143,15 @@ func compactReflectTypeAt(m *ir.Module) {
 		replaceFuncBody(m, "runtime.ReflectTypeCount", nil, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: 0}}},
 		}})
-		return
+		return false
 	}
 	if n < 8 {
-		return
+		return false
+	}
+	// Require an entry function before installing a null-initialized table
+	// that ReflectTypeAt would otherwise read forever.
+	if findEntryFunc(m) == nil {
+		return false
 	}
 
 	ensureTypeArr(m)
@@ -175,7 +194,11 @@ func compactReflectTypeAt(m *ir.Module) {
 			Body: &ir.Seq{Stmts: initBody},
 		})
 	}
-	hookInitBeforeEntry(m, typeTableInit)
+	if !hookInitBeforeEntry(m, typeTableInit) {
+		// No entry to run init — leave ReflectTypeAt as the original body so
+		// $go.typeTable is never relied upon while permanently null.
+		return false
+	}
 
 	replaceFuncBody(m, "runtime.ReflectTypeCount", nil, []ir.Type{ir.TypeI32}, &ir.Seq{Stmts: []ir.Stmt{
 		&ir.Return{Results: []ir.Expr{&ir.Const{Op: ir.OpI32Const, I64: int64(n)}}},
@@ -206,6 +229,7 @@ func compactReflectTypeAt(m *ir.Module) {
 		}}},
 	}}
 	replaceFuncBody(m, atName, []*ir.Var{iV}, []ir.Type{typeTy}, body)
+	return true
 }
 
 type ptrArm struct {
@@ -221,6 +245,9 @@ func compactReflectPointerTo(m *ir.Module) {
 	}
 	arms := pointerToArmsFromModule(m)
 	if len(arms) < 8 {
+		return
+	}
+	if findEntryFunc(m) == nil {
 		return
 	}
 	maxID := int32(0)
@@ -282,7 +309,10 @@ func compactReflectPointerTo(m *ir.Module) {
 			Body: &ir.Seq{Stmts: initStmts},
 		})
 	}
-	hookInitBeforeEntry(m, ptrToInit)
+	if !hookInitBeforeEntry(m, ptrToInit) {
+		// No entry to run init — leave ReflectPointerTo as the original body.
+		return
+	}
 
 	typeTy := &ir.Ref{Null: true, Named: "$go.type"}
 	t := &ir.Var{Name: "t", Typ: typeTy}
@@ -367,7 +397,8 @@ const fieldTypeTab = "$go.fieldType.tab"
 
 func packFieldTypeStubs(m *ir.Module) {
 	// Shared walker resolves field types via ReflectTypeAt dense indices.
-	if m.LookupFunc("runtime.ReflectTypeAt") == nil {
+	// Requires the compacted array-backed ReflectTypeAt (gated by caller).
+	if m.LookupFunc("runtime.ReflectTypeAt") == nil || m.LookupGlobal(typeTableGlobal) == nil {
 		return
 	}
 	type entry struct {

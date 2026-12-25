@@ -2369,35 +2369,23 @@ func buildIDDispatch(idV *ir.Var, ids []int32, thenFor func(id int32) ir.Stmt, f
 }
 
 // makeSliceBasicChecks emits shared len/cap panics used by ReflectMakeSlice
-// once before per-type dispatch. Includes maxMakeElems (1<<28) so nocheck
-// arms need not repeat the engine-limit test (Round 10).
+// once before per-type dispatch: len < 0, cap < 0, or len > cap.
+// Intentionally omits maxMakeElems (1<<28): zero-sized element slices may use
+// MaxInt (host Go allocates no backing store). Non-zero-size arms still enforce
+// the engine limit under Field "nocheck" in RuntimeOps OpMakeSlice.
 func makeSliceBasicChecks(ln, cp *ir.Var) []ir.Stmt {
-	const maxMakeElems = 1 << 28
-	maxC := &ir.Const{Op: ir.OpI32Const, I64: maxMakeElems}
-	lenBad := &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
-		&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
-			&ir.Name{Raw: ln.Name, Var: ln},
-			&ir.Const{Op: ir.OpI32Const, I64: 0},
-		}},
-		&ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{
-			&ir.Name{Raw: ln.Name, Var: ln},
-			maxC,
-		}},
+	lenBad := &ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
+		&ir.Name{Raw: ln.Name, Var: ln},
+		&ir.Const{Op: ir.OpI32Const, I64: 0},
 	}}
 	capBad := &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
 		&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
 			&ir.Name{Raw: cp.Name, Var: cp},
 			&ir.Name{Raw: ln.Name, Var: ln},
 		}},
-		&ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
-			&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
-				&ir.Name{Raw: cp.Name, Var: cp},
-				&ir.Const{Op: ir.OpI32Const, I64: 0},
-			}},
-			&ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{
-				&ir.Name{Raw: cp.Name, Var: cp},
-				maxC,
-			}},
+		&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
+			&ir.Name{Raw: cp.Name, Var: cp},
+			&ir.Const{Op: ir.OpI32Const, I64: 0},
 		}},
 	}}
 	return []ir.Stmt{

@@ -119,9 +119,6 @@ func (fe *funcEmitter) emit() error {
 		pending[i].uses = uses[pending[i].name]
 	}
 
-	// Round 10 coalescing is implemented (coalesce.go) but kept off in
-	// emission until interference/Try edge soundness is fully proven against
-	// the e2e suite (incorrect merges broke defer, Implements, and fmt shift).
 	fe.assignGroupedLocals(pending)
 	fe.configureTeeFuse()
 
@@ -141,8 +138,8 @@ func (fe *funcEmitter) emit() error {
 }
 
 // assignGroupedLocals sorts non-param locals into type groups (hottest type
-// group first; within a group, hottest locals first) and builds coalesced
-// local runs + localOf indices.
+// group first; within a group, hottest locals first) and builds local runs +
+// localOf indices.
 func (fe *funcEmitter) assignGroupedLocals(pending []pendingLocal) {
 	if len(pending) == 0 {
 		return
