@@ -7,6 +7,8 @@ package maphash
 import (
 	"hash"
 	"math"
+	"reflect"
+	"sync"
 )
 
 // A Seed is a random value that selects the specific hash function
@@ -259,17 +261,125 @@ func comparableHash[T comparable](v T, seed Seed) uint64 {
 	case uintptr:
 		return mix64(s, uint64(x))
 	case float32:
-		return mix64(s, uint64(math.Float32bits(x)))
+		return mix64(s, float32bits(x))
 	case float64:
-		return mix64(s, math.Float64bits(x))
+		return mix64(s, float64bits(x))
 	case complex64:
-		return mix64(mix64(s, uint64(math.Float32bits(real(x)))), uint64(math.Float32bits(imag(x))))
+		return mix64(mix64(s, float32bits(real(x))), float32bits(imag(x)))
 	case complex128:
-		return mix64(mix64(s, math.Float64bits(real(x))), math.Float64bits(imag(x)))
+		return mix64(mix64(s, float64bits(real(x))), float64bits(imag(x)))
 	default:
-		// Rare path: keep seed-dependent so distinct calls still mix.
+		// Named types, structs, arrays, pointers, interfaces: hash by value.
+		rv := reflect.ValueOf(v)
+		// Pointer identity must use the Go value (any(v)), not
+		// reflect.Value.UnsafePointer(): ValueOf of a temporary &x boxes a
+		// fresh ref each call, while interface == still treats them equal.
+		if rv.Kind() == reflect.Pointer || rv.Kind() == reflect.UnsafePointer {
+			s = mix64(s, uint64(rv.Kind()))
+			if rv.IsNil() {
+				return mix64(s, 0)
+			}
+			return mix64(s, pointerIdentity(any(v)))
+		}
+		return reflectHash(rv, s)
+	}
+}
+
+// float32bits / float64bits normalize -0 to +0 so Comparable respects ==.
+func float32bits(x float32) uint64 {
+	if x == 0 {
+		x = 0
+	}
+	return uint64(math.Float32bits(x))
+}
+
+func float64bits(x float64) uint64 {
+	if x == 0 {
+		x = 0
+	}
+	return math.Float64bits(x)
+}
+
+func reflectHash(v reflect.Value, s uint64) uint64 {
+	if !v.IsValid() {
+		return mix64(s, 0)
+	}
+	s = mix64(s, uint64(v.Kind()))
+	switch v.Kind() {
+	case reflect.Bool:
+		var b byte
+		if v.Bool() {
+			b = 1
+		}
+		return rthash([]byte{b}, s)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return mix64(s, uint64(v.Int()))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return mix64(s, v.Uint())
+	case reflect.Float32, reflect.Float64:
+		return mix64(s, float64bits(v.Float()))
+	case reflect.Complex64, reflect.Complex128:
+		c := v.Complex()
+		return mix64(mix64(s, float64bits(real(c))), float64bits(imag(c)))
+	case reflect.String:
+		return rthashString(v.String(), s)
+	case reflect.Pointer, reflect.UnsafePointer:
+		// Value.Pointer() is a wasmgc placeholder (always 1 for non-nil heap
+		// refs). Hash by GC reference identity via interface == instead.
+		if v.IsNil() {
+			return mix64(s, 0)
+		}
+		if v.CanInterface() {
+			return mix64(s, pointerIdentity(v.Interface()))
+		}
+		// Unexported field: stored pointer word is stable (not a temp box).
+		return mix64(s, pointerIdentity(any(v.UnsafePointer())))
+	case reflect.Array:
+		n := v.Len()
+		s = mix64(s, uint64(n))
+		for i := 0; i < n; i++ {
+			s = reflectHash(v.Index(i), s)
+		}
+		return s
+	case reflect.Struct:
+		n := v.NumField()
+		s = mix64(s, uint64(n))
+		for i := 0; i < n; i++ {
+			s = reflectHash(v.Field(i), s)
+		}
+		return s
+	case reflect.Interface:
+		if v.IsNil() {
+			return mix64(s, 0)
+		}
+		return reflectHash(v.Elem(), s)
+	default:
 		return mix64(s, 0x9e3779b97f4a7c15)
 	}
+}
+
+// pointerIdentity assigns a stable uint64 to each distinct pointer value.
+// Wasm GC has no integer addresses, so reflect.Value.Pointer cannot distinguish
+// heap pointers; keys are compared with Go == (interface / unsafe.Pointer).
+var (
+	ptrIDMu sync.Mutex
+	ptrIDs  = map[any]uint64{}
+	ptrNext uint64 = 1
+)
+
+func pointerIdentity(p any) uint64 {
+	if p == nil {
+		return 0
+	}
+	ptrIDMu.Lock()
+	defer ptrIDMu.Unlock()
+	if id, ok := ptrIDs[p]; ok {
+		return id
+	}
+	id := ptrNext
+	ptrNext++
+	ptrIDs[p] = id
+	return id
 }
 
 func mix64(a, b uint64) uint64 {
@@ -282,8 +392,13 @@ func mix64(a, b uint64) uint64 {
 	return x
 }
 
-// Seeded FNV-1a 64-bit.
+// Seeded FNV-1a 64-bit. Empty input must leave seed unchanged so a flush that
+// empties the buffer (exact multiple of bufSize) matches a single Write of
+// the same bytes (upstream memhash also returns seed for len==0).
 func fnv1a(buf []byte, seed uint64) uint64 {
+	if len(buf) == 0 {
+		return seed
+	}
 	h := seed ^ 14695981039346656037
 	for _, c := range buf {
 		h ^= uint64(c)
@@ -293,6 +408,9 @@ func fnv1a(buf []byte, seed uint64) uint64 {
 }
 
 func fnv1aString(s string, seed uint64) uint64 {
+	if len(s) == 0 {
+		return seed
+	}
 	h := seed ^ 14695981039346656037
 	for i := 0; i < len(s); i++ {
 		h ^= uint64(s[i])
