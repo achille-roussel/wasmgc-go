@@ -49,8 +49,13 @@ println	2300
 # ~1193→1008 KiB (drops time + base64/base32/hex bodies; Error methods remain
 # for iface asserts). browser-app ~1256 KiB; node-cli ~1644 KiB.
 # Headroom ~2–3 KiB on fmt programs; ~25 KiB on json.
-m8_fmt_hello	64000
-m8_fmt_map	96000
-m8_fmt_float	178000
-m8_fmt_quote	88000
-json_roundtrip	1035000
+# Round 10: outline slice/string helpers; ReflectMakeSlice nocheck;
+# ReflectTypeAt/PointerTo array tables; fieldType shared walker;
+# freq type/global indices; strlit pool.
+# json ~1008→909 KiB; browser ~1231→1099 KiB; node ~1662→1492 KiB;
+# float ~176→167 KiB.
+m8_fmt_hello	60000
+m8_fmt_map	91500
+m8_fmt_float	170000
+m8_fmt_quote	83500
+json_roundtrip	930000

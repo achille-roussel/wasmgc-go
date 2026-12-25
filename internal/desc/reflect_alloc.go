@@ -804,8 +804,9 @@ func (g *gen) fillReflectMakeSlice() {
 	for i, a := range arms {
 		ids[i] = a.id
 	}
-	// Shared len/cap checks once; arms use Field "nocheck" so RuntimeOps does
-	// not repeat the same three tests in every case.
+	// Shared basic len/cap checks once (not maxMakeElems — zero-size elems may
+	// exceed 1<<28). Arms use Field "nocheck" so RuntimeOps skips the basic
+	// tests but still enforces the engine limit for non-zero-size elems.
 	sharedChecks := makeSliceBasicChecks(ln, cp)
 	dispatch := buildIDDispatch(idV, ids, func(id int32) ir.Stmt {
 		var sliceName string

@@ -723,8 +723,10 @@ func (rt *runtimeLower) expandMakeSlice(s *ir.Assign, in *ir.Instr, n *int) ([]i
 	// when cap exceeds the engine's array.new limit (V8 rejects around 2^27;
 	// keep maxZeroAllocElems at 2^26). Modest caps still allocate so &s[i] works.
 	//
-	// Field "nocheck": ReflectMakeSlice already emitted shared len/cap checks;
-	// skip the duplicated basic tests but keep the engine-limit max check.
+	// Field "nocheck": ReflectMakeSlice already emitted shared basic checks
+	// (len < 0 / cap < 0 / len > cap) once before the switch. Skip those here.
+	// Still enforce maxMakeElems for non-zero-size elems — zero-sized elems
+	// (e.g. struct{}) may use MaxInt and must not hit the engine limit.
 	const maxMakeElems = 1 << 28
 	const maxZeroAllocElems = 1 << 26
 	zeroSize := rt.isZeroSizeArrayElem(arrName)
@@ -764,6 +766,7 @@ func (rt *runtimeLower) expandMakeSlice(s *ir.Assign, in *ir.Instr, n *int) ([]i
 			Then: &ir.Seq{Stmts: rt.panicMakeSliceCap()},
 		})
 	} else if !zeroSize {
+		// Shared basic checks already ran; only the per-elem-size engine limit remains.
 		maxC := &ir.Const{Op: ir.OpI32Const, I64: maxMakeElems}
 		pre = append(pre, &ir.If{
 			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(lenV), maxC}},
@@ -1687,13 +1690,8 @@ func (rt *runtimeLower) expandSliceSlice(s *ir.Assign, in *ir.Instr, n *int) ([]
 	sl, lo, hi := args[0], args[1], args[2]
 	st := &ir.Ref{Named: sliceName}
 	newLen := &ir.Instr{Op: ir.OpI32Sub, Args: []ir.Expr{hi, lo}}
-	// Bounds: lo > hi → panicSliceB.
-	pre = append(pre, &ir.If{
-		Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{lo, hi}},
-		Then: &ir.Seq{Stmts: rt.panicSliceB()},
-	})
 
-	// Array → slice: base is a bare array ref; build a fresh header.
+	// Array → slice: base is a bare array ref; keep inline (rare vs slice→slice).
 	baseTy := lenCapArgType(rt.mod, in.Args[0])
 	if baseTy == nil {
 		baseTy = lenCapArgType(rt.mod, sl)
@@ -1702,6 +1700,11 @@ func (rt *runtimeLower) expandSliceSlice(s *ir.Assign, in *ir.Instr, n *int) ([]
 		if arrName == "" {
 			arrName = baseArr
 		}
+		// Bounds: lo > hi → panicSliceB.
+		pre = append(pre, &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{lo, hi}},
+			Then: &ir.Seq{Stmts: rt.panicSliceB()},
+		})
 		dataT := &ir.Temp{Name: rt.fresh("data"), Typ: &ir.Ref{Named: arrName}}
 		// Slice headers require non-null data; array fields are refnull.
 		nn := &ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{sl}}
@@ -1741,79 +1744,131 @@ func (rt *runtimeLower) expandSliceSlice(s *ir.Assign, in *ir.Instr, n *int) ([]
 		return pre, nil
 	}
 
-	// nil[:0] is nil in Go (cap 0); nil with hi/max > 0 panics. Slice headers
-	// use non-null data, so the nil slice is a null header ref — keep it null.
-	nullSlice := &ir.Instr{Op: ir.OpRefNull, Type: st}
-	// hi > 0 (or max > 0) on a nil slice → panic (high > cap).
-	nilBad := ir.Expr(hi)
-	if len(args) > 3 {
-		nilBad = &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
-			hi,
-			args[3],
-		}}
+	// Slice → slice: outline into $go.slice2.T / $go.slice3.T (Round 10).
+	three := len(args) > 3
+	helper := rt.ensureSliceSliceHelper(sliceName, arrName, three)
+	callArgs := []ir.Expr{sl, lo, hi}
+	if three {
+		callArgs = append(callArgs, args[3])
 	}
-	offV := rt.newVar("off", ir.TypeI32)
-	capV := rt.newVar("cap", ir.TypeI32)
-	// Nullable so the local is defaultable (only set on the non-null path).
-	dataV := rt.newVar("data", &ir.Ref{Null: true, Named: arrName})
-	resV := rt.newVar("sslice", &ir.Ref{Null: true, Named: sliceName})
-	pre = append(pre,
-		&ir.VarDef{Var: offV}, &ir.VarDef{Var: capV},
-		&ir.VarDef{Var: dataV}, &ir.VarDef{Var: resV},
-	)
-	newOff := &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{useV(offV), lo}}
+	pre = append(pre, &ir.Assign{
+		Lhs: s.Lhs,
+		Rhs: &ir.Instr{
+			Op:   ir.OpCall,
+			Func: helper,
+			Type: &ir.Ref{Null: true, Named: sliceName},
+			Args: callArgs,
+		},
+	})
+	return pre, nil
+}
+
+// sliceSliceHelperName returns $go.slice2.<T> or $go.slice3.<T> for a slice type.
+func sliceSliceHelperName(sliceName string, three bool) string {
+	suf := strings.TrimPrefix(sliceName, "$go.slice.")
+	if suf == sliceName {
+		suf = sanitize(sliceName)
+	}
+	if three {
+		return "$go.slice3." + suf
+	}
+	return "$go.slice2." + suf
+}
+
+// ensureSliceSliceHelper materializes a shared slice-subslice helper for
+// sliceName. Semantics match the former inline expandSliceSlice path:
+// nil[:0]/nil[:0:0] → nil; bounds panic via panicSliceB; new off = off+lo;
+// new cap = cap-lo (or max-lo).
+func (rt *runtimeLower) ensureSliceSliceHelper(sliceName, arrName string, three bool) string {
+	name := sliceSliceHelperName(sliceName, three)
+	if rt.mod.LookupFunc(name) != nil {
+		return name
+	}
+	rt.ensureSliceTypes(sliceName, arrName)
+	st := &ir.Ref{Named: sliceName}
+	stNull := &ir.Ref{Null: true, Named: sliceName}
+	s := &ir.Var{Name: "s", Typ: stNull}
+	lo := &ir.Var{Name: "lo", Typ: ir.TypeI32}
+	hi := &ir.Var{Name: "hi", Typ: ir.TypeI32}
+	params := []*ir.Var{s, lo, hi}
+	var max *ir.Var
+	if three {
+		max = &ir.Var{Name: "max", Typ: ir.TypeI32}
+		params = append(params, max)
+	}
+	offV := &ir.Var{Name: "off", Typ: ir.TypeI32}
+	capV := &ir.Var{Name: "cap", Typ: ir.TypeI32}
+	dataV := &ir.Var{Name: "data", Typ: &ir.Ref{Null: true, Named: arrName}}
+	resV := &ir.Var{Name: "res", Typ: stNull}
+	use := func(v *ir.Var) ir.Expr { return &ir.Name{Raw: v.Name, Var: v} }
+	nullSlice := &ir.Instr{Op: ir.OpRefNull, Type: st}
+	newLen := &ir.Instr{Op: ir.OpI32Sub, Args: []ir.Expr{use(hi), use(lo)}}
+	// nil[:0] / nil[:0:0] → nil; any non-zero lo/hi/max on a nil slice panics.
+	nilBad := &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{use(lo), use(hi)}}
+	if three {
+		nilBad = &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{nilBad, use(max)}}
+	}
 	var newCap ir.Expr
 	boundChecks := []ir.Stmt{
-		assignV(offV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "off", Args: []ir.Expr{sl}}),
-		assignV(capV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "cap", Args: []ir.Expr{sl}}),
-		assignV(dataV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "data", Args: []ir.Expr{sl}}),
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{use(lo), use(hi)}},
+			Then: &ir.Seq{Stmts: rt.panicSliceB()},
+		},
+		assignV(offV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "off", Args: []ir.Expr{use(s)}}),
+		assignV(capV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "cap", Args: []ir.Expr{use(s)}}),
+		assignV(dataV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "data", Args: []ir.Expr{use(s)}}),
 	}
-	if len(args) > 3 {
-		// s[lo:hi:max]: 0 <= lo <= hi <= max <= cap(s)
+	if three {
 		boundChecks = append(boundChecks,
 			&ir.If{
-				Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{args[3], useV(capV)}},
+				Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{use(max), use(capV)}},
 				Then: &ir.Seq{Stmts: rt.panicSliceB()},
 			},
 			&ir.If{
-				Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{hi, args[3]}},
+				Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{use(hi), use(max)}},
 				Then: &ir.Seq{Stmts: rt.panicSliceB()},
 			},
 		)
-		newCap = &ir.Instr{Op: ir.OpI32Sub, Args: []ir.Expr{args[3], lo}}
+		newCap = &ir.Instr{Op: ir.OpI32Sub, Args: []ir.Expr{use(max), use(lo)}}
 	} else {
-		// s[lo:hi]: 0 <= lo <= hi <= cap(s)
 		boundChecks = append(boundChecks, &ir.If{
-			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{hi, useV(capV)}},
+			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{use(hi), use(capV)}},
 			Then: &ir.Seq{Stmts: rt.panicSliceB()},
 		})
-		newCap = &ir.Instr{Op: ir.OpI32Sub, Args: []ir.Expr{useV(capV), lo}}
+		newCap = &ir.Instr{Op: ir.OpI32Sub, Args: []ir.Expr{use(capV), use(lo)}}
 	}
+	newOff := &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{use(offV), use(lo)}}
 	nonNullBody := append(boundChecks, assignV(resV, &ir.Instr{
 		Op:   ir.OpStructNew,
 		Type: st,
-		// data field is non-null in the header; value comes from a live slice.
 		Args: []ir.Expr{
-			&ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{useV(dataV)}},
+			&ir.Instr{Op: ir.OpRefAsNonNull, Args: []ir.Expr{use(dataV)}},
 			newOff, newLen, newCap,
 		},
 	}))
-	pre = append(pre, &ir.If{
-		Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{sl}},
-		Then: &ir.Seq{Stmts: []ir.Stmt{
-			&ir.If{
-				Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{nilBad, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
-				Then: &ir.Seq{Stmts: rt.panicSliceB()},
-			},
-			assignV(resV, nullSlice),
-		}},
-		Else: &ir.Seq{Stmts: nonNullBody},
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: offV}, &ir.VarDef{Var: capV},
+		&ir.VarDef{Var: dataV}, &ir.VarDef{Var: resV},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{use(s)}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.If{
+					Cond: &ir.Instr{Op: ir.OpI32Ne, Args: []ir.Expr{nilBad, &ir.Const{Op: ir.OpI32Const, I64: 0}}},
+					Then: &ir.Seq{Stmts: rt.panicSliceB()},
+				},
+				assignV(resV, nullSlice),
+			}},
+			Else: &ir.Seq{Stmts: nonNullBody},
+		},
+		&ir.Return{Results: []ir.Expr{use(resV)}},
+	}}
+	rt.mod.Funcs = append(rt.mod.Funcs, &ir.Func{
+		Name:    name,
+		Params:  params,
+		Results: []ir.Type{stNull},
+		Body:    body,
 	})
-	pre = append(pre, &ir.Assign{
-		Lhs: s.Lhs,
-		Rhs: useV(resV),
-	})
-	return pre, nil
+	return name
 }
 
 func (rt *runtimeLower) expandSliceGet(s *ir.Assign, in *ir.Instr, n *int) ([]ir.Stmt, error) {

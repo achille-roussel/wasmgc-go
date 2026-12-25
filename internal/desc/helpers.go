@@ -2368,8 +2368,11 @@ func buildIDDispatch(idV *ir.Var, ids []int32, thenFor func(id int32) ir.Stmt, f
 	return chain
 }
 
-// makeSliceBasicChecks emits shared len<0 / cap<len / cap<0 panics used by
-// ReflectMakeSlice before per-type dispatch.
+// makeSliceBasicChecks emits shared len/cap panics used by ReflectMakeSlice
+// once before per-type dispatch: len < 0, cap < 0, or len > cap.
+// Intentionally omits maxMakeElems (1<<28): zero-sized element slices may use
+// MaxInt (host Go allocates no backing store). Non-zero-size arms still enforce
+// the engine limit under Field "nocheck" in RuntimeOps OpMakeSlice.
 func makeSliceBasicChecks(ln, cp *ir.Var) []ir.Stmt {
 	lenBad := &ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
 		&ir.Name{Raw: ln.Name, Var: ln},
