@@ -365,6 +365,8 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	ir.DedupIdenticalFuncs(mod)
 	// Round 7: hottest defined funcs get the lowest Wasm indices (1-byte LEB).
 	ir.OrderFuncsByCallFrequency(mod)
+	// Round 10: hottest globals get lower indices; respect init global.get deps.
+	ir.OrderGlobalsByReferenceFrequency(mod)
 	return mod, nil
 }
 

@@ -72,7 +72,8 @@ func (g *gen) emitProgramTypes() error {
 	// chan ↔ waitq, …) is emitted as one Wasm rec group per SCC so field
 	// heap types resolve to forward indices.
 	deps := g.typeDepGraph()
-	sccs := g.orderedTypeSCCs(deps)
+	typeFreq := ir.CountNamedTypeRefs(g.m)
+	sccs := g.orderedTypeSCCs(deps, typeFreq)
 	for _, members := range sccs {
 		var pending []string
 		for _, m := range members {
@@ -207,7 +208,7 @@ func (g *gen) typeDepGraph() map[string][]string {
 //
 // All tie-breaks are lexicographic so Wasm type indices are independent of
 // InternType insertion order (map iteration / package lower order).
-func (g *gen) orderedTypeSCCs(deps map[string][]string) [][]string {
+func (g *gen) orderedTypeSCCs(deps map[string][]string, freq map[string]int) [][]string {
 	prefer := func(n string) bool {
 		return n == "$go.clos" || strings.HasPrefix(n, "$go.cell.")
 	}
@@ -228,8 +229,21 @@ func (g *gen) orderedTypeSCCs(deps map[string][]string) [][]string {
 		return names[i] < names[j]
 	})
 	sccs := tarjanSCC(names, deps)
+	sccFreq := func(i int) int {
+		sum := 0
+		for _, n := range sccs[i] {
+			sum += freq[n]
+		}
+		return sum
+	}
 	for i := range sccs {
-		sort.Strings(sccs[i])
+		sort.SliceStable(sccs[i], func(a, b int) bool {
+			ca, cb := freq[sccs[i][a]], freq[sccs[i][b]]
+			if ca != cb {
+				return ca > cb
+			}
+			return sccs[i][a] < sccs[i][b]
+		})
 	}
 	indexOf := map[string]int{}
 	for i, scc := range sccs {
@@ -283,7 +297,17 @@ func (g *gen) orderedTypeSCCs(deps map[string][]string) [][]string {
 			ready = append(ready, i)
 		}
 	}
-	sort.Slice(ready, func(a, b int) bool { return sccKey[ready[a]] < sccKey[ready[b]] })
+	sortReadySCCs := func(list []int) {
+		sort.Slice(list, func(a, b int) bool {
+			ia, ib := list[a], list[b]
+			fa, fb := sccFreq(ia), sccFreq(ib)
+			if fa != fb {
+				return fa > fb
+			}
+			return sccKey[ia] < sccKey[ib]
+		})
+	}
+	sortReadySCCs(ready)
 	var ordered [][]string
 	seenSCC := make([]bool, len(sccs))
 	for len(ready) > 0 {
@@ -303,7 +327,7 @@ func (g *gen) orderedTypeSCCs(deps map[string][]string) [][]string {
 		}
 		if len(newly) > 0 {
 			ready = append(ready, newly...)
-			sort.Slice(ready, func(a, b int) bool { return sccKey[ready[a]] < sccKey[ready[b]] })
+			sortReadySCCs(ready)
 		}
 	}
 	var rest []int
@@ -312,7 +336,7 @@ func (g *gen) orderedTypeSCCs(deps map[string][]string) [][]string {
 			rest = append(rest, i)
 		}
 	}
-	sort.Slice(rest, func(a, b int) bool { return sccKey[rest[a]] < sccKey[rest[b]] })
+	sortReadySCCs(rest)
 	for _, i := range rest {
 		ordered = append(ordered, sccs[i])
 	}
