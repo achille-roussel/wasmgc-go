@@ -2,6 +2,10 @@ package ir
 
 import "strings"
 
+// typeForKeySet maps a local or global name to the set of TypeFor concrete
+// keys that name may hold. Sets only grow, so fixed-point analysis terminates.
+type typeForKeySet map[string]map[string]bool
+
 // TypeForEscapedKeys returns type keys whose reflect.TypeFor[T]() token
 // (or a token global holding it) is used other than as a copy, equality
 // comparison, or read-only Type inspection. liveFn nil / scanAll scans
@@ -28,13 +32,13 @@ func TypeForEscapedKeys(m *Module, liveFn map[string]bool, scanAll bool) map[str
 		if g == nil || g.Init == nil {
 			continue
 		}
-		collectTypeForEscapesExpr(g.Init, globals, nil, escaped)
+		collectTypeForEscapesExpr(g.Init, globals, escaped)
 	}
 	return escaped
 }
 
-func typeForGlobalHolders(m *Module) map[string]string {
-	holders := map[string]string{}
+func typeForGlobalHolders(m *Module) typeForKeySet {
+	holders := typeForKeySet{}
 	if m == nil {
 		return holders
 	}
@@ -51,8 +55,7 @@ func typeForGlobalHolders(m *Module) map[string]string {
 				if !ok || in.Op != OpGlobalSet || in.Global == "" || len(in.Args) == 0 {
 					return
 				}
-				if key := typeForKeyHeld(in.Args[0], local, holders); key != "" && holders[in.Global] != key {
-					holders[in.Global] = key
+				if holders.addAll(in.Global, typeForKeysHeld(in.Args[0], local, holders)) {
 					changed = true
 				}
 			})
@@ -61,8 +64,7 @@ func typeForGlobalHolders(m *Module) map[string]string {
 			if g == nil || g.Init == nil {
 				continue
 			}
-			if key := typeForKeyHeld(g.Init, nil, holders); key != "" && holders[g.Name] != key {
-				holders[g.Name] = key
+			if holders.addAll(g.Name, typeForKeysHeld(g.Init, nil, holders)) {
 				changed = true
 			}
 		}
@@ -70,8 +72,8 @@ func typeForGlobalHolders(m *Module) map[string]string {
 	return holders
 }
 
-func typeForLocalHolders(r Region, globals map[string]string) map[string]string {
-	local := map[string]string{}
+func typeForLocalHolders(r Region, globals typeForKeySet) typeForKeySet {
+	local := typeForKeySet{}
 	if r == nil {
 		return local
 	}
@@ -83,24 +85,46 @@ func typeForLocalHolders(r Region, globals map[string]string) map[string]string 
 			if !ok || as.Rhs == nil {
 				return
 			}
-			key := typeForKeyHeld(as.Rhs, local, globals)
-			if key == "" {
+			keys := typeForKeysHeld(as.Rhs, local, globals)
+			if len(keys) == 0 {
 				return
 			}
 			for _, d := range as.Lhs {
 				n := destKey(d)
-				if n == "" || local[n] == key {
+				if n == "" {
 					continue
 				}
-				local[n] = key
-				changed = true
+				if local.addAll(n, keys) {
+					changed = true
+				}
 			}
 		})
 	}
 	return local
 }
 
-func collectTypeForEscapes(r Region, globals map[string]string, escaped map[string]bool) {
+// addAll unions keys into the set for name. Returns true if any new key was added.
+func (s typeForKeySet) addAll(name string, keys map[string]bool) bool {
+	if s == nil || name == "" || len(keys) == 0 {
+		return false
+	}
+	set := s[name]
+	if set == nil {
+		set = map[string]bool{}
+		s[name] = set
+	}
+	changed := false
+	for k := range keys {
+		if k == "" || set[k] {
+			continue
+		}
+		set[k] = true
+		changed = true
+	}
+	return changed
+}
+
+func collectTypeForEscapes(r Region, globals typeForKeySet, escaped map[string]bool) {
 	if r == nil || escaped == nil {
 		return
 	}
@@ -110,9 +134,8 @@ func collectTypeForEscapes(r Region, globals map[string]string, escaped map[stri
 		if e == nil {
 			return
 		}
-		if key := typeForKeyHeld(e, local, globals); key != "" && !use.safe {
-			escaped[key] = true
-			escaped[strings.TrimPrefix(key, "*")] = true
+		if !use.safe {
+			markEscapedTypeForHeld(escaped, typeForKeysHeld(e, local, globals))
 		}
 		in, ok := e.(*Instr)
 		if !ok {
@@ -182,14 +205,13 @@ func walkS(s Stmt, walkE func(Expr, typeForUse), walkR func(Region)) {
 	}
 }
 
-func collectTypeForEscapesExpr(e Expr, globals, local map[string]string, escaped map[string]bool) {
+func collectTypeForEscapesExpr(e Expr, globals typeForKeySet, escaped map[string]bool) {
 	if e == nil {
 		return
 	}
 	// Global initializers that merely store a TypeFor token are holders,
 	// not escapes. Nested allocating consumers still escape.
 	collectTypeForEscapes(&Seq{Stmts: []Stmt{&ExprStmt{X: e}}}, globals, escaped)
-	_ = local
 }
 
 type typeForUse struct{ safe bool }
@@ -299,38 +321,58 @@ func isReflectTypeInspectMethod(name string) bool {
 	return false
 }
 
-func typeForKeyHeld(e Expr, local, globals map[string]string) string {
+// typeForKeysHeld returns every TypeFor concrete key that e may evaluate to.
+// Multi-assignment locals/globals contribute the union of all keys seen.
+func typeForKeysHeld(e Expr, local, globals typeForKeySet) map[string]bool {
+	keys := map[string]bool{}
+	collectTypeForKeysHeld(e, local, globals, keys)
+	return keys
+}
+
+func collectTypeForKeysHeld(e Expr, local, globals typeForKeySet, out map[string]bool) {
+	if e == nil || out == nil {
+		return
+	}
 	if key := typeForCallKey(e); key != "" {
-		return key
+		out[key] = true
+		return
 	}
 	switch e := e.(type) {
 	case *Name:
-		if e.Raw != "" {
-			if k := local[e.Raw]; k != "" {
-				return k
-			}
-		}
+		unionHolderKeys(out, local, e.Raw)
 		if e.Var != nil {
-			if k := local[e.Var.Name]; k != "" {
-				return k
-			}
+			unionHolderKeys(out, local, e.Var.Name)
 		}
 		if e.Temp != nil {
-			if k := local[e.Temp.Name]; k != "" {
-				return k
-			}
+			unionHolderKeys(out, local, e.Temp.Name)
 		}
 	case *Instr:
 		if e.Op == OpGlobalGet && globals != nil {
-			if k := globals[e.Global]; k != "" {
-				return k
-			}
+			unionHolderKeys(out, globals, e.Global)
 		}
 		if (e.Op == OpRefCast || e.Op == OpRefAsNonNull) && len(e.Args) == 1 {
-			return typeForKeyHeld(e.Args[0], local, globals)
+			collectTypeForKeysHeld(e.Args[0], local, globals, out)
 		}
 	}
-	return ""
+}
+
+func unionHolderKeys(out map[string]bool, holders typeForKeySet, name string) {
+	if out == nil || holders == nil || name == "" {
+		return
+	}
+	for k := range holders[name] {
+		out[k] = true
+	}
+}
+
+func markEscapedTypeForHeld(escaped map[string]bool, keys map[string]bool) {
+	for key := range keys {
+		if key == "" {
+			continue
+		}
+		escaped[key] = true
+		escaped[strings.TrimPrefix(key, "*")] = true
+	}
 }
 
 func markEscapedTypeForKeys(inst map[string]bool, escaped map[string]bool) {

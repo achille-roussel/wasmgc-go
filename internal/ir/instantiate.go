@@ -806,7 +806,7 @@ func seedLiveGlobalTypes(m *Module, liveGl map[string]bool, scanAll bool, inst m
 	}
 }
 
-func seedTypeForEscapesFromGlobals(m *Module, liveGl map[string]bool, scanAll bool, inst map[string]bool, globals map[string]string) {
+func seedTypeForEscapesFromGlobals(m *Module, liveGl map[string]bool, scanAll bool, inst map[string]bool, globals typeForKeySet) {
 	if m == nil {
 		return
 	}
@@ -818,7 +818,7 @@ func seedTypeForEscapesFromGlobals(m *Module, liveGl map[string]bool, scanAll bo
 		if !scanAll && liveGl != nil && !liveGl[g.Name] {
 			continue
 		}
-		collectTypeForEscapesExpr(g.Init, globals, nil, escaped)
+		collectTypeForEscapesExpr(g.Init, globals, escaped)
 	}
 	markEscapedTypeForKeys(inst, escaped)
 }

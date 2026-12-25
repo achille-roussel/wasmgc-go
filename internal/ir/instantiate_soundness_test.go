@@ -150,3 +150,67 @@ func TestTypeForEscapedKeysReturnStructSlice(t *testing.T) {
 		t.Fatal("TypeFor equality compare must not count as escape")
 	}
 }
+
+// TestTypeForMultiKeyHoldersTerminate covers locals/globals that may hold
+// more than one TypeFor token. The holder maps must union keys monotonically
+// (no overwrite oscillation) and escaping a multi-key holder marks every key.
+func TestTypeForMultiKeyHoldersTerminate(t *testing.T) {
+	pick := &Func{Name: "main.pick", Body: &Seq{Stmts: []Stmt{
+		&Assign{Lhs: []Dest{{Name: "t"}}, Rhs: &Instr{Op: OpCall, Func: "reflect.TypeFor$int"}},
+		&If{
+			Cond: &Const{Op: OpI32Const, I64: 1},
+			Then: &Seq{Stmts: []Stmt{
+				&Assign{Lhs: []Dest{{Name: "t"}}, Rhs: &Instr{Op: OpCall, Func: "reflect.TypeFor$time.Time"}},
+			}},
+		},
+		&Return{Results: []Expr{&Name{Raw: "t"}}},
+	}}}
+	done := make(chan map[string]bool, 1)
+	go func() {
+		done <- TypeForEscapedKeys(&Module{Funcs: []*Func{pick}}, nil, true)
+	}()
+	select {
+	case got := <-done:
+		if !got["int"] || !got["time.Time"] {
+			t.Fatalf("multi-key local return must escape both keys, got %v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("typeForLocalHolders oscillated on multi-key local")
+	}
+
+	store := &Func{Name: "main.store", Body: &Seq{Stmts: []Stmt{
+		&ExprStmt{X: &Instr{
+			Op:     OpGlobalSet,
+			Global: "main.g",
+			Args:   []Expr{&Instr{Op: OpCall, Func: "reflect.TypeFor$int"}},
+		}},
+		&ExprStmt{X: &Instr{
+			Op:     OpGlobalSet,
+			Global: "main.g",
+			Args:   []Expr{&Instr{Op: OpCall, Func: "reflect.TypeFor$time.Time"}},
+		}},
+	}}}
+	use := &Func{Name: "main.use", Body: &Seq{Stmts: []Stmt{
+		&Return{Results: []Expr{&Instr{Op: OpGlobalGet, Global: "main.g"}}},
+	}}}
+	done = make(chan map[string]bool, 1)
+	go func() {
+		done <- TypeForEscapedKeys(&Module{
+			Globals: []*Global{{Name: "main.g"}},
+			Funcs:   []*Func{store, use},
+		}, nil, true)
+	}()
+	select {
+	case got := <-done:
+		if !got["int"] || !got["time.Time"] {
+			t.Fatalf("multi-key global escape must mark both keys, got %v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("typeForGlobalHolders oscillated on multi-key global")
+	}
+
+	holders := typeForLocalHolders(pick.Body, nil)
+	if !holders["t"]["int"] || !holders["t"]["time.Time"] {
+		t.Fatalf("local holder must keep both keys, got %v", holders["t"])
+	}
+}

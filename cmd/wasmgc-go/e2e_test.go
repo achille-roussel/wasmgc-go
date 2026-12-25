@@ -1444,6 +1444,13 @@ func TestR9TypeForSliceE2E(t *testing.T) {
 	runM8Host(t, "r9_typefor_slice")
 }
 
+func TestR9TypeForPickE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_typefor_pick")
+}
+
 // --- M9: encoding/json marshal/unmarshal (docs/design/06, 09) ---
 
 func TestM9JsonStructE2E(t *testing.T) {
