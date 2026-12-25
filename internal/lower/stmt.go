@@ -4255,9 +4255,13 @@ func (fl *funcLower) typeSwitchStmt(s *ast.TypeSwitchStmt) ([]ir.Stmt, error) {
 						Lhs: []ir.Dest{{Temp: vt, Name: vt.Name}, {Temp: ot, Name: ot.Name}},
 						Rhs: assert,
 					})
-					bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(v, fl.useTemp(vt)))
+					// assignLocalSync (not bare assignVar): case vars captured by
+					// a later func lit must mark plainDirty / update the cell so
+					// post-capture reads do not see the preamble zero (go/types
+					// typ() MapType later().describef(e.Key) saw e==nil).
+					bodySeq.Stmts = append(bodySeq.Stmts, fl.assignLocalSync(obj, v, fl.useTemp(vt))...)
 				} else {
-					bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(v, fl.useVar(ifaceV)))
+					bodySeq.Stmts = append(bodySeq.Stmts, fl.assignLocalSync(obj, v, fl.useVar(ifaceV))...)
 				}
 			}
 		}
