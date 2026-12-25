@@ -81,17 +81,56 @@ func isNoopCall(e Expr) bool {
 }
 
 // ScrubDeadGlobalStores deletes global.set to globals that are never read
-// (global.get), then deletes pure assignments that only fed those stores.
-// Call after reachability has marked read-globals, or use PruneDeadInits which
-// computes the read set itself.
+// outside package inits (or only by scrubbed dead init code), then deletes
+// pure assignments and fresh-local composite/map construction that only fed
+// those stores. Call after reachability has marked read-globals, or use
+// PruneDeadInits which computes the read set itself.
 //
 // Package inits eagerly build large const tables (strconv pow10Tab, math
-// gamma coeffs, …). After fmt type-case pruning those tables are often
-// write-only; scrubbing them is the main fmt-hello size win.
+// gamma coeffs, unicode RangeTables / Categories maps, …). After fmt
+// type-case pruning — or when a program only touches a few unicode tables —
+// those values are often write-only; scrubbing them is a major size win.
+//
+// Soundness: init-only global.gets that solely feed a dead global.set (e.g.
+// boxing unicode.Adlam into a dead Categories map) do not keep that global
+// live. Mutations of a dead fresh local (makemap + mapAssign, array.set /
+// struct.set of a composite lit) are dropped only when they cannot panic or
+// observe/mutate live state — see deadLocalMutation / deadAllocRHS.
 func ScrubDeadGlobalStores(m *Module) {
 	if m == nil {
 		return
 	}
+	// Iterate: each round rebuilds the read set from non-init code plus
+	// whatever global.gets remain in package inits after prior scrubbing.
+	// Round 1 drops dead map global.sets and their local mapAssign chains;
+	// round 2 then drops RangeTables that were only get'd as those map values.
+	// Cross-init readers keep their globals live from round 1 (their gets are
+	// still in the init body when the read set is collected).
+	for round := 0; round < 8; round++ {
+		read := map[string]bool{}
+		for _, f := range m.Funcs {
+			collectGlobalGets(f.Body, read)
+		}
+		for _, g := range m.Globals {
+			collectGlobalGetsExpr(g.Init, read)
+		}
+		changed := false
+		for _, f := range m.Funcs {
+			if f.Body == nil || !isPackageInit(f.Name) {
+				continue
+			}
+			before := countInitStmts(f.Body)
+			f.Body = scrubRegion(f.Body, read)
+			f.Locals = usedLocals(f)
+			if countInitStmts(f.Body) != before {
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	// Drop globals that are neither read nor still written outside scrubbed inits.
 	read := map[string]bool{}
 	for _, f := range m.Funcs {
 		collectGlobalGets(f.Body, read)
@@ -99,20 +138,6 @@ func ScrubDeadGlobalStores(m *Module) {
 	for _, g := range m.Globals {
 		collectGlobalGetsExpr(g.Init, read)
 	}
-	// Only scrub package init functions. Full-function dead-assign elimination
-	// is subtle around non-defaultable locals (Wasm definite-assignment); inits
-	// are flat store sequences where it is safe and where the size win lives.
-	for _, f := range m.Funcs {
-		if f.Body == nil {
-			continue
-		}
-		if !isPackageInit(f.Name) {
-			continue
-		}
-		f.Body = scrubRegion(f.Body, read)
-		f.Locals = usedLocals(f)
-	}
-	// Drop globals that are neither read nor still written outside scrubbed inits.
 	refs := map[string]bool{}
 	for k := range read {
 		refs[k] = true
@@ -127,6 +152,17 @@ func ScrubDeadGlobalStores(m *Module) {
 		}
 	}
 	m.Globals = gout
+}
+
+func countInitStmts(r Region) int {
+	if r == nil {
+		return 0
+	}
+	seq, ok := r.(*Seq)
+	if !ok {
+		return 1
+	}
+	return len(seq.Stmts)
 }
 
 // collectGlobalRefs marks globals mentioned by global.get or global.set.
@@ -355,6 +391,18 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 		seq.Stmts[i] = s
 	}
 
+	// Forward: hashable iface locals + locals that hold a fresh makemap /
+	// composite allocation that has not been aliased to another name.
+	hashable := map[string]bool{}
+	itabOf := map[string]bool{} // locals holding a hashable itab ref
+	freshMaps := map[string]bool{}
+	freshComposites := map[string]bool{}
+	for _, s := range seq.Stmts {
+		noteHashableAssign(s, hashable, itabOf)
+		noteFreshMapAssign(s, freshMaps)
+		noteFreshCompositeAssign(s, freshComposites)
+	}
+
 	live := map[string]bool{}
 	out := make([]Stmt, len(seq.Stmts))
 	n := 0
@@ -377,8 +425,17 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 			}
 			keep := false
 			if len(s.Lhs) == 0 {
-				// Side-effecting statement (call, store, …).
-				keep = true
+				// Side-effecting statement (call, store, …) — unless it only
+				// mutates a dead fresh makemap local (mapAssign / …).
+				// Nested regions (keepLocalAssigns) lack parent live-outs, so
+				// never treat mutations as dead there — dropping struct.set /
+				// array.set into a composite later stored in the parent left
+				// nil map fields (json E2E: assignment to entry in nil map).
+				if !keepLocalAssigns && deadLocalMutation(s.Rhs, live, hashable, freshMaps, freshComposites) {
+					keep = false
+				} else {
+					keep = true
+				}
 			} else if keepLocalAssigns {
 				// Nested branch: parent live-out not visible; keep local stores.
 				keep = true
@@ -389,8 +446,12 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 						break
 					}
 				}
-				if !keep && exprHasSideEffects(s.Rhs) {
-					keep = true
+				if !keep {
+					// Dead lhs: drop pure values and fresh allocations
+					// (makemap, struct/array.new*, …). Keep real side effects.
+					if exprHasSideEffects(s.Rhs) && !deadAllocRHS(s.Rhs) {
+						keep = true
+					}
 				}
 			}
 			if !keep {
@@ -402,6 +463,7 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 				}
 			}
 			markExprNames(s.Rhs, live)
+			collectGlobalGetsExpr(s.Rhs, read)
 			out[n] = s
 			n++
 		case *ExprStmt:
@@ -411,19 +473,26 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 			if in, ok := s.X.(*Instr); ok && in.Op == OpGlobalSet && !read[in.Global] {
 				continue
 			}
+			if !keepLocalAssigns && deadLocalMutation(s.X, live, hashable, freshMaps, freshComposites) {
+				continue
+			}
 			markExprNames(s.X, live)
+			collectGlobalGetsExpr(s.X, read)
 			out[n] = s
 			n++
 		case *Return:
 			for _, e := range s.Results {
 				markExprNames(e, live)
+				collectGlobalGetsExpr(e, read)
 			}
 			out[n] = s
 			n++
 		case *Br:
 			markExprNames(s.Cond, live)
+			collectGlobalGetsExpr(s.Cond, read)
 			for _, e := range s.Args {
 				markExprNames(e, live)
+				collectGlobalGetsExpr(e, read)
 			}
 			out[n] = s
 			n++
@@ -433,6 +502,7 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 		default:
 			// Nested region or unknown: keep and mark conservatively.
 			markStmtNames(s, live)
+			collectGlobalGetsStmt(s, read)
 			out[n] = s
 			n++
 		}
@@ -563,6 +633,321 @@ func exprHasSideEffects(e Expr) bool {
 		}
 	}
 	return false
+}
+
+// deadAllocRHS reports whether a side-effecting RHS is still safe to drop when
+// its result is stored into a dead local. runtime.makemap only seeds a fresh
+// map (and may bump fastrand); discarding an unread map is equivalent to never
+// allocating it — same as gc eliminating an unused composite map literal.
+func deadAllocRHS(e Expr) bool {
+	in, ok := e.(*Instr)
+	if !ok {
+		return false
+	}
+	if in.Op == OpCall && in.Func == "runtime.makemap" {
+		return true
+	}
+	return false
+}
+
+// deadLocalMutation reports whether e only mutates a freshly allocated map or
+// exclusive composite local that is not live after this point — i.e. the
+// composite-lit that only fed a scrubbed dead global.set. Locals that alias
+// live globals via global.get, or that have been copied to another name
+// (p := &x / p = x), are never considered fresh, so mutations that can reach
+// a still-live object through another name are preserved (issue23017).
+func deadLocalMutation(e Expr, live, hashable, freshMaps, freshComposites map[string]bool) bool {
+	in, ok := e.(*Instr)
+	if !ok {
+		return false
+	}
+	switch in.Op {
+	case OpCall:
+		if in.Func != "runtime.mapAssign" || len(in.Args) < 3 {
+			return false
+		}
+		if !isDeadFreshMap(in.Args[0], live, freshMaps) {
+			return false
+		}
+		// Key/val must be pure; key must be a statically hashable iface so we
+		// do not drop a would-be "hash of unhashable type" panic.
+		if !initConstructionPure(in.Args[1]) || !initConstructionPure(in.Args[2]) {
+			return false
+		}
+		return exprHashableKey(in.Args[1], hashable)
+	case OpArraySet:
+		if len(in.Args) < 3 || !isDeadFreshComposite(in.Args[0], live, freshComposites) {
+			return false
+		}
+		// Const index only — composite-lit fills; avoids dropping OOB panics.
+		if !exprIsI32Const(in.Args[1]) {
+			return false
+		}
+		return initConstructionPure(in.Args[2])
+	case OpStructSet:
+		if len(in.Args) < 2 || !isDeadFreshComposite(in.Args[0], live, freshComposites) {
+			return false
+		}
+		return initConstructionPure(in.Args[1])
+	}
+	return false
+}
+
+func isDeadFreshMap(e Expr, live, freshMaps map[string]bool) bool {
+	n, ok := e.(*Name)
+	if !ok {
+		return false
+	}
+	name := nameKey(n)
+	return name != "" && !live[name] && freshMaps[name]
+}
+
+func noteFreshMapAssign(s Stmt, freshMaps map[string]bool) {
+	a, ok := s.(*Assign)
+	if !ok || len(a.Lhs) != 1 {
+		return
+	}
+	name := destKey(a.Lhs[0])
+	if name == "" {
+		return
+	}
+	in, ok := a.Rhs.(*Instr)
+	if ok && in.Op == OpCall && in.Func == "runtime.makemap" {
+		freshMaps[name] = true
+		return
+	}
+	// Copy aliases the map — neither name is an exclusive owner for DCE.
+	if n, ok := a.Rhs.(*Name); ok {
+		src := nameKey(n)
+		if src != "" {
+			delete(freshMaps, src)
+		}
+		delete(freshMaps, name)
+		return
+	}
+	delete(freshMaps, name)
+}
+
+func isDeadFreshComposite(e Expr, live, freshComposites map[string]bool) bool {
+	n, ok := e.(*Name)
+	if !ok {
+		return false
+	}
+	name := nameKey(n)
+	return name != "" && !live[name] && freshComposites[name]
+}
+
+// noteFreshCompositeAssign tracks locals that hold an exclusive fresh
+// struct/array allocation (struct.new* / array.new*). A copy to another name
+// aliases the object, so both names lose freshness — required so that
+// struct.set into an unread temp that aliases a live local is not dropped.
+func noteFreshCompositeAssign(s Stmt, fresh map[string]bool) {
+	a, ok := s.(*Assign)
+	if !ok || len(a.Lhs) != 1 {
+		return
+	}
+	name := destKey(a.Lhs[0])
+	if name == "" {
+		return
+	}
+	if isFreshCompositeAlloc(a.Rhs) {
+		fresh[name] = true
+		return
+	}
+	if n, ok := a.Rhs.(*Name); ok {
+		src := nameKey(n)
+		if src != "" {
+			delete(fresh, src)
+		}
+		delete(fresh, name)
+		return
+	}
+	delete(fresh, name)
+}
+
+func isFreshCompositeAlloc(e Expr) bool {
+	in, ok := e.(*Instr)
+	if !ok {
+		return false
+	}
+	switch in.Op {
+	case OpStructNew, OpStructNewDefault,
+		OpArrayNew, OpArrayNewDefault, OpArrayNewFixed, OpArrayNewData:
+		return true
+	}
+	return false
+}
+
+// noteHashableAssign updates hashable/itabOf for one statement in a forward scan.
+func noteHashableAssign(s Stmt, hashable, itabOf map[string]bool) {
+	a, ok := s.(*Assign)
+	if !ok || len(a.Lhs) != 1 {
+		return
+	}
+	name := destKey(a.Lhs[0])
+	if name == "" {
+		return
+	}
+	if n, ok := a.Rhs.(*Name); ok {
+		src := nameKey(n)
+		if src != "" && itabOf[src] {
+			itabOf[name] = true
+		}
+		if src != "" && hashable[src] {
+			hashable[name] = true
+		}
+		return
+	}
+	if exprHashableItab(a.Rhs, itabOf) {
+		itabOf[name] = true
+	}
+	if exprHashableKey(a.Rhs, hashable) || ifaceNewWithHashableItab(a.Rhs, itabOf) {
+		hashable[name] = true
+	}
+}
+
+func ifaceNewWithHashableItab(e Expr, itabOf map[string]bool) bool {
+	in, ok := e.(*Instr)
+	if !ok || in.Op != OpStructNew || len(in.Args) < 1 {
+		return false
+	}
+	r, ok := in.Type.(*Ref)
+	if !ok || !strings.Contains(r.Named, "iface") {
+		return false
+	}
+	return exprHashableItab(in.Args[0], itabOf)
+}
+
+func isDeadLocalName(e Expr, live map[string]bool) bool {
+	n, ok := e.(*Name)
+	if !ok {
+		return false
+	}
+	name := nameKey(n)
+	return name != "" && !live[name]
+}
+
+func exprIsI32Const(e Expr) bool {
+	c, ok := e.(*Const)
+	return ok && c.Op == OpI32Const
+}
+
+// initConstructionPure reports expressions safe to drop with a dead sink:
+// no calls, traps, or live-state writes. global.get is allowed (read-only);
+// the scrub pass separately decides whether that global stays live.
+func initConstructionPure(e Expr) bool {
+	if e == nil {
+		return true
+	}
+	switch e := e.(type) {
+	case *Const, *Name:
+		return true
+	case *Instr:
+		switch e.Op {
+		case OpCall, OpCallRef, OpThrow, OpThrowRef,
+			OpStructSet, OpArraySet, OpArrayCopy, OpArrayFill,
+			OpGlobalSet, OpMemoryGrow, OpMemoryCopy, OpMemoryFill,
+			OpPanic, OpDefer, OpGo,
+			OpI32DivS, OpI32DivU, OpI32RemS, OpI32RemU,
+			OpI64DivS, OpI64DivU, OpI64RemS, OpI64RemU,
+			OpArrayGet, OpArrayGetU, OpArrayGetS,
+			OpStructGet, OpStructGetU, OpStructGetS:
+			return false
+		case OpGlobalGet, OpRefNull, OpRefFunc, OpRefCast, OpRefAsNonNull,
+			OpRefIsNull, OpRefEq,
+			OpStructNew, OpStructNewDefault,
+			OpArrayNew, OpArrayNewDefault, OpArrayNewFixed, OpArrayNewData,
+			OpStringLit,
+			OpI32Const, OpI64Const, OpF32Const, OpF64Const,
+			OpI32Add, OpI32Sub, OpI32Mul, OpI32And, OpI32Or, OpI32Xor,
+			OpI32Shl, OpI32ShrS, OpI32ShrU, OpI32Rotl, OpI32Rotr,
+			OpI32Eqz, OpI32Eq, OpI32Ne, OpI32LtS, OpI32LtU, OpI32GtS, OpI32GtU,
+			OpI32LeS, OpI32LeU, OpI32GeS, OpI32GeU,
+			OpI64Add, OpI64Sub, OpI64Mul, OpI64And, OpI64Or, OpI64Xor,
+			OpI64Shl, OpI64ShrS, OpI64ShrU,
+			OpI64Eqz, OpI64Eq, OpI64Ne,
+			OpI32WrapI64, OpI64ExtendI32S, OpI64ExtendI32U,
+			OpF32Add, OpF32Sub, OpF32Mul, OpF64Add, OpF64Sub, OpF64Mul:
+			// ok
+		default:
+			// Unknown / potentially trapping — keep.
+			return false
+		}
+		for _, a := range e.Args {
+			if !initConstructionPure(a) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func exprHashableKey(e Expr, hashableLocals map[string]bool) bool {
+	switch e := e.(type) {
+	case *Name:
+		if hashableLocals == nil {
+			return false
+		}
+		name := nameKey(e)
+		return name != "" && hashableLocals[name]
+	case *Instr:
+		// struct.new $go.iface itab, data — itab often global.get of $go.itab.*
+		if e.Op == OpStructNew && len(e.Args) >= 1 {
+			if r, ok := e.Type.(*Ref); ok && strings.Contains(r.Named, "iface") {
+				return exprHashableItab(e.Args[0], hashableLocals)
+			}
+		}
+		if e.Op == OpRefCast {
+			for _, a := range e.Args {
+				if exprHashableKey(a, hashableLocals) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func exprHashableItab(e Expr, hashableLocals map[string]bool) bool {
+	switch e := e.(type) {
+	case *Name:
+		if hashableLocals == nil {
+			return false
+		}
+		name := nameKey(e)
+		return name != "" && hashableLocals[name]
+	case *Instr:
+		if e.Op == OpGlobalGet {
+			return itabGlobalHashable(e.Global)
+		}
+		if e.Op == OpRefCast && len(e.Args) == 1 {
+			return exprHashableItab(e.Args[0], hashableLocals)
+		}
+	}
+	return false
+}
+
+// itabGlobalHashable reports whether an itab global name denotes a dynamic
+// type that mapKeyHash always accepts without panicking.
+func itabGlobalHashable(g string) bool {
+	const mark = ".@."
+	i := strings.LastIndex(g, mark)
+	if i < 0 || !strings.Contains(g, "itab") {
+		return false
+	}
+	typ := g[i+len(mark):]
+	switch typ {
+	case "string", "bool",
+		"int", "int8", "int16", "int32", "int64",
+		"uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+		"float32", "float64", "complex64", "complex128",
+		"byte", "rune":
+		return true
+	}
+	// Pointers (including *T) are always comparable / hashable.
+	return strings.HasPrefix(typ, "*")
 }
 
 func usedLocals(f *Func) []*Var {

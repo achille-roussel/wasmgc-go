@@ -624,23 +624,28 @@ func (g *gen) fillReflectNew() {
 		if z == nil {
 			continue
 		}
+		// Slice/map/pointer/interface zeros are null — same as the default
+		// fallback. Emitting hundreds of id→null arms is pure bloat.
+		if isRefNullExpr(z) {
+			continue
+		}
 		arms = append(arms, arm{id: tr.id, zero: z})
 	}
 
-	var chain ir.Stmt = &ir.Return{Results: []ir.Expr{nullA}}
-	for i := len(arms) - 1; i >= 0; i-- {
-		a := arms[i]
-		chain = &ir.If{
-			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
-				&ir.Name{Raw: "id", Var: idV},
-				&ir.Const{Op: ir.OpI32Const, I64: int64(a.id)},
-			}},
-			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
-				&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{a.zero}},
-			}}}},
-			Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
-		}
+	ids := make([]int32, len(arms))
+	for i, a := range arms {
+		ids[i] = a.id
 	}
+	dispatch := buildIDDispatch(idV, ids, func(id int32) ir.Stmt {
+		for _, a := range arms {
+			if a.id == id {
+				return &ir.Return{Results: []ir.Expr{
+					&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{a.zero}},
+				}}
+			}
+		}
+		return &ir.Return{Results: []ir.Expr{nullA}}
+	}, &ir.Return{Results: []ir.Expr{nullA}})
 
 	body := &ir.Seq{Stmts: []ir.Stmt{
 		&ir.VarDef{Var: idV},
@@ -652,12 +657,17 @@ func (g *gen) fillReflectNew() {
 					Op: ir.OpStructGet, Type: &ir.Ref{Named: "$go.type"}, Field: "id",
 					Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}},
 				}},
-				chain,
+				dispatch,
 			}},
 		},
 		&ir.Unreachable{},
 	}}
 	g.replaceBody(name, []*ir.Var{t}, []ir.Type{anyT}, body)
+}
+
+func isRefNullExpr(e ir.Expr) bool {
+	in, ok := e.(*ir.Instr)
+	return ok && in.Op == ir.OpRefNull
 }
 
 // fillReflectBytesFromArray builds runtime.ReflectBytesFromArray(data, n):
@@ -790,42 +800,50 @@ func (g *gen) fillReflectMakeSlice() {
 		arms = append(arms, arm{id: tr.id, sliceName: sliceName})
 	}
 
-	var chain ir.Stmt = &ir.Return{Results: []ir.Expr{nullA}}
-	for i := len(arms) - 1; i >= 0; i-- {
-		a := arms[i]
-		sty := &ir.Ref{Named: a.sliceName}
+	ids := make([]int32, len(arms))
+	for i, a := range arms {
+		ids[i] = a.id
+	}
+	// Shared len/cap checks once; arms use Field "nocheck" so RuntimeOps does
+	// not repeat the same three tests in every case.
+	sharedChecks := makeSliceBasicChecks(ln, cp)
+	dispatch := buildIDDispatch(idV, ids, func(id int32) ir.Stmt {
+		var sliceName string
+		for _, a := range arms {
+			if a.id == id {
+				sliceName = a.sliceName
+				break
+			}
+		}
+		sty := &ir.Ref{Named: sliceName}
 		mk := &ir.Instr{
-			Op:   ir.OpMakeSlice,
-			Type: sty,
+			Op:    ir.OpMakeSlice,
+			Type:  sty,
+			Field: "nocheck",
 			Args: []ir.Expr{
 				&ir.Name{Raw: "len", Var: ln},
 				&ir.Name{Raw: "cap", Var: cp},
 			},
 		}
-		chain = &ir.If{
-			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
-				&ir.Name{Raw: "id", Var: idV},
-				&ir.Const{Op: ir.OpI32Const, I64: int64(a.id)},
-			}},
-			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
-				&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{mk}},
-			}}}},
-			Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
-		}
-	}
+		return &ir.Return{Results: []ir.Expr{
+			&ir.Instr{Op: ir.OpRefCast, Type: anyT, Args: []ir.Expr{mk}},
+		}}
+	}, &ir.Return{Results: []ir.Expr{nullA}})
 
+	elseBody := append([]ir.Stmt{}, sharedChecks...)
+	elseBody = append(elseBody,
+		&ir.Assign{Lhs: []ir.Dest{{Name: "id", Var: idV}}, Rhs: &ir.Instr{
+			Op: ir.OpStructGet, Type: &ir.Ref{Named: "$go.type"}, Field: "id",
+			Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}},
+		}},
+		dispatch,
+	)
 	body := &ir.Seq{Stmts: []ir.Stmt{
 		&ir.VarDef{Var: idV},
 		&ir.If{
 			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}}},
 			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{nullA}}}},
-			Else: &ir.Seq{Stmts: []ir.Stmt{
-				&ir.Assign{Lhs: []ir.Dest{{Name: "id", Var: idV}}, Rhs: &ir.Instr{
-					Op: ir.OpStructGet, Type: &ir.Ref{Named: "$go.type"}, Field: "id",
-					Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}},
-				}},
-				chain,
-			}},
+			Else: &ir.Seq{Stmts: elseBody},
 		},
 		&ir.Unreachable{},
 	}}

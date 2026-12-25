@@ -724,42 +724,58 @@ func (rt *runtimeLower) expandMakeSlice(s *ir.Assign, in *ir.Instr, n *int) ([]i
 	// backing store. Allow oversized len/cap and use a shared empty array only
 	// when cap exceeds the engine's array.new limit (V8 rejects around 2^27;
 	// keep maxZeroAllocElems at 2^26). Modest caps still allocate so &s[i] works.
+	//
+	// Field "nocheck": ReflectMakeSlice already emitted shared len/cap checks;
+	// skip the duplicated basic tests but keep the engine-limit max check.
 	const maxMakeElems = 1 << 28
 	const maxZeroAllocElems = 1 << 26
 	zeroSize := rt.isZeroSizeArrayElem(arrName)
+	skipBasic := in.Field == "nocheck"
 	lenV := rt.newVar("mlen", ir.TypeI32)
 	capV := rt.newVar("mcap", ir.TypeI32)
 	pre = append(pre, &ir.VarDef{Var: lenV}, &ir.VarDef{Var: capV})
 	pre = append(pre, assignV(lenV, lenEx), assignV(capV, capEx))
-	// len < 0 → makeslice: len out of range; also too-large when elems have size
-	lenBad := &ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{useV(lenV), &ir.Const{Op: ir.OpI32Const, I64: 0}}}
-	if !zeroSize {
-		maxC := &ir.Const{Op: ir.OpI32Const, I64: maxMakeElems}
-		lenBad = &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
-			lenBad,
-			&ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(lenV), maxC}},
+	if !skipBasic {
+		// len < 0 → makeslice: len out of range; also too-large when elems have size
+		lenBad := &ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{useV(lenV), &ir.Const{Op: ir.OpI32Const, I64: 0}}}
+		if !zeroSize {
+			maxC := &ir.Const{Op: ir.OpI32Const, I64: maxMakeElems}
+			lenBad = &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
+				lenBad,
+				&ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(lenV), maxC}},
+			}}
+		}
+		pre = append(pre, &ir.If{
+			Cond: lenBad,
+			Then: &ir.Seq{Stmts: rt.panicMakeSliceLen()},
+		})
+		// cap < len || cap < 0 [|| uint(cap) > max] → makeslice: cap out of range
+		capBad := &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{useV(capV), useV(lenV)}},
+			&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{useV(capV), &ir.Const{Op: ir.OpI32Const, I64: 0}}},
 		}}
-	}
-	pre = append(pre, &ir.If{
-		Cond: lenBad,
-		Then: &ir.Seq{Stmts: rt.panicMakeSliceLen()},
-	})
-	// cap < len || cap < 0 [|| uint(cap) > max] → makeslice: cap out of range
-	capBad := &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
-		&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{useV(capV), useV(lenV)}},
-		&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{useV(capV), &ir.Const{Op: ir.OpI32Const, I64: 0}}},
-	}}
-	if !zeroSize {
+		if !zeroSize {
+			maxC := &ir.Const{Op: ir.OpI32Const, I64: maxMakeElems}
+			capBad = &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
+				capBad,
+				&ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(capV), maxC}},
+			}}
+		}
+		pre = append(pre, &ir.If{
+			Cond: capBad,
+			Then: &ir.Seq{Stmts: rt.panicMakeSliceCap()},
+		})
+	} else if !zeroSize {
 		maxC := &ir.Const{Op: ir.OpI32Const, I64: maxMakeElems}
-		capBad = &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
-			capBad,
-			&ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(capV), maxC}},
-		}}
+		pre = append(pre, &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(lenV), maxC}},
+			Then: &ir.Seq{Stmts: rt.panicMakeSliceLen()},
+		})
+		pre = append(pre, &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(capV), maxC}},
+			Then: &ir.Seq{Stmts: rt.panicMakeSliceCap()},
+		})
 	}
-	pre = append(pre, &ir.If{
-		Cond: capBad,
-		Then: &ir.Seq{Stmts: rt.panicMakeSliceCap()},
-	})
 
 	dataT := &ir.Temp{Name: rt.fresh("data"), Typ: &ir.Ref{Named: arrName}}
 	var alloc ir.Expr

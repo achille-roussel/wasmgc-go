@@ -353,6 +353,9 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	// Collapse identical passive data payloads (digit alphabets, "<nil>",
 	// kind-name blobs) onto one segment after unused-data scrub.
 	ir.InternDuplicateData(mod)
+	// Round 8: merge identical Wasm-level helpers / monomorphized clones
+	// (same sig + body) before frequency ordering so call sites share one index.
+	ir.DedupIdenticalFuncs(mod)
 	// Round 7: hottest defined funcs get the lowest Wasm indices (1-byte LEB).
 	ir.OrderFuncsByCallFrequency(mod)
 	return mod, nil
