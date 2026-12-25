@@ -154,6 +154,55 @@ func TestCLIBadTarget(t *testing.T) {
 	}
 }
 
+func TestCLIBadOpt(t *testing.T) {
+	_, stderr, code := runCLI(t, "build", "-opt=full", ".")
+	if code != 2 {
+		t.Fatalf("exit %d, want 2; stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stderr, `unknown -opt "full"`) {
+		t.Fatalf("stderr=%q", stderr)
+	}
+}
+
+func TestCLIOptMissingBinary(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"main.go", "go.mod"} {
+		data, err := os.ReadFile(filepath.Join("testdata", "empty_main", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	missing := filepath.Join(t.TempDir(), "no-wasm-opt")
+	cmd := exec.Command(cliExe(t), "build", "-opt=z", "-wasm-opt="+missing, "-skip-stdlib", "-o", "out.wasm", ".")
+	cmd.Dir = dir
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	ee, ok := err.(*exec.ExitError)
+	if !ok || ee.ExitCode() != 1 {
+		t.Fatalf("exit=%v err=%v stderr=%q", err, ee, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "wasm-opt") {
+		t.Fatalf("stderr=%q", errBuf.String())
+	}
+}
+
+func TestCLIHelpBuildOpt(t *testing.T) {
+	stdout, stderr, code := runCLI(t, "help", "build")
+	if code != 0 {
+		t.Fatalf("exit %d stderr=%q", code, stderr)
+	}
+	combined := stdout + stderr
+	for _, want := range []string{"-opt", "none|auto|s|z", "wasm-opt", "~35%"} {
+		if !strings.Contains(combined, want) {
+			t.Fatalf("help build missing %q\n%s", want, combined)
+		}
+	}
+}
+
 func TestCLIMissingPackagePath(t *testing.T) {
 	_, stderr, code := runCLI(t, "build", "/no/such/wasmgc/package")
 	if code != 1 {

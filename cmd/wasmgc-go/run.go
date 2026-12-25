@@ -29,10 +29,17 @@ func cmdRun(args []string) int {
 	vetFail := fs.Bool("vet-fail", false, "treat int64→int conversion warnings as errors")
 	goroot := fs.String("goroot", "", "override materialized GOROOT")
 	skipStd := fs.Bool("skip-stdlib", false, "do not materialize GOROOT")
+	optFlag := fs.String("opt", "none", "wasm-opt post-pass: none|auto|s|z (default none)")
+	wasmOptBin := fs.String("wasm-opt", "", "path to wasm-opt (default: WASM_OPT or PATH)")
 	if code := parseFlags(fs, flagArgs); code >= 0 {
 		return code
 	}
 
+	optLevel, err := parseOptFlag(*optFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
 	if err := ensureNodeJSPI(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -54,6 +61,12 @@ func cmdRun(args []string) int {
 	}
 	printWarnings(res.Warnings)
 
+	wasmBytes, err := applyWasmOpt(res.Wasm, optLevel, *wasmOptBin, true)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
 	dir, err := os.MkdirTemp("", "wasmgc-run-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "wasmgc-go run: temp dir: %v\n", err)
@@ -61,7 +74,7 @@ func cmdRun(args []string) int {
 	}
 	defer os.RemoveAll(dir)
 	wasmPath := filepath.Join(dir, "prog.wasm")
-	if err := os.WriteFile(wasmPath, res.Wasm, 0o644); err != nil {
+	if err := os.WriteFile(wasmPath, wasmBytes, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "wasmgc-go run: write wasm: %v\n", err)
 		return 1
 	}

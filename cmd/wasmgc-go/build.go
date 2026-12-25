@@ -19,11 +19,18 @@ func cmdBuild(args []string) int {
 	vetFail := fs.Bool("vet-fail", false, "treat int64→int conversion warnings as errors")
 	goroot := fs.String("goroot", "", "override materialized GOROOT")
 	skipStd := fs.Bool("skip-stdlib", false, "do not materialize GOROOT (programs with no std imports)")
+	optFlag := fs.String("opt", "none", "wasm-opt post-pass: none|auto|s|z (default none)")
+	wasmOptBin := fs.String("wasm-opt", "", "path to wasm-opt (default: WASM_OPT or PATH)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
 
 	if err := validateTarget(*target); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	optLevel, err := parseOptFlag(*optFlag)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
@@ -44,6 +51,12 @@ func cmdBuild(args []string) int {
 	}
 	printWarnings(res.Warnings)
 
+	wasmBytes, err := applyWasmOpt(res.Wasm, optLevel, *wasmOptBin, *names)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
 	outPath := *out
 	if outPath == "" {
 		outPath = defaultOutName(pkg, res)
@@ -54,13 +67,13 @@ func cmdBuild(args []string) int {
 			return 1
 		}
 	}
-	if err := os.WriteFile(outPath, res.Wasm, 0o644); err != nil {
+	if err := os.WriteFile(outPath, wasmBytes, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "wasmgc-go build: write %s: %v\n", outPath, err)
 		return 1
 	}
 	fmt.Println(outPath)
 	if *size {
-		printSectionSizes(res.Wasm)
+		printSectionSizes(wasmBytes)
 	}
 
 	jsPath := outPath + ".js"

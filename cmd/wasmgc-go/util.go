@@ -12,6 +12,7 @@ import (
 	"github.com/achille-roussel/wasmgc-go/internal/check"
 	"github.com/achille-roussel/wasmgc-go/internal/jsglue"
 	"github.com/achille-roussel/wasmgc-go/internal/stdlib"
+	"github.com/achille-roussel/wasmgc-go/internal/wasmopt"
 	"github.com/achille-roussel/wasmgc-go/testdata/gotest"
 )
 
@@ -89,6 +90,29 @@ func validateTarget(target string) error {
 	default:
 		return fmt.Errorf("wasmgc-go: unknown -target %q (want node or browser)\nRun 'wasmgc-go help build' for usage.", target)
 	}
+}
+
+// parseOptFlag validates -opt and returns the level, or an error for exit 2.
+func parseOptFlag(s string) (wasmopt.Level, error) {
+	level, err := wasmopt.ParseLevel(s)
+	if err != nil {
+		return "", fmt.Errorf("wasmgc-go: %v\nRun 'wasmgc-go help build' for usage.", err)
+	}
+	return level, nil
+}
+
+// applyWasmOpt runs the optional Binaryen post-pass. Returns the (possibly
+// unchanged) bytes, or an error suitable for printing to stderr.
+func applyWasmOpt(bin []byte, level wasmopt.Level, binPath string, keepDebug bool) ([]byte, error) {
+	out, err := wasmopt.Optimize(bin, wasmopt.Options{
+		Level:     level,
+		BinPath:   binPath,
+		KeepDebug: keepDebug,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("wasmgc-go: %v", err)
+	}
+	return out, nil
 }
 
 func formatCompileError(cmd string, err error) string {

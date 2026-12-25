@@ -1,0 +1,219 @@
+package wasmopt_test
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/achille-roussel/wasmgc-go/internal/wasm"
+	"github.com/achille-roussel/wasmgc-go/internal/wasmopt"
+)
+
+func TestParseLevel(t *testing.T) {
+	cases := []struct {
+		in   string
+		want wasmopt.Level
+		err  bool
+	}{
+		{"none", wasmopt.None, false},
+		{"", wasmopt.None, false},
+		{"auto", wasmopt.Auto, false},
+		{"s", wasmopt.S, false},
+		{"z", wasmopt.Z, false},
+		{"Z", wasmopt.Z, false},
+		{"Oz", wasmopt.None, true},
+		{"2", wasmopt.None, true},
+		{"full", wasmopt.None, true},
+	}
+	for _, tc := range cases {
+		got, err := wasmopt.ParseLevel(tc.in)
+		if tc.err {
+			if err == nil {
+				t.Fatalf("ParseLevel(%q): want error", tc.in)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ParseLevel(%q): %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParseLevel(%q)=%q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestOptimizeNonePassthrough(t *testing.T) {
+	in := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
+	out, err := wasmopt.Optimize(in, wasmopt.Options{Level: wasmopt.None})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(in, out) {
+		t.Fatal("none should return input unchanged")
+	}
+}
+
+func TestOptimizeAutoMissingBinary(t *testing.T) {
+	in := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
+	t.Setenv("WASM_OPT", "")
+	out, err := wasmopt.Optimize(in, wasmopt.Options{
+		Level:   wasmopt.Auto,
+		BinPath: filepath.Join(t.TempDir(), "no-such-wasm-opt"),
+	})
+	if err != nil {
+		t.Fatalf("auto should skip cleanly: %v", err)
+	}
+	if !bytes.Equal(in, out) {
+		t.Fatal("auto missing binary should return input")
+	}
+}
+
+func TestOptimizeRequiredMissingBinary(t *testing.T) {
+	in := []byte{0x00, 0x61, 0x73, 0x6d}
+	for _, level := range []wasmopt.Level{wasmopt.Z, wasmopt.S} {
+		_, err := wasmopt.Optimize(in, wasmopt.Options{
+			Level:   level,
+			BinPath: filepath.Join(t.TempDir(), "missing"),
+		})
+		if err == nil {
+			t.Fatalf("%s: want error when binary missing", level)
+		}
+		if !strings.Contains(err.Error(), "wasm-opt") {
+			t.Fatalf("%s: %v", level, err)
+		}
+		if !strings.Contains(err.Error(), "Binaryen") && !strings.Contains(err.Error(), "-opt=none") {
+			t.Fatalf("%s: want install hint, got %v", level, err)
+		}
+	}
+}
+
+func TestArgsForTestFeatureFlags(t *testing.T) {
+	args := wasmopt.ArgsForTest("in.wasm", "out.wasm", wasmopt.Options{Level: wasmopt.Z})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--enable-gc",
+		"--enable-exception-handling",
+		"--enable-reference-types",
+		"--enable-multivalue",
+		"--enable-bulk-memory",
+		"--enable-sign-ext",
+		"--enable-nontrapping-float-to-int",
+		"-Oz",
+		"in.wasm",
+		"-o",
+		"out.wasm",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("args missing %q: %v", want, args)
+		}
+	}
+	if strings.Contains(joined, "--debuginfo") {
+		t.Fatalf("debuginfo should be off by default: %v", args)
+	}
+
+	args = wasmopt.ArgsForTest("in.wasm", "out.wasm", wasmopt.Options{Level: wasmopt.S, KeepDebug: true})
+	joined = strings.Join(args, " ")
+	if !strings.Contains(joined, "-Os") || !strings.Contains(joined, "--debuginfo") {
+		t.Fatalf("want -Os --debuginfo: %v", args)
+	}
+}
+
+func TestOptimizeMockBinary(t *testing.T) {
+	dir := t.TempDir()
+	mock := filepath.Join(dir, "wasm-opt")
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock")
+	}
+	// Mock copies input → output and writes argv to a log file.
+	logPath := filepath.Join(dir, "argv.log")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > " + logPath + "\n" +
+		"in=\"\"; out=\"\"\n" +
+		"while [ $# -gt 0 ]; do\n" +
+		"  if [ \"$1\" = \"-o\" ]; then out=$2; shift 2; continue; fi\n" +
+		"  case \"$1\" in\n" +
+		"    *.wasm) in=$1 ;;\n" +
+		"  esac\n" +
+		"  shift\n" +
+		"done\n" +
+		"cp \"$in\" \"$out\"\n"
+	if err := os.WriteFile(mock, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	m := wasm.EmptyRunModule()
+	in, err := m.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := wasmopt.Optimize(in, wasmopt.Options{
+		Level:   wasmopt.Z,
+		BinPath: mock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(in, out) {
+		t.Fatalf("mock should copy bytes; got %d want %d", len(out), len(in))
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := string(log)
+	for _, want := range []string{"--enable-gc", "--enable-exception-handling", "-Oz"} {
+		if !strings.Contains(argv, want) {
+			t.Fatalf("mock argv missing %q:\n%s", want, argv)
+		}
+	}
+	if strings.Contains(argv, "--debuginfo") {
+		t.Fatalf("unexpected --debuginfo:\n%s", argv)
+	}
+
+	_, err = wasmopt.Optimize(in, wasmopt.Options{
+		Level:     wasmopt.S,
+		BinPath:   mock,
+		KeepDebug: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, _ = os.ReadFile(logPath)
+	argv = string(log)
+	if !strings.Contains(argv, "-Os") || !strings.Contains(argv, "--debuginfo") {
+		t.Fatalf("want -Os --debuginfo:\n%s", argv)
+	}
+}
+
+func TestOptimizeIntegration(t *testing.T) {
+	if _, err := exec.LookPath("wasm-opt"); err != nil {
+		t.Skip("wasm-opt not on PATH")
+	}
+	m := wasm.EmptyRunModule()
+	in, err := m.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := wasmopt.Optimize(in, wasmopt.Options{Level: wasmopt.Z})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) < 8 || string(out[:4]) != "\x00asm" {
+		t.Fatalf("not a Wasm binary: %d bytes", len(out))
+	}
+	// Empty module should still validate after -Oz.
+	path := filepath.Join(t.TempDir(), "opt.wasm")
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.LookPath("wasm-tools"); err == nil {
+		cmd := exec.Command("wasm-tools", "validate", "--features=all", path)
+		if o, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("validate: %v\n%s", err, o)
+		}
+	}
+}

@@ -104,6 +104,13 @@ Flags:
   -tags list           comma-separated build tags
   -names               emit the Wasm name section (off by default for build)
   -size                print Wasm section sizes to stderr
+  -opt none|auto|s|z   Binaryen wasm-opt post-pass (default: none)
+                         none: skip (fast, no external deps, deterministic)
+                         auto: run wasm-opt -Oz if on PATH, else skip
+                         s:    wasm-opt -Os (error if wasm-opt missing)
+                         z:    wasm-opt -Oz (error if wasm-opt missing)
+                       Typical -opt=z size cut is ~35% on large programs.
+  -wasm-opt path       wasm-opt binary (default: $WASM_OPT or PATH)
   -vet-fail            treat int64→int conversion warnings as errors
   -goroot path         override the materialized GOROOT cache
   -skip-stdlib         do not materialize GOROOT (packages with no std imports)
@@ -113,8 +120,9 @@ Examples:
   wasmgc-go build -o out/hello.wasm .
   wasmgc-go build -target=browser -o app.wasm .
   wasmgc-go build -names -size -o hello.wasm .
+  wasmgc-go build -opt=z -o hello.wasm .
 
-Exit codes: 0 ok, 1 compile/write failure, 2 usage or bad -target.
+Exit codes: 0 ok, 1 compile/write/opt failure, 2 usage or bad -target/-opt.
 `)
 }
 
@@ -128,6 +136,8 @@ Node 22 is not supported. Arguments after "--" are passed to the program.
 
 Flags:
   -tags list       comma-separated build tags
+  -opt none|auto|s|z  wasm-opt post-pass (default: none; keep dev loops fast)
+  -wasm-opt path   wasm-opt binary (default: $WASM_OPT or PATH)
   -vet-fail        treat int64→int conversion warnings as errors
   -goroot path     override the materialized GOROOT cache
   -skip-stdlib     do not materialize GOROOT
@@ -152,6 +162,8 @@ Flags:
   -short           shorter suites (-test.short)
   -run regexp      run only tests matching regexp (-test.run)
   -tags list       comma-separated build tags
+  -opt none|auto|s|z  wasm-opt post-pass (default: none)
+  -wasm-opt path   wasm-opt binary (default: $WASM_OPT or PATH)
   -timeout dur     per-package run timeout (default 120s)
   -goroot path     override the materialized GOROOT cache
   -skipdir path    per-package skip.txt tree (default: testdata/gotest/stdlib)

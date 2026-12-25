@@ -97,7 +97,7 @@ func validateWithWasmTools(t *testing.T, path string) {
 	if _, err := exec.LookPath("wasm-tools"); err != nil {
 		t.Skip("wasm-tools not on PATH")
 	}
-	out, err := exec.Command("wasm-tools", "validate", path).CombinedOutput()
+	out, err := exec.Command("wasm-tools", "validate", "--features=all", path).CombinedOutput()
 	if err != nil {
 		t.Fatalf("wasm-tools validate %s: %v\n%s", path, err, out)
 	}
