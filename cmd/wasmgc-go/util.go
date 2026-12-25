@@ -144,9 +144,10 @@ func ensureNodeJSPI() error {
 	return nil
 }
 
-// findWasmgcJS locates lib/wasmgc.js for the Node runner.
-// Order: WASMGC_JS override, walk from cwd / executable for a source-tree
-// checkout, then the bytes embedded in the binary (go:embed).
+// findWasmgcJS locates lib/wasmgc.js (Node/CLI glue) for the Node runner.
+// The sibling lib/wasmgc-browser.js must sit next to it. Order: WASMGC_JS
+// override, walk from cwd / executable for a source-tree checkout, then the
+// bytes embedded in the binary (go:embed via jsglue.Path).
 func findWasmgcJS() (string, error) {
 	if p := os.Getenv("WASMGC_JS"); p != "" {
 		return p, nil

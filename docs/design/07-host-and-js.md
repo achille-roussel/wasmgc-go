@@ -1,6 +1,11 @@
 # 07 — Host and JS
 
-The host is JavaScript: a browser, or Node.js. The module imports from a module named `go` and exports `run`, `_sched`, and `memory`. The glue is `lib/wasmgc.js`, one file. It reads `WebAssembly.Module.imports` and installs the `go.*` names the module declares. **JSPI is always required** (decision 13 in `10-open-questions.md`): the glue always wraps `run` (and `_sched`) with `WebAssembly.promising`, and always wraps suspending imports (`runtime.park`, `runtime.gosched`, and a later `js.Await`) in `WebAssembly.Suspending`. Compiled modules always import `runtime.park`, `runtime.ready`, and `runtime.spawn`. There is no opt-out for programs that never park. `wasmgc-go build -target node` may still emit a specialized runner that inlines that import set; the shared file must stay correct when used as-is.
+The host is JavaScript: a browser, or Node.js. The module imports from a module named `go` and exports `run`, `_sched`, and `memory`. The glue is split like Go's `wasm_exec.js` / `wasm_exec_node.js`:
+
+- `lib/wasmgc-browser.js` — browser runtime (no Node `fs`/`os`/CLI). `wasmgc-go build -target browser` emits a deterministic minified copy as `wasmgc.js` beside the Wasm.
+- `lib/wasmgc.js` — Node/CLI entry that imports the browser module and installs Node host shims. `wasmgc-go run` / `test` and `node lib/wasmgc.js …` use this file.
+
+Both read `WebAssembly.Module.imports` and install the `go.*` names the module declares. **JSPI is always required** (decision 13 in `10-open-questions.md`): the glue always wraps `run` (and `_sched`) with `WebAssembly.promising`, and always wraps suspending imports (`runtime.park`, `runtime.gosched`, and a later `js.Await`) in `WebAssembly.Suspending`. Compiled modules always import `runtime.park`, `runtime.ready`, and `runtime.spawn`. There is no opt-out for programs that never park.
 
 wasm3's glue was two copies (`misc/wasm/wasm_exec_wasm3.js` at 233 lines and `lib/wasm/wasm_exec_wasm3.js` at 521) and it constructed `WebAssembly.Suspending` unconditionally. This project does the same for JSPI: Node v22.23.4 is unsupported (`WebAssembly.Suspending is not a constructor`; `docs/wasm3-study/00-overview.md`).
 
@@ -75,7 +80,7 @@ Returning a reference from an import works, both for a Wasm struct and for an `e
 
 There is no `_start`. WASI is not a v1 target.
 
-`run` calls the generated init functions in dependency order and then `main.main`. When `main.main` returns, `run` returns. The glue's promise reaction finishes as a microtask (`process.exit(0)` on the Node CLI; `runWasm` resolves with 0 in the browser), and `spawn`'s `setTimeout(0)` is a macrotask, so a returning `main` does not run queued goroutines. See `04`. Park, ready, spawn, gosched, scheduleTimer, and clearTimer are wired in `lib/wasmgc.js` (M7); every compiled module imports park/ready/spawn, and the glue always constructs `WebAssembly.Suspending` for suspending imports.
+`run` calls the generated init functions in dependency order and then `main.main`. When `main.main` returns, `run` returns. The glue's promise reaction finishes as a microtask (`process.exit(0)` on the Node CLI; `runWasm` resolves with 0 in the browser), and `spawn`'s `setTimeout(0)` is a macrotask, so a returning `main` does not run queued goroutines. See `04`. Park, ready, spawn, gosched, scheduleTimer, and clearTimer are wired in `lib/wasmgc-browser.js` (M7); every compiled module imports park/ready/spawn, and the glue always constructs `WebAssembly.Suspending` for suspending imports.
 
 ## Linear memory
 
@@ -111,13 +116,13 @@ func FuncOf(fn func(this Value, args []Value) any) Func
 
 ## Browser and Node differences
 
-The glue is one ES module. It has no static `node:` import, so a browser can load it. Node builtins (`node:fs`, `node:path`, `node:url`) are imported only when `process.versions.node` is set.
+`lib/wasmgc-browser.js` has no `node:` imports. `lib/wasmgc.js` statically imports `node:fs` / `node:path` / `node:url` / `node:os` and registers a Node host installer on the browser runtime.
 
 `runWasm(source, opts)` instantiates from a URL, a `Response`, or bytes and resolves with the exit code. `opts.stdout` and `opts.stderr` receive each write as a `Uint8Array`. Without those callbacks, Node writes with `fs.writeSync` and the browser decodes the chunk to `console.log` (fd 1) or `console.error` (fd 2).
 
 Node `main()` and `wasmgc-go run` still call `process.exit`. The browser does not: `runtime.exit` throws `GoExit`, `runWasm` catches it and resolves with the code, and the page stays up. Arguments in the browser come from `opts.programArgs`, or from `globalThis.goArgs` when that is unset.
 
-`wasmgc-go build -target browser` writes a module that imports the copied `wasmgc.js` and calls `runWasm` on the sibling wasm file.
+`wasmgc-go build -target browser` writes a module that imports the emitted minified `wasmgc.js` and calls `runWasm` on the sibling wasm file.
 
 `fetch` for the HTTP client is `globalThis.fetch` in both. Node 26 has it. The client streams `response.body` with `getReader().read()` over JSPI and cancels with `AbortController` when the request context or `Client.Timeout` fires.
 

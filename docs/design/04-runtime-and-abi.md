@@ -92,7 +92,7 @@ JSPI is the scheduler. There is no `P`, no run queue inside the Go sense of a st
   (field $fn        (mut (ref null $go.clos.void))))))
 ```
 
-The host-side structures, owned by `lib/wasmgc.js`: a `Map` from park id to resolver, a `Set` of park ids that were readied before the park, and a queue of closures waiting for a `_sched` turn. Park ids are `i32`, minted by the runtime, never reused while a waiter exists.
+The host-side structures, owned by the JS glue (`lib/wasmgc-browser.js`): a `Map` from park id to resolver, a `Set` of park ids that were readied before the park, and a queue of closures waiting for a `_sched` turn. Park ids are `i32`, minted by the runtime, never reused while a waiter exists.
 
 ### `go f()`
 
@@ -237,6 +237,6 @@ These names are stable. Codegen and the runtime workstream share this list.
 
 **M3 note.** Bounds checks and growslice overflow call `runtime.panicIndex` / `runtime.panicSliceB`. Until M5 EH, those symbols are body-less and codegen fills them with Wasm `unreachable` (trap). After M5 they throw a panic object via `throwPanic`. `internal/rtlink.EnsureSlice` links the decls from `std/src/runtime/slice.go` before `RuntimeOps`.
 
-**M7 note.** Glue (`lib/wasmgc.js`, embedded by `internal/jsglue`) owns `park` / `ready` / `spawn` / `gosched` / `scheduleTimer` / `clearTimer`. `spawn` is a macrotask calling `promising(_sched)`; the main export's promise reaction exits as a microtask so a returning `main` does not run queued goroutines. `chanOps` is the narrow payload-move interface: generated send/recv trampolines supply `toRecv` / `bufGet` / `bufSet` / `toWaiter` / `fromWaiter` / `zero`; the shared path never indexes typed buffers. The lowerer emits `runtime.go_` for `go f()`, `OpChan*` → `chanSend`/`chanRecv`/`chanClose`, and rewrites `select` to `selectGo`. Host park imports are emitted only when the module needs the scheduler.
+**M7 note.** Glue (`lib/wasmgc-browser.js` / `lib/wasmgc.js`, embedded by `internal/jsglue`) owns `park` / `ready` / `spawn` / `gosched` / `scheduleTimer` / `clearTimer`. `spawn` is a macrotask calling `promising(_sched)`; the main export's promise reaction exits as a microtask so a returning `main` does not run queued goroutines. `chanOps` is the narrow payload-move interface: generated send/recv trampolines supply `toRecv` / `bufGet` / `bufSet` / `toWaiter` / `fromWaiter` / `zero`; the shared path never indexes typed buffers. The lowerer emits `runtime.go_` for `go f()`, `OpChan*` → `chanSend`/`chanRecv`/`chanClose`, and rewrites `select` to `selectGo`. Host park imports are emitted only when the module needs the scheduler.
 
 `runtime.GOMAXPROCS` returns 1. `runtime.NumGoroutine` returns the count of goroutines that have been started and have not returned. `runtime.KeepAlive` is a call the escape pass treats as a use. `runtime.GC` is a no-op: the host collects when it collects.
