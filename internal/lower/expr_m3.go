@@ -8,6 +8,7 @@ import (
 	"go/types"
 	"strings"
 
+	"github.com/achille-roussel/wasmgc-go/internal/desc"
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
 )
 
@@ -764,6 +765,9 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 		stmts = append(stmts, fl.assignVar(lenV, &ir.Instr{Op: ir.OpLen, Args: []ir.Expr{base}}))
 		stmts = append(stmts, panicIdx(fl.useVar(lenV))...)
 		get := &ir.Instr{Op: ir.OpSliceGet, Args: []ir.Expr{base, idx}, Type: ty}
+		if elem := rangeElemType(xt); elem != nil && isIface(elem) {
+			get.Global = desc.TypeKey(elem)
+		}
 		markInstrSkipBounds(get)
 		return get, stmts, nil
 	}
@@ -820,6 +824,9 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 		stmts = append(stmts, fl.assignVar(lenV, &ir.Instr{Op: ir.OpArrayLen, Type: arrTy, Args: []ir.Expr{base}}))
 		stmts = append(stmts, panicIdx(fl.useVar(lenV))...)
 		get := &ir.Instr{Op: op, Args: []ir.Expr{base, idx}, Type: at}
+		if elem := rangeElemType(xt); elem != nil && isIface(elem) {
+			get.Global = desc.TypeKey(elem)
+		}
 		markInstrSkipBounds(get)
 		return get, stmts, nil
 	}

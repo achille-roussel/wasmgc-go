@@ -1495,7 +1495,7 @@ func typeForCallKey(e Expr) string {
 		return ""
 	}
 	if strings.HasPrefix(in.Func, "reflect.TypeFor$") {
-		return strings.TrimPrefix(in.Func, "reflect.TypeFor$")
+		return normalizeTypeForKey(strings.TrimPrefix(in.Func, "reflect.TypeFor$"))
 	}
 	return ""
 }

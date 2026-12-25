@@ -494,7 +494,7 @@ func isDeadTypeForCall(e Expr, s *InstantiatedSet) bool {
 	if !ok || in.Op != OpCall || !strings.HasPrefix(in.Func, "reflect.TypeFor$") {
 		return false
 	}
-	key := strings.TrimPrefix(in.Func, "reflect.TypeFor$")
+	key := normalizeTypeForKey(strings.TrimPrefix(in.Func, "reflect.TypeFor$"))
 	// Keep TypeFor[T] when T is ReflectReachable (inspected/escaped) even if
 	// T was never value-Instantiated — NumField/Field need the token + metadata.
 	if typeReflectReachable(s, key) {
@@ -637,7 +637,9 @@ func stubDeadFieldTypeHelpers(m *Module, s *InstantiatedSet) bool {
 
 // fieldHelperTypeReachable reports whether the sanitized helper suffix enc
 // corresponds to a ReflectReachable type. decodeFieldHelperKey alone fails for
-// anonymous structs (struct{A:int} → struct_A:int_).
+// anonymous structs (struct{A:int} → struct_A:int_). Matching also tries
+// normalizeTypeForKey so TypeFor$main.Pair$slice.uint8 (mono spelling) keeps
+// $go.fieldType.main_Pair_arr_uint8 (TypeKey spelling) alive.
 func fieldHelperTypeReachable(s *InstantiatedSet, enc string) bool {
 	if s == nil || enc == "" {
 		return false
@@ -647,9 +649,13 @@ func fieldHelperTypeReachable(s *InstantiatedSet, enc string) bool {
 	}
 	match := func(set map[string]bool) bool {
 		for k := range set {
-			base := strings.TrimPrefix(k, "*")
-			if sanitizeTypeKey(base) == enc || sanitizeTypeKey(k) == enc {
-				return true
+			for _, cand := range []string{k, strings.TrimPrefix(k, "*"), normalizeTypeForKey(k), normalizeTypeForKey(strings.TrimPrefix(k, "*"))} {
+				if cand == "" {
+					continue
+				}
+				if sanitizeTypeKey(cand) == enc || sanitizeTypeKey(strings.TrimPrefix(cand, "*")) == enc {
+					return true
+				}
 			}
 		}
 		return false

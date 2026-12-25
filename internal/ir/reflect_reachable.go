@@ -45,7 +45,10 @@ func ifaceIsAny(iface string) bool {
 // any, passed to an any-sink, returned into an any-consuming caller, or passed
 // as an argument whose callee parameter itself reaches any. Tracks iface keys
 // on params, locals, and package globals so I → J → any across //go:noinline
-// calls and package-level vars is visible.
+// calls and package-level vars is visible. Channel receives, slice/map loads,
+// and similar sites resolve iface identity from static TypeKeys on IR instrs.
+// When a widening to any cannot resolve the source iface key in app/test code,
+// all non-empty interfaces from module itabs are marked (fail-safe).
 func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) map[string]bool {
 	can := map[string]bool{"any": true, "interface{}": true}
 	if m == nil {
@@ -75,12 +78,16 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 	}
 
 	globalIface := ifaceKeysHeldByGlobals(m)
+	allIfaces := nonEmptyIfaceKeysFromItabs(m)
+	testPkgs := packagesWithGoTests(m)
+	failSafe := false
 
 	type fnInfo struct {
 		f       *Func
 		holders map[string]map[string]bool
 		params  map[string]int
 		copies  map[string][]int
+		app     bool
 	}
 	var infos []fnInfo
 	for _, f := range m.Funcs {
@@ -93,6 +100,7 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 			holders: ifaceLocalHolders(f, globalIface),
 			params:  params,
 			copies:  namesCopiedFromParams(f.Body, params),
+			app:     !skipReflectValueSeedFunc(f.Name, testPkgs),
 		})
 	}
 
@@ -125,8 +133,16 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 			f := info.f
 			consumed := namesConsumedAsAny(f, paramAny, resultAny)
 
-			consumeAny := func(e Expr) {
-				for iface := range ifaceKeysHeld(e, info.holders, globalIface) {
+			// allowFailSafe: unresolved iface→any (not error→panic) in app code.
+			consumeAny := func(e Expr, allowFailSafe bool) {
+				keys := ifaceKeysHeld(e, info.holders, globalIface)
+				if len(keys) == 0 {
+					if allowFailSafe && info.app && exprMayHoldIface(e) {
+						failSafe = true
+					}
+					return
+				}
+				for iface := range keys {
 					markCan(iface)
 				}
 			}
@@ -139,7 +155,7 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 			walkRegionStmts(f.Body, func(s Stmt) {
 				if ret, ok := s.(*Return); ok && resultAny[f.Name] {
 					for _, e := range ret.Results {
-						consumeAny(e)
+						consumeAny(e, true)
 						markParamsOf(e)
 					}
 				}
@@ -148,13 +164,27 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 					return
 				}
 				in, ok := as.Rhs.(*Instr)
-				if !ok || in.Op != OpCall || resultAny[in.Func] || isAnySinkCall(in.Func) {
+				if !ok {
 					return
 				}
-				for _, d := range as.Lhs {
-					if consumed[destKey(d)] {
-						markResult(in.Func)
+				switch in.Op {
+				case OpCall:
+					if resultAny[in.Func] || isAnySinkCall(in.Func) {
 						return
+					}
+					for _, d := range as.Lhs {
+						if consumed[destKey(d)] {
+							markResult(in.Func)
+							return
+						}
+					}
+				case OpCallRef:
+					// Closure / func value whose result is consumed as any.
+					for _, d := range as.Lhs {
+						if consumed[destKey(d)] && info.app {
+							failSafe = true
+							return
+						}
 					}
 				}
 			})
@@ -171,7 +201,7 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 						return
 					}
 					for _, a := range in.Args {
-						consumeAny(a)
+						consumeAny(a, true)
 					}
 				case OpIfaceAssert:
 					dst := strings.TrimPrefix(in.Global, "$go.type.")
@@ -180,11 +210,20 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 					}
 					if ifaceIsAny(dst) || can[dst] {
 						for _, a := range in.Args {
-							consumeAny(a)
+							consumeAny(a, true)
 							markParamsOf(a)
 						}
 					}
 				case OpCall:
+					// panic(err) / throwPanic: do not fail-safe — unresolved
+					// error values must not mark every interface in the module.
+					if isPanicAnySink(in.Func) {
+						for _, a := range in.Args {
+							consumeAny(a, false)
+							markParamsOf(a)
+						}
+						return
+					}
 					calleeAny := isAnySinkCall(in.Func)
 					cparams := paramAny[in.Func]
 					for i, a := range in.Args {
@@ -192,7 +231,7 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 						if !argReaches {
 							continue
 						}
-						consumeAny(a)
+						consumeAny(a, true)
 						markParamsOf(a)
 					}
 				}
@@ -203,7 +242,63 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 			break
 		}
 	}
+	if failSafe {
+		for iface := range allIfaces {
+			can[iface] = true
+		}
+	}
 	return can
+}
+
+// nonEmptyIfaceKeysFromItabs collects interface TypeKeys from $go.itab.I.@.C
+// globals (excluding any / interface{}).
+func nonEmptyIfaceKeysFromItabs(m *Module) map[string]bool {
+	out := map[string]bool{}
+	if m == nil {
+		return out
+	}
+	for _, g := range m.Globals {
+		if g == nil || !strings.HasPrefix(g.Name, "$go.itab.") {
+			continue
+		}
+		iface := ifaceKeyFromItab(g.Name)
+		if iface == "" || ifaceIsAny(iface) {
+			continue
+		}
+		out[iface] = true
+	}
+	return out
+}
+
+// exprMayHoldIface is true when e might be an interface value whose concrete
+// iface key we failed to resolve (Name / Call / CallRef / load / …).
+func exprMayHoldIface(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch e := e.(type) {
+	case *Name:
+		return true
+	case *Instr:
+		switch e.Op {
+		case OpCall, OpCallRef, OpChanRecv, OpMapGet, OpSliceGet,
+			OpArrayGet, OpArrayGetU, OpArrayGetS, OpDeref,
+			OpStructGet, OpStructGetS, OpStructGetU,
+			OpRefCast, OpRefAsNonNull, OpIfaceAssert, OpIfaceMake,
+			OpStructNew, OpStructNewDefault:
+			return true
+		}
+	}
+	return false
+}
+
+func isPanicAnySink(name string) bool {
+	if name == "" {
+		return false
+	}
+	return strings.HasPrefix(name, "runtime.throwPanic") ||
+		strings.HasPrefix(name, "runtime.gopanic") ||
+		strings.HasPrefix(name, "runtime.panic")
 }
 
 func namesConsumedAsAny(f *Func, paramAny map[string][]bool, resultAny map[string]bool) map[string]bool {
@@ -486,6 +581,11 @@ func collectIfaceKeysHeld(e Expr, local, globals map[string]map[string]bool, out
 		if iface, ok := ifaceKeyFromItabExpr(e); ok {
 			out[iface] = true
 		}
+		// Static Go interface type on chan.recv / map.get / slice.get / their
+		// RuntimeOps expansions (Call Global / ArrayGet Global).
+		if iface := ifaceTypeKeyFromInstr(e); iface != "" {
+			out[iface] = true
+		}
 		if e.Op == OpGlobalGet && globals != nil {
 			for iface := range globals[e.Global] {
 				out[iface] = true
@@ -512,14 +612,31 @@ func collectIfaceKeysHeld(e Expr, local, globals map[string]map[string]bool, out
 			}
 			return
 		}
-		if e.Op == OpCall {
-			// Result iface keys are filled by a later interprocedural pass if needed;
-			// still pick up itab args.
+		if e.Op == OpCall || e.Op == OpCallRef || e.Op == OpChanRecv || e.Op == OpMapGet ||
+			e.Op == OpSliceGet || e.Op == OpArrayGet || e.Op == OpArrayGetU || e.Op == OpArrayGetS ||
+			e.Op == OpDeref {
 			for _, a := range e.Args {
 				collectIfaceKeysHeld(a, local, globals, out)
 			}
 		}
 	}
+}
+
+// ifaceTypeKeyFromInstr returns a Go interface TypeKey recorded on an instr
+// (chan/map/slice element type) when the result is that interface value.
+// RuntimeOps only copies Global onto Calls/ArrayGets for interface elements.
+func ifaceTypeKeyFromInstr(e *Instr) string {
+	if e == nil || e.Global == "" || strings.HasPrefix(e.Global, "$") {
+		return ""
+	}
+	switch e.Op {
+	case OpChanRecv, OpMapGet, OpSliceGet, OpArrayGet, OpArrayGetU, OpArrayGetS, OpDeref, OpCall:
+		if strings.ContainsAny(e.Global, "[]{}()") {
+			return ""
+		}
+		return e.Global
+	}
+	return ""
 }
 
 func ifaceKeyFromItabExpr(e Expr) (string, bool) {

@@ -1525,6 +1525,41 @@ func TestR11JsonNilMarshalerE2E(t *testing.T) {
 	runM8Host(t, "r11_json_nil_marshaler")
 }
 
+func TestR11IfaceChanE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_iface_chan")
+}
+
+func TestR11IfaceClosureE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_iface_closure")
+}
+
+func TestR11IfaceSliceE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_iface_slice")
+}
+
+func TestR11TypeForGenericE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_typefor_generic")
+}
+
+func TestR11StructOfAnyE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_structof_any")
+}
+
 // --- M9: encoding/json marshal/unmarshal (docs/design/06, 09) ---
 
 func TestM9JsonStructE2E(t *testing.T) {

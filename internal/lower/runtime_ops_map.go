@@ -49,6 +49,12 @@ func (rt *runtimeLower) expandMapGet(s *ir.Assign, in *ir.Instr, n *int) ([]ir.S
 		Func: "runtime.mapAccess",
 		Args: []ir.Expr{m, key},
 	}
+	// Preserve interface element TypeKey for ReflectReachable (iface map values).
+	if in.Global != "" && (in.Field == "" || in.Field == "iface") {
+		if r, ok := in.Type.(*ir.Ref); ok && r.Named == "$go.iface" {
+			call.Global = in.Global
+		}
+	}
 	pre = append(pre, &ir.Assign{
 		Lhs: []ir.Dest{{Var: ifaceV, Name: ifaceV.Name}, {Var: okV, Name: okV.Name}},
 		Rhs: call,

@@ -278,7 +278,7 @@ func (g *gen) scanModule() {
 		// allocated *T / T values need those itabs.
 		typeTokenOnly := isReflectTypeTokenFunc(f.Name)
 		if typeTokenOnly {
-			key := strings.TrimPrefix(f.Name, "reflect.TypeFor$")
+			key := ir.NormalizeTypeForKey(strings.TrimPrefix(f.Name, "reflect.TypeFor$"))
 			if typeForKeyEscaped(escapedTypeFor, key) {
 				typeTokenOnly = false
 				g.liveAnyConcretes[key] = true
