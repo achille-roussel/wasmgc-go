@@ -41,11 +41,11 @@ println	2300
 # exclusive fresh-map mapAssign / fresh-composite struct.set·array.set DCE);
 # ReflectNew null-arm prune; shared MakeSlice bounds checks; dense id→br_table
 # dispatch; identical-func Wasm dedup (reflect helpers + monomorphized generics).
-# json_roundtrip ~1342→1188 KiB; browser-app ~1420→1263 KiB; node-cli
-# ~1714→1656 KiB; hello/quote/map/float down a few hundred B.
-# Headroom ~1.5 KiB on fmt programs; ~15 KiB on json.
+# json_roundtrip ~1342→1165 KiB; browser-app ~1420→1240 KiB; node-cli
+# ~1714→1628 KiB; hello/quote/map/float down a few hundred B.
+# Headroom ~1.5 KiB on fmt programs; ~16 KiB on json.
 m8_fmt_hello	64500
 m8_fmt_map	96500
 m8_fmt_float	178500
 m8_fmt_quote	88500
-json_roundtrip	1231000
+json_roundtrip	1210000

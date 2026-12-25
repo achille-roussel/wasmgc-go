@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"math"
 	"strings"
 )
 
@@ -13,6 +14,10 @@ import (
 // nil, so non-exported helpers and monomorphized clones are safe to merge when
 // their Wasm types and bodies match — distinct Wasm GC type indices in the
 // body naturally prevent unsound merges.
+//
+// Local/param/temp names are compared via a strict bijective rename map (never
+// by bare string equality): two functions that reuse names in different slots
+// (e.g. simpleFirst(x,y) vs simpleSecond(y,x)) must not merge.
 func DedupIdenticalFuncs(m *Module) {
 	if m == nil || len(m.Funcs) < 2 {
 		return
@@ -157,35 +162,121 @@ func equalFuncBodiesForDedup(a, b *Func) bool {
 		if !TypesEqual(a.Locals[i].Typ, b.Locals[i].Typ) {
 			return false
 		}
-		// Local names need not match; equalRegionUnder renames via param/local maps.
 	}
-	return equalRegionUnder(a.Body, b.Body, a, b)
+	ren := newDedupRename(a, b)
+	return equalRegionRenamed(a.Body, b.Body, a.Name, b.Name, ren)
 }
 
-// equalRegionUnder compares regions treating a's self-calls as equal to b's
-// and comparing names by slot (params/locals by index) when possible.
-func equalRegionUnder(ra, rb Region, fa, fb *Func) bool {
-	rename := buildLocalRename(fa, fb)
-	return equalRegionRenamed(ra, rb, fa.Name, fb.Name, rename)
+// dedupRename is a bijective mapping of b's local/param/temp names onto a's.
+// Local names are NEVER compared by bare string equality — overlapping names
+// in different slots (simpleFirst(x,y) vs simpleSecond(y,x)) must not match.
+type dedupRename struct {
+	bToA   map[string]string
+	aToB   map[string]string
+	localA map[string]bool
+	localB map[string]bool
 }
 
-func buildLocalRename(fa, fb *Func) map[string]string {
-	// Map b's local/param names → a's names for structural compare.
-	out := map[string]string{}
+func newDedupRename(fa, fb *Func) *dedupRename {
+	r := &dedupRename{
+		bToA:   map[string]string{},
+		aToB:   map[string]string{},
+		localA: map[string]bool{},
+		localB: map[string]bool{},
+	}
+	for _, p := range fa.Params {
+		if p != nil && p.Name != "" {
+			r.localA[p.Name] = true
+		}
+	}
+	for _, p := range fb.Params {
+		if p != nil && p.Name != "" {
+			r.localB[p.Name] = true
+		}
+	}
+	for _, v := range fa.Locals {
+		if v != nil && v.Name != "" {
+			r.localA[v.Name] = true
+		}
+	}
+	for _, v := range fb.Locals {
+		if v != nil && v.Name != "" {
+			r.localB[v.Name] = true
+		}
+	}
 	for i := 0; i < len(fa.Params) && i < len(fb.Params); i++ {
-		if fa.Params[i] != nil && fb.Params[i] != nil {
-			out[fb.Params[i].Name] = fa.Params[i].Name
+		if fa.Params[i] == nil || fb.Params[i] == nil {
+			continue
+		}
+		if !r.bind(fa.Params[i].Name, fb.Params[i].Name) {
+			// Conflicting bind — leave unbound; name compares will fail.
 		}
 	}
 	for i := 0; i < len(fa.Locals) && i < len(fb.Locals); i++ {
-		if fa.Locals[i] != nil && fb.Locals[i] != nil {
-			out[fb.Locals[i].Name] = fa.Locals[i].Name
+		if fa.Locals[i] == nil || fb.Locals[i] == nil {
+			continue
+		}
+		if !r.bind(fa.Locals[i].Name, fb.Locals[i].Name) {
+			// Conflicting bind.
 		}
 	}
-	return out
+	return r
 }
 
-func equalRegionRenamed(a, b Region, selfA, selfB string, rename map[string]string) bool {
+// bind records that b's name corresponds to a's name. Returns false if that
+// would break bijectivity (same b-name → two a-names, or vice versa).
+func (r *dedupRename) bind(aName, bName string) bool {
+	if aName == "" || bName == "" {
+		return aName == bName
+	}
+	r.localA[aName] = true
+	r.localB[bName] = true
+	if prev, ok := r.bToA[bName]; ok && prev != aName {
+		return false
+	}
+	if prev, ok := r.aToB[aName]; ok && prev != bName {
+		return false
+	}
+	r.bToA[bName] = aName
+	r.aToB[aName] = bName
+	return true
+}
+
+func (r *dedupRename) bindVarLists(a, b []*Var) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if (a[i] == nil) != (b[i] == nil) {
+			return false
+		}
+		if a[i] == nil {
+			continue
+		}
+		if !TypesEqual(a[i].Typ, b[i].Typ) {
+			return false
+		}
+		if !r.bind(a[i].Name, b[i].Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *dedupRename) equalNames(an, bn string) bool {
+	if an == "" && bn == "" {
+		return true
+	}
+	// Any local/param/temp in either function must go through the bijective map.
+	if r.localA[an] || r.localB[bn] || r.localA[bn] || r.localB[an] {
+		mapped, ok := r.bToA[bn]
+		return ok && mapped == an
+	}
+	// Non-local (should be rare on *Name): exact match only.
+	return an == bn
+}
+
+func equalRegionRenamed(a, b Region, selfA, selfB string, ren *dedupRename) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -196,43 +287,56 @@ func equalRegionRenamed(a, b Region, selfA, selfB string, rename map[string]stri
 			return false
 		}
 		for i := range a.Stmts {
-			if !equalStmtRenamed(a.Stmts[i], b.Stmts[i], selfA, selfB, rename) {
+			if !equalStmtRenamed(a.Stmts[i], b.Stmts[i], selfA, selfB, ren) {
 				return false
 			}
 		}
 		return true
 	case *Block:
 		b, ok := b.(*Block)
-		return ok && a.Name == b.Name && TypeListEqual(a.Results, b.Results) &&
-			equalVarListTypes(a.Params, b.Params) &&
-			equalRegionRenamed(a.Body, b.Body, selfA, selfB, rename)
+		if !ok || a.Name != b.Name || !TypeListEqual(a.Results, b.Results) {
+			return false
+		}
+		if !ren.bindVarLists(a.Params, b.Params) {
+			return false
+		}
+		return equalRegionRenamed(a.Body, b.Body, selfA, selfB, ren)
 	case *Loop:
 		b, ok := b.(*Loop)
-		return ok && a.Name == b.Name && equalVarListTypes(a.Params, b.Params) &&
-			equalRegionRenamed(a.Body, b.Body, selfA, selfB, rename)
+		if !ok || a.Name != b.Name {
+			return false
+		}
+		if !ren.bindVarLists(a.Params, b.Params) {
+			return false
+		}
+		return equalRegionRenamed(a.Body, b.Body, selfA, selfB, ren)
 	case *If:
 		b, ok := b.(*If)
-		return ok && equalExprRenamed(a.Cond, b.Cond, selfA, selfB, rename) &&
-			equalRegionRenamed(a.Then, b.Then, selfA, selfB, rename) &&
-			equalRegionRenamed(a.Else, b.Else, selfA, selfB, rename)
+		return ok && equalExprRenamed(a.Cond, b.Cond, selfA, selfB, ren) &&
+			equalRegionRenamed(a.Then, b.Then, selfA, selfB, ren) &&
+			equalRegionRenamed(a.Else, b.Else, selfA, selfB, ren)
 	case *Switch:
 		b, ok := b.(*Switch)
-		if !ok || len(a.Cases) != len(b.Cases) || !equalExprRenamed(a.Tag, b.Tag, selfA, selfB, rename) {
+		if !ok || len(a.Cases) != len(b.Cases) || !equalExprRenamed(a.Tag, b.Tag, selfA, selfB, ren) {
 			return false
 		}
 		for i := range a.Cases {
 			if a.Cases[i].Value != b.Cases[i].Value ||
-				!equalRegionRenamed(a.Cases[i].Body, b.Cases[i].Body, selfA, selfB, rename) {
+				!equalRegionRenamed(a.Cases[i].Body, b.Cases[i].Body, selfA, selfB, ren) {
 				return false
 			}
 		}
-		return equalRegionRenamed(a.Default, b.Default, selfA, selfB, rename)
+		return equalRegionRenamed(a.Default, b.Default, selfA, selfB, ren)
 	case *Try:
 		b, ok := b.(*Try)
-		return ok && a.Name == b.Name && a.Tag == b.Tag &&
-			equalVarListTypes(a.Params, b.Params) &&
-			equalRegionRenamed(a.Body, b.Body, selfA, selfB, rename) &&
-			equalRegionRenamed(a.Handler, b.Handler, selfA, selfB, rename)
+		if !ok || a.Name != b.Name || a.Tag != b.Tag {
+			return false
+		}
+		if !ren.bindVarLists(a.Params, b.Params) {
+			return false
+		}
+		return equalRegionRenamed(a.Body, b.Body, selfA, selfB, ren) &&
+			equalRegionRenamed(a.Handler, b.Handler, selfA, selfB, ren)
 	case *Dispatch:
 		b, ok := b.(*Dispatch)
 		if !ok || a.Name != b.Name || len(a.Arms) != len(b.Arms) {
@@ -241,11 +345,13 @@ func equalRegionRenamed(a, b Region, selfA, selfB string, rename map[string]stri
 		if (a.State == nil) != (b.State == nil) {
 			return false
 		}
-		if a.State != nil && rename[b.State.Name] != a.State.Name && b.State.Name != a.State.Name {
-			return false
+		if a.State != nil {
+			if !ren.equalNames(a.State.Name, b.State.Name) {
+				return false
+			}
 		}
 		for i := range a.Arms {
-			if !equalRegionRenamed(a.Arms[i], b.Arms[i], selfA, selfB, rename) {
+			if !equalRegionRenamed(a.Arms[i], b.Arms[i], selfA, selfB, ren) {
 				return false
 			}
 		}
@@ -255,13 +361,13 @@ func equalRegionRenamed(a, b Region, selfA, selfB string, rename map[string]stri
 	}
 }
 
-func equalStmtRenamed(a, b Stmt, selfA, selfB string, rename map[string]string) bool {
+func equalStmtRenamed(a, b Stmt, selfA, selfB string, ren *dedupRename) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	if ar, ok := a.(Region); ok {
 		br, ok := b.(Region)
-		return ok && equalRegionRenamed(ar, br, selfA, selfB, rename)
+		return ok && equalRegionRenamed(ar, br, selfA, selfB, ren)
 	}
 	switch a := a.(type) {
 	case *VarDef:
@@ -269,29 +375,28 @@ func equalStmtRenamed(a, b Stmt, selfA, selfB string, rename map[string]string) 
 		if !ok || a.Var == nil || b.Var == nil || !TypesEqual(a.Var.Typ, b.Var.Typ) {
 			return false
 		}
-		// Names may differ; slot mapping is via Locals order.
-		return true
+		return ren.bind(a.Var.Name, b.Var.Name)
 	case *Assign:
 		b, ok := b.(*Assign)
-		if !ok || len(a.Lhs) != len(b.Lhs) || !equalExprRenamed(a.Rhs, b.Rhs, selfA, selfB, rename) {
+		if !ok || len(a.Lhs) != len(b.Lhs) || !equalExprRenamed(a.Rhs, b.Rhs, selfA, selfB, ren) {
 			return false
 		}
 		for i := range a.Lhs {
-			if !equalDestRenamed(a.Lhs[i], b.Lhs[i], rename) {
+			if !equalDestRenamed(a.Lhs[i], b.Lhs[i], ren) {
 				return false
 			}
 		}
 		return true
 	case *ExprStmt:
 		b, ok := b.(*ExprStmt)
-		return ok && equalExprRenamed(a.X, b.X, selfA, selfB, rename)
+		return ok && equalExprRenamed(a.X, b.X, selfA, selfB, ren)
 	case *Return:
 		b, ok := b.(*Return)
 		if !ok || len(a.Results) != len(b.Results) {
 			return false
 		}
 		for i := range a.Results {
-			if !equalExprRenamed(a.Results[i], b.Results[i], selfA, selfB, rename) {
+			if !equalExprRenamed(a.Results[i], b.Results[i], selfA, selfB, ren) {
 				return false
 			}
 		}
@@ -301,11 +406,11 @@ func equalStmtRenamed(a, b Stmt, selfA, selfB string, rename map[string]string) 
 		if !ok || a.Label != b.Label || len(a.Args) != len(b.Args) {
 			return false
 		}
-		if !equalExprRenamed(a.Cond, b.Cond, selfA, selfB, rename) {
+		if !equalExprRenamed(a.Cond, b.Cond, selfA, selfB, ren) {
 			return false
 		}
 		for i := range a.Args {
-			if !equalExprRenamed(a.Args[i], b.Args[i], selfA, selfB, rename) {
+			if !equalExprRenamed(a.Args[i], b.Args[i], selfA, selfB, ren) {
 				return false
 			}
 		}
@@ -318,33 +423,43 @@ func equalStmtRenamed(a, b Stmt, selfA, selfB string, rename map[string]string) 
 	}
 }
 
-func equalDestRenamed(a, b Dest, rename map[string]string) bool {
+func equalDestRenamed(a, b Dest, ren *dedupRename) bool {
 	an := destKey(a)
 	bn := destKey(b)
 	if an == "" && bn == "" {
 		return true
 	}
-	if rename[bn] == an || an == bn {
-		return true
+	// Defining assign of a temp/local not yet in Locals: bind on first sight.
+	if an != "" && bn != "" {
+		if !ren.localA[an] && !ren.localB[bn] {
+			// Both unknown — treat as fresh temps and bind bijectively.
+			if !ren.bind(an, bn) {
+				return false
+			}
+			return true
+		}
 	}
-	return false
+	return ren.equalNames(an, bn)
 }
 
-func equalExprRenamed(a, b Expr, selfA, selfB string, rename map[string]string) bool {
+func equalExprRenamed(a, b Expr, selfA, selfB string, ren *dedupRename) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	switch a := a.(type) {
 	case *Const:
 		b, ok := b.(*Const)
-		return ok && a.Op == b.Op && a.I64 == b.I64 && a.F64 == b.F64
+		if !ok || a.Op != b.Op || a.I64 != b.I64 || a.Str != b.Str {
+			return false
+		}
+		// Bit-compare floats so -0.0 and +0.0 stay distinct.
+		return math.Float64bits(a.F64) == math.Float64bits(b.F64)
 	case *Name:
 		b, ok := b.(*Name)
 		if !ok {
 			return false
 		}
-		an, bn := nameKey(a), nameKey(b)
-		return an == bn || rename[bn] == an
+		return ren.equalNames(nameKey(a), nameKey(b))
 	case *Instr:
 		b, ok := b.(*Instr)
 		if !ok || a.Op != b.Op || a.Field != b.Field || a.Str != b.Str ||
@@ -366,7 +481,7 @@ func equalExprRenamed(a, b Expr, selfA, selfB string, rename map[string]string) 
 			return false
 		}
 		for i := range a.Args {
-			if !equalExprRenamed(a.Args[i], b.Args[i], selfA, selfB, rename) {
+			if !equalExprRenamed(a.Args[i], b.Args[i], selfA, selfB, ren) {
 				return false
 			}
 		}
@@ -374,21 +489,6 @@ func equalExprRenamed(a, b Expr, selfA, selfB string, rename map[string]string) 
 	default:
 		return false
 	}
-}
-
-func equalVarListTypes(a, b []*Var) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if (a[i] == nil) != (b[i] == nil) {
-			return false
-		}
-		if a[i] != nil && !TypesEqual(a[i].Typ, b[i].Typ) {
-			return false
-		}
-	}
-	return true
 }
 
 func rewriteFuncTargets(r Region, canon map[string]string) {
@@ -461,4 +561,3 @@ func rewriteExprTargets(e Expr, canon map[string]string) {
 		rewriteExprTargets(a, canon)
 	}
 }
-

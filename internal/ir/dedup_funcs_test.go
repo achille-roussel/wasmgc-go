@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -71,5 +72,78 @@ func TestDedupIdenticalFuncs_skipsTrivialHostStubs(t *testing.T) {
 	DedupIdenticalFuncs(m)
 	if len(m.Funcs) != 2 {
 		t.Fatalf("trivial host stubs must not merge, got %d", len(m.Funcs))
+	}
+}
+
+func TestDedupIdenticalFuncs_rejectsSwappedParamNames(t *testing.T) {
+	// simpleFirst(x,y) return x  vs  simpleSecond(y,x) return x
+	// Same string names in different slots must NOT merge.
+	x1 := &Var{Name: "x", Typ: TypeI32}
+	y1 := &Var{Name: "y", Typ: TypeI32}
+	y2 := &Var{Name: "y", Typ: TypeI32}
+	x2 := &Var{Name: "x", Typ: TypeI32}
+	m := &Module{Funcs: []*Func{
+		{Name: "simpleFirst", Params: []*Var{x1, y1}, Results: []Type{TypeI32}, Body: &Seq{Stmts: []Stmt{
+			&Return{Results: []Expr{&Name{Raw: "x", Var: x1}}},
+		}}},
+		{Name: "simpleSecond", Params: []*Var{y2, x2}, Results: []Type{TypeI32}, Body: &Seq{Stmts: []Stmt{
+			&Return{Results: []Expr{&Name{Raw: "x", Var: x2}}},
+		}}},
+		{Name: "main.main", Body: &Seq{Stmts: []Stmt{
+			&ExprStmt{X: &Instr{Op: OpCall, Func: "simpleFirst", Args: []Expr{
+				&Const{Op: OpI32Const, I64: 7}, &Const{Op: OpI32Const, I64: 3},
+			}}},
+			&ExprStmt{X: &Instr{Op: OpCall, Func: "simpleSecond", Args: []Expr{
+				&Const{Op: OpI32Const, I64: 7}, &Const{Op: OpI32Const, I64: 3},
+			}}},
+			&Return{},
+		}}},
+	}}
+	DedupIdenticalFuncs(m)
+	if m.LookupFunc("simpleSecond") == nil {
+		t.Fatal("simpleSecond must not merge into simpleFirst (swapped param names)")
+	}
+	if m.LookupFunc("simpleFirst") == nil {
+		t.Fatal("simpleFirst missing")
+	}
+}
+
+func TestDedupIdenticalFuncs_rejectsNegZeroVsPosZero(t *testing.T) {
+	mk := func(name string, f float64) *Func {
+		return &Func{
+			Name:    name,
+			Results: []Type{TypeF64},
+			Body: &Seq{Stmts: []Stmt{
+				&Return{Results: []Expr{&Const{Op: OpF64Const, F64: f}}},
+			}},
+		}
+	}
+	m := &Module{Funcs: []*Func{
+		mk("retPos0", 0.0),
+		mk("retNeg0", math.Copysign(0, -1)),
+	}}
+	DedupIdenticalFuncs(m)
+	if len(m.Funcs) != 2 {
+		t.Fatalf("+0.0 and -0.0 helpers must not merge, got %d funcs", len(m.Funcs))
+	}
+}
+
+func TestDedupIdenticalFuncs_rejectsDistinctStringLits(t *testing.T) {
+	mk := func(name, s string) *Func {
+		return &Func{
+			Name:    name,
+			Results: []Type{&Ref{Named: "$go.string"}},
+			Body: &Seq{Stmts: []Stmt{
+				&Return{Results: []Expr{&Const{Op: OpStringLit, Str: s}}},
+			}},
+		}
+	}
+	m := &Module{Funcs: []*Func{
+		mk("retA", "a"),
+		mk("retB", "b"),
+	}}
+	DedupIdenticalFuncs(m)
+	if len(m.Funcs) != 2 {
+		t.Fatalf("distinct string-lit helpers must not merge, got %d", len(m.Funcs))
 	}
 }

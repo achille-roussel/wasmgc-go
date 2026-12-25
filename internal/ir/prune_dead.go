@@ -391,17 +391,15 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 		seq.Stmts[i] = s
 	}
 
-	// Forward: hashable iface locals + locals that hold a fresh makemap /
-	// composite allocation that has not been aliased to another name.
+	// Forward: single-assignment hashable iface locals + exclusive non-escaping
+	// fresh makemap / composite locals (see analyzeExclusiveFresh).
 	hashable := map[string]bool{}
 	itabOf := map[string]bool{} // locals holding a hashable itab ref
-	freshMaps := map[string]bool{}
-	freshComposites := map[string]bool{}
+	assignedOnce := map[string]bool{}
 	for _, s := range seq.Stmts {
-		noteHashableAssign(s, hashable, itabOf)
-		noteFreshMapAssign(s, freshMaps)
-		noteFreshCompositeAssign(s, freshComposites)
+		noteHashableAssign(s, hashable, itabOf, assignedOnce)
 	}
+	freshMaps, freshComposites := analyzeExclusiveFresh(seq, read)
 
 	live := map[string]bool{}
 	out := make([]Stmt, len(seq.Stmts))
@@ -415,13 +413,16 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 			out[n] = s
 			n++
 		case *Assign:
-			if isDeadGlobalSet(s.Rhs, read) && len(s.Lhs) == 0 {
-				// bare global.set as assign-without-lhs — drop
+			if canDropDeadGlobalSet(s.Rhs, read) && len(s.Lhs) == 0 {
+				// bare global.set as assign-without-lhs — drop (RHS pure)
 				continue
 			}
 			if in, ok := s.Rhs.(*Instr); ok && in.Op == OpGlobalSet && !read[in.Global] {
-				// Drop the store; do not mark RHS names live.
-				continue
+				if canDropDeadGlobalSet(s.Rhs, read) {
+					// Drop the store; do not mark RHS names live.
+					continue
+				}
+				// Side-effecting / trapping value of a dead global.set must stay.
 			}
 			keep := false
 			if len(s.Lhs) == 0 {
@@ -467,10 +468,7 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 			out[n] = s
 			n++
 		case *ExprStmt:
-			if isDeadGlobalSet(s.X, read) {
-				continue
-			}
-			if in, ok := s.X.(*Instr); ok && in.Op == OpGlobalSet && !read[in.Global] {
+			if canDropDeadGlobalSet(s.X, read) {
 				continue
 			}
 			if !keepLocalAssigns && deadLocalMutation(s.X, live, hashable, freshMaps, freshComposites) {
@@ -516,9 +514,20 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 	return seq
 }
 
-func isDeadGlobalSet(e Expr, read map[string]bool) bool {
+// canDropDeadGlobalSet reports a global.set to an unread global whose value
+// args are pure (no calls, traps, or other side effects). A dead store of
+// sideEffect() must keep the call (func init() { dead = sideEffect() }).
+func canDropDeadGlobalSet(e Expr, read map[string]bool) bool {
 	in, ok := e.(*Instr)
-	return ok && in.Op == OpGlobalSet && !read[in.Global]
+	if !ok || in.Op != OpGlobalSet || read[in.Global] {
+		return false
+	}
+	for _, a := range in.Args {
+		if exprHasSideEffects(a) || !initConstructionPure(a) {
+			return false
+		}
+	}
+	return true
 }
 
 func destKey(d Dest) string {
@@ -702,32 +711,6 @@ func isDeadFreshMap(e Expr, live, freshMaps map[string]bool) bool {
 	return name != "" && !live[name] && freshMaps[name]
 }
 
-func noteFreshMapAssign(s Stmt, freshMaps map[string]bool) {
-	a, ok := s.(*Assign)
-	if !ok || len(a.Lhs) != 1 {
-		return
-	}
-	name := destKey(a.Lhs[0])
-	if name == "" {
-		return
-	}
-	in, ok := a.Rhs.(*Instr)
-	if ok && in.Op == OpCall && in.Func == "runtime.makemap" {
-		freshMaps[name] = true
-		return
-	}
-	// Copy aliases the map — neither name is an exclusive owner for DCE.
-	if n, ok := a.Rhs.(*Name); ok {
-		src := nameKey(n)
-		if src != "" {
-			delete(freshMaps, src)
-		}
-		delete(freshMaps, name)
-		return
-	}
-	delete(freshMaps, name)
-}
-
 func isDeadFreshComposite(e Expr, live, freshComposites map[string]bool) bool {
 	n, ok := e.(*Name)
 	if !ok {
@@ -735,34 +718,6 @@ func isDeadFreshComposite(e Expr, live, freshComposites map[string]bool) bool {
 	}
 	name := nameKey(n)
 	return name != "" && !live[name] && freshComposites[name]
-}
-
-// noteFreshCompositeAssign tracks locals that hold an exclusive fresh
-// struct/array allocation (struct.new* / array.new*). A copy to another name
-// aliases the object, so both names lose freshness — required so that
-// struct.set into an unread temp that aliases a live local is not dropped.
-func noteFreshCompositeAssign(s Stmt, fresh map[string]bool) {
-	a, ok := s.(*Assign)
-	if !ok || len(a.Lhs) != 1 {
-		return
-	}
-	name := destKey(a.Lhs[0])
-	if name == "" {
-		return
-	}
-	if isFreshCompositeAlloc(a.Rhs) {
-		fresh[name] = true
-		return
-	}
-	if n, ok := a.Rhs.(*Name); ok {
-		src := nameKey(n)
-		if src != "" {
-			delete(fresh, src)
-		}
-		delete(fresh, name)
-		return
-	}
-	delete(fresh, name)
 }
 
 func isFreshCompositeAlloc(e Expr) bool {
@@ -778,8 +733,232 @@ func isFreshCompositeAlloc(e Expr) bool {
 	return false
 }
 
-// noteHashableAssign updates hashable/itabOf for one statement in a forward scan.
-func noteHashableAssign(s Stmt, hashable, itabOf map[string]bool) {
+func isMakemapCall(e Expr) bool {
+	in, ok := e.(*Instr)
+	return ok && in.Op == OpCall && in.Func == "runtime.makemap"
+}
+
+// exclusiveFreshKind classifies a single-assignment alloc local.
+const (
+	freshKindNone = iota
+	freshKindMap
+	freshKindComposite
+)
+
+// analyzeExclusiveFresh finds locals that are assigned exactly once from
+// makemap / struct·array.new* and whose every use is only as the mutation
+// target of mapAssign / struct.set / array.set, or as the value of a
+// droppable dead global.set. Any other appearance (live global.set, call
+// arg, copy, struct/array element, return, …) disqualifies the local —
+// required so `live = s; s.X = 42` and `live = m; m[k] = v` keep mutations.
+func analyzeExclusiveFresh(seq *Seq, read map[string]bool) (freshMaps, freshComposites map[string]bool) {
+	freshMaps = map[string]bool{}
+	freshComposites = map[string]bool{}
+	if seq == nil {
+		return freshMaps, freshComposites
+	}
+	type cand struct {
+		assigns int
+		kind    int
+		bad     bool
+	}
+	cands := map[string]*cand{}
+	noteDef := func(name string, rhs Expr) {
+		if name == "" {
+			return
+		}
+		c := cands[name]
+		if c == nil {
+			c = &cand{}
+			cands[name] = c
+		}
+		c.assigns++
+		if c.assigns > 1 {
+			c.bad = true
+			c.kind = freshKindNone
+			return
+		}
+		switch {
+		case isMakemapCall(rhs):
+			c.kind = freshKindMap
+		case isFreshCompositeAlloc(rhs):
+			c.kind = freshKindComposite
+		default:
+			c.kind = freshKindNone
+			c.bad = true
+		}
+	}
+	var walkStmt func(Stmt)
+	var walkRegion func(Region)
+	var walkExprUses func(Expr, func(string))
+	walkExprUses = func(e Expr, use func(string)) {
+		if e == nil {
+			return
+		}
+		switch e := e.(type) {
+		case *Name:
+			if n := nameKey(e); n != "" {
+				use(n)
+			}
+		case *Instr:
+			for _, a := range e.Args {
+				walkExprUses(a, use)
+			}
+		}
+	}
+	markBad := func(name string) {
+		if name == "" {
+			return
+		}
+		c := cands[name]
+		if c == nil {
+			c = &cand{bad: true}
+			cands[name] = c
+			return
+		}
+		c.bad = true
+	}
+	// allowedTargetUse: name appears only as mutation target (map/struct/array set).
+	// allowedDeadStoreValue: name is value of global.set to unread global.
+	classifyInstrUses := func(in *Instr) {
+		if in == nil {
+			return
+		}
+		switch {
+		case in.Op == OpCall && in.Func == "runtime.mapAssign" && len(in.Args) >= 1:
+			// Arg0 (map) is an allowed target use; other args are ordinary uses.
+			for i, a := range in.Args {
+				if i == 0 {
+					continue
+				}
+				walkExprUses(a, markBad)
+			}
+			// Arg0: only OK if this local is a map candidate; recorded later as
+			// allowed when we finalize — do not markBad.
+		case in.Op == OpStructSet || in.Op == OpArraySet:
+			for i, a := range in.Args {
+				if i == 0 {
+					continue
+				}
+				walkExprUses(a, markBad)
+			}
+		case in.Op == OpGlobalSet:
+			if in.Global != "" && !read[in.Global] && canDropDeadGlobalSet(in, read) {
+				// Value args of a droppable dead store are allowed uses.
+				return
+			}
+			// Live (or impure) global.set: every name in args escapes.
+			for _, a := range in.Args {
+				walkExprUses(a, markBad)
+			}
+		default:
+			walkExprUses(in, markBad)
+		}
+	}
+	walkStmt = func(s Stmt) {
+		switch s := s.(type) {
+		case *Assign:
+			if len(s.Lhs) == 1 {
+				noteDef(destKey(s.Lhs[0]), s.Rhs)
+			} else {
+				for _, d := range s.Lhs {
+					// Multi-assign: treat as disqualifying redef for exclusivity.
+					if n := destKey(d); n != "" {
+						c := cands[n]
+						if c == nil {
+							c = &cand{}
+							cands[n] = c
+						}
+						c.assigns++
+						c.bad = true
+					}
+				}
+			}
+			if in, ok := s.Rhs.(*Instr); ok {
+				classifyInstrUses(in)
+			} else {
+				walkExprUses(s.Rhs, markBad)
+			}
+		case *ExprStmt:
+			if in, ok := s.X.(*Instr); ok {
+				classifyInstrUses(in)
+			} else {
+				walkExprUses(s.X, markBad)
+			}
+		case *Return:
+			for _, e := range s.Results {
+				walkExprUses(e, markBad)
+			}
+		case *Br:
+			walkExprUses(s.Cond, markBad)
+			for _, e := range s.Args {
+				walkExprUses(e, markBad)
+			}
+		case *VarDef, *Unreachable:
+			// no uses
+		case Region:
+			walkRegion(s)
+		default:
+			// Unknown stmt: mark every name mentioned as escaped.
+			mentioned := map[string]bool{}
+			markStmtNames(s, mentioned)
+			for n := range mentioned {
+				markBad(n)
+			}
+		}
+	}
+	walkRegion = func(r Region) {
+		if r == nil {
+			return
+		}
+		switch r := r.(type) {
+		case *Seq:
+			for _, s := range r.Stmts {
+				walkStmt(s)
+			}
+		case *Block:
+			walkRegion(r.Body)
+		case *Loop:
+			walkRegion(r.Body)
+		case *If:
+			walkExprUses(r.Cond, markBad)
+			walkRegion(r.Then)
+			walkRegion(r.Else)
+		case *Switch:
+			walkExprUses(r.Tag, markBad)
+			for _, c := range r.Cases {
+				walkRegion(c.Body)
+			}
+			walkRegion(r.Default)
+		case *Try:
+			walkRegion(r.Body)
+			walkRegion(r.Handler)
+		case *Dispatch:
+			for _, arm := range r.Arms {
+				walkRegion(arm)
+			}
+		}
+	}
+	walkRegion(seq)
+
+	for name, c := range cands {
+		if c.bad || c.assigns != 1 {
+			continue
+		}
+		switch c.kind {
+		case freshKindMap:
+			freshMaps[name] = true
+		case freshKindComposite:
+			freshComposites[name] = true
+		}
+	}
+	return freshMaps, freshComposites
+}
+
+// noteHashableAssign updates hashable/itabOf for one statement. Only
+// single-assignment locals keep the proof — a reassignment clears it so a
+// later unhashable key cannot ride a stale hashable bit.
+func noteHashableAssign(s Stmt, hashable, itabOf, assignedOnce map[string]bool) {
 	a, ok := s.(*Assign)
 	if !ok || len(a.Lhs) != 1 {
 		return
@@ -788,6 +967,12 @@ func noteHashableAssign(s Stmt, hashable, itabOf map[string]bool) {
 	if name == "" {
 		return
 	}
+	if assignedOnce[name] {
+		delete(hashable, name)
+		delete(itabOf, name)
+		return
+	}
+	assignedOnce[name] = true
 	if n, ok := a.Rhs.(*Name); ok {
 		src := nameKey(n)
 		if src != "" && itabOf[src] {
@@ -851,9 +1036,11 @@ func initConstructionPure(e Expr) bool {
 			OpI32DivS, OpI32DivU, OpI32RemS, OpI32RemU,
 			OpI64DivS, OpI64DivU, OpI64RemS, OpI64RemU,
 			OpArrayGet, OpArrayGetU, OpArrayGetS,
-			OpStructGet, OpStructGetU, OpStructGetS:
+			OpStructGet, OpStructGetU, OpStructGetS,
+			// ref.cast / ref.as_non_null can trap — never treat as pure.
+			OpRefCast, OpRefAsNonNull:
 			return false
-		case OpGlobalGet, OpRefNull, OpRefFunc, OpRefCast, OpRefAsNonNull,
+		case OpGlobalGet, OpRefNull, OpRefFunc,
 			OpRefIsNull, OpRefEq,
 			OpStructNew, OpStructNewDefault,
 			OpArrayNew, OpArrayNewDefault, OpArrayNewFixed, OpArrayNewData,

@@ -481,6 +481,243 @@ func TestScrubDeadGlobalStores_keepsNestedStructSetForLiveGlobal(t *testing.T) {
 	}
 }
 
+func TestScrubDeadGlobalStores_keepsMutationAfterEscapeToLiveGlobal(t *testing.T) {
+	// liveStruct = s; s.X = 42 — must keep the field write (audit repro A).
+	sT := &Ref{Null: true, Named: "$go.S"}
+	s := &Var{Name: "s", Typ: sT}
+	mod := &Module{
+		Types: []*TypeDef{
+			{Name: "$go.S", Kind: TypeStruct, Fields: []Field{
+				{Name: "X", Type: TypeI32, Mut: true},
+				{Name: "Y", Type: TypeI32, Mut: true},
+			}},
+		},
+		Globals: []*Global{
+			{Name: "liveStruct", Mut: true, Typ: sT},
+		},
+		Funcs: []*Func{
+			{Name: "main.run", Export: "run", Body: &Seq{Stmts: []Stmt{
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "pkg.init.0"}},
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "main.main"}},
+				&Return{},
+			}}},
+			{Name: "main.main", Body: &Seq{Stmts: []Stmt{
+				&Assign{Lhs: []Dest{{Name: "x"}}, Rhs: &Instr{Op: OpGlobalGet, Global: "liveStruct"}},
+				&Return{},
+			}}},
+			{Name: "pkg.init.0", Locals: []*Var{s}, Body: &Seq{Stmts: []Stmt{
+				&VarDef{Var: s},
+				&Assign{Lhs: []Dest{{Var: s, Name: "s"}}, Rhs: &Instr{
+					Op: OpStructNew, Type: sT, Args: []Expr{
+						&Const{Op: OpI32Const, I64: 1},
+						&Const{Op: OpI32Const, I64: 2},
+					},
+				}},
+				&ExprStmt{X: &Instr{Op: OpGlobalSet, Global: "liveStruct", Args: []Expr{&Name{Raw: "s", Var: s}}}},
+				&ExprStmt{X: &Instr{Op: OpStructSet, Field: "X", Args: []Expr{
+					&Name{Raw: "s", Var: s},
+					&Const{Op: OpI32Const, I64: 42},
+				}}},
+				&Return{},
+			}}},
+		},
+	}
+	PruneDeadInits(mod)
+	text := Format(mod)
+	if !strings.Contains(text, "struct.set") || !strings.Contains(text, "42") {
+		t.Fatalf("mutation after escape to liveStruct must be kept:\n%s", text)
+	}
+	if !strings.Contains(text, "global.set liveStruct") {
+		t.Fatalf("liveStruct store missing:\n%s", text)
+	}
+}
+
+func TestScrubDeadGlobalStores_keepsMapAssignAfterEscapeToLiveGlobal(t *testing.T) {
+	// liveMap = m; m["y"] = 2 — must keep mapAssign (audit repro B).
+	hmap := &Ref{Null: true, Named: "$go.hmap"}
+	iface := &Ref{Null: true, Named: "$go.iface"}
+	itabT := &Ref{Named: "$go.itab"}
+	m := &Var{Name: "m", Typ: hmap}
+	k := &Var{Name: "k", Typ: iface}
+	v := &Var{Name: "v", Typ: iface}
+	mod := &Module{
+		Types: []*TypeDef{
+			{Name: "$go.hmap", Kind: TypeStruct},
+			{Name: "$go.iface", Kind: TypeStruct},
+			{Name: "$go.itab", Kind: TypeStruct},
+		},
+		Globals: []*Global{
+			{Name: "liveMap", Mut: true, Typ: hmap},
+			{Name: "$go.itab.any.@.string", Typ: itabT},
+		},
+		Funcs: []*Func{
+			{Name: "main.run", Export: "run", Body: &Seq{Stmts: []Stmt{
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "pkg.init.0"}},
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "main.main"}},
+				&Return{},
+			}}},
+			{Name: "main.main", Body: &Seq{Stmts: []Stmt{
+				&Assign{Lhs: []Dest{{Name: "x"}}, Rhs: &Instr{Op: OpGlobalGet, Global: "liveMap"}},
+				&Return{},
+			}}},
+			{Name: "pkg.init.0", Locals: []*Var{m, k, v}, Body: &Seq{Stmts: []Stmt{
+				&VarDef{Var: m}, &VarDef{Var: k}, &VarDef{Var: v},
+				&Assign{Lhs: []Dest{{Var: m, Name: "m"}}, Rhs: &Instr{
+					Op: OpCall, Func: "runtime.makemap", Args: []Expr{&Const{Op: OpI32Const, I64: 0}},
+				}},
+				&ExprStmt{X: &Instr{Op: OpGlobalSet, Global: "liveMap", Args: []Expr{&Name{Raw: "m", Var: m}}}},
+				&Assign{Lhs: []Dest{{Var: k, Name: "k"}}, Rhs: &Instr{
+					Op: OpStructNew, Type: &Ref{Named: "$go.iface"}, Args: []Expr{
+						&Instr{Op: OpRefCast, Type: itabT, Args: []Expr{
+							&Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.string"},
+						}},
+						&Instr{Op: OpRefNull, Type: &Ref{Null: true, Heap: HeapAny}},
+					},
+				}},
+				&Assign{Lhs: []Dest{{Var: v, Name: "v"}}, Rhs: &Instr{
+					Op: OpStructNew, Type: &Ref{Named: "$go.iface"}, Args: []Expr{
+						&Instr{Op: OpRefCast, Type: itabT, Args: []Expr{
+							&Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.string"},
+						}},
+						&Instr{Op: OpRefNull, Type: &Ref{Null: true, Heap: HeapAny}},
+					},
+				}},
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "runtime.mapAssign", Args: []Expr{
+					&Name{Raw: "m", Var: m},
+					&Name{Raw: "k", Var: k},
+					&Name{Raw: "v", Var: v},
+				}}},
+				&Return{},
+			}}},
+			{Name: "runtime.makemap", Body: &Seq{Stmts: []Stmt{&Return{}}}},
+			{Name: "runtime.mapAssign", Body: &Seq{Stmts: []Stmt{&Return{}}}},
+		},
+	}
+	PruneDeadInits(mod)
+	text := Format(mod)
+	if !strings.Contains(text, "call runtime.mapAssign") {
+		t.Fatalf("mapAssign after escape to liveMap must be kept:\n%s", text)
+	}
+	if !strings.Contains(text, "global.set liveMap") {
+		t.Fatalf("liveMap store missing:\n%s", text)
+	}
+}
+
+func TestScrubDeadGlobalStores_keepsSideEffectingDeadGlobalSet(t *testing.T) {
+	// dead = sideEffect() must preserve the call even though dead is unread.
+	src := `low
+global mut dead.x i32
+global mut live.flag i32
+
+func export "run" main.run() {
+  call pkg.init.0()
+  call main.main()
+  return
+}
+
+func main.main() {
+  var x i32
+  x = global.get live.flag
+  return
+}
+
+func pkg.init.0() {
+  global.set dead.x call pkg.bump()
+  global.set live.flag 1
+  return
+}
+
+func pkg.bump() i32 {
+  return 1
+}
+`
+	mod, err := Parse("test.ir", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ScrubDeadGlobalStores(mod)
+	text := Format(mod)
+	if !strings.Contains(text, "call pkg.bump") {
+		t.Fatalf("side-effecting dead global.set RHS must be preserved:\n%s", text)
+	}
+}
+
+func TestScrubDeadGlobalStores_reassignedLocalNotHashable(t *testing.T) {
+	// A local first proven hashable then reassigned must not keep the bit
+	// (would drop a panicking unhashable mapAssign).
+	hmap := &Ref{Null: true, Named: "$go.hmap"}
+	iface := &Ref{Null: true, Named: "$go.iface"}
+	itabT := &Ref{Named: "$go.itab"}
+	mlit := &Var{Name: "mlit", Typ: hmap}
+	k := &Var{Name: "k", Typ: iface}
+	v := &Var{Name: "v", Typ: iface}
+	mod := &Module{
+		Types: []*TypeDef{
+			{Name: "$go.hmap", Kind: TypeStruct},
+			{Name: "$go.iface", Kind: TypeStruct},
+			{Name: "$go.itab", Kind: TypeStruct},
+		},
+		Globals: []*Global{
+			{Name: "dead.m", Mut: true, Typ: hmap},
+			{Name: "live.flag", Mut: true, Typ: TypeI32},
+			{Name: "$go.itab.any.@.string", Typ: itabT},
+			{Name: "$go.itab.any.@.[]int", Typ: itabT},
+		},
+		Funcs: []*Func{
+			{Name: "main.run", Export: "run", Body: &Seq{Stmts: []Stmt{
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "pkg.init.0"}},
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "main.main"}},
+				&Return{},
+			}}},
+			{Name: "main.main", Body: &Seq{Stmts: []Stmt{
+				&Assign{Lhs: []Dest{{Name: "x"}}, Rhs: &Instr{Op: OpGlobalGet, Global: "live.flag"}},
+				&Return{},
+			}}},
+			{Name: "pkg.init.0", Locals: []*Var{mlit, k, v}, Body: &Seq{Stmts: []Stmt{
+				&VarDef{Var: mlit}, &VarDef{Var: k}, &VarDef{Var: v},
+				&Assign{Lhs: []Dest{{Var: mlit, Name: "mlit"}}, Rhs: &Instr{
+					Op: OpCall, Func: "runtime.makemap", Args: []Expr{&Const{Op: OpI32Const, I64: 1}},
+				}},
+				// First: hashable string iface into k.
+				&Assign{Lhs: []Dest{{Var: k, Name: "k"}}, Rhs: &Instr{
+					Op: OpStructNew, Type: &Ref{Named: "$go.iface"}, Args: []Expr{
+						&Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.string"},
+						&Instr{Op: OpRefNull, Type: &Ref{Null: true, Heap: HeapAny}},
+					},
+				}},
+				// Reassign k to unhashable []int iface.
+				&Assign{Lhs: []Dest{{Var: k, Name: "k"}}, Rhs: &Instr{
+					Op: OpStructNew, Type: &Ref{Named: "$go.iface"}, Args: []Expr{
+						&Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.[]int"},
+						&Instr{Op: OpRefNull, Type: &Ref{Null: true, Heap: HeapAny}},
+					},
+				}},
+				&Assign{Lhs: []Dest{{Var: v, Name: "v"}}, Rhs: &Instr{
+					Op: OpStructNew, Type: &Ref{Named: "$go.iface"}, Args: []Expr{
+						&Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.string"},
+						&Instr{Op: OpRefNull, Type: &Ref{Null: true, Heap: HeapAny}},
+					},
+				}},
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "runtime.mapAssign", Args: []Expr{
+					&Name{Raw: "mlit", Var: mlit},
+					&Name{Raw: "k", Var: k},
+					&Name{Raw: "v", Var: v},
+				}}},
+				&ExprStmt{X: &Instr{Op: OpGlobalSet, Global: "dead.m", Args: []Expr{&Name{Raw: "mlit", Var: mlit}}}},
+				&ExprStmt{X: &Instr{Op: OpGlobalSet, Global: "live.flag", Args: []Expr{&Const{Op: OpI32Const, I64: 1}}}},
+				&Return{},
+			}}},
+			{Name: "runtime.makemap", Body: &Seq{Stmts: []Stmt{&Return{}}}},
+			{Name: "runtime.mapAssign", Body: &Seq{Stmts: []Stmt{&Return{}}}},
+		},
+	}
+	PruneDeadInits(mod)
+	text := Format(mod)
+	if !strings.Contains(text, "call runtime.mapAssign") {
+		t.Fatalf("mapAssign with reassigned (unhashable) key must be kept:\n%s", text)
+	}
+}
+
 func TestPruneEmptyInits_keepsDropOfSideEffectCall(t *testing.T) {
 	src := `low
 func export "run" main.run() {
