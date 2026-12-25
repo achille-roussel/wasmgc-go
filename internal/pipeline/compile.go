@@ -349,6 +349,9 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	// Drop packed type-name / Implements records for descriptors DCE removed.
 	desc.PruneDeadTypeNameTable(mod)
 	desc.PruneDeadImplementsTable(mod)
+	// Round 10: replace ReflectTypeAt / ReflectPointerTo br_tables with dense
+	// array lookups; pack large $go.fieldType.* if-chains into a shared table.
+	desc.CompactReflectTables(mod)
 	// Pack remaining live const struct tables (e.g. pow10Tab when floats are
 	// printed) after dead-init scrub so we do not keep side-effecting fill
 	// loops for write-only tables.

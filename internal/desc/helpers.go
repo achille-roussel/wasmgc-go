@@ -2368,21 +2368,36 @@ func buildIDDispatch(idV *ir.Var, ids []int32, thenFor func(id int32) ir.Stmt, f
 	return chain
 }
 
-// makeSliceBasicChecks emits shared len<0 / cap<len / cap<0 panics used by
-// ReflectMakeSlice before per-type dispatch.
+// makeSliceBasicChecks emits shared len/cap panics used by ReflectMakeSlice
+// once before per-type dispatch. Includes maxMakeElems (1<<28) so nocheck
+// arms need not repeat the engine-limit test (Round 10).
 func makeSliceBasicChecks(ln, cp *ir.Var) []ir.Stmt {
-	lenBad := &ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
-		&ir.Name{Raw: ln.Name, Var: ln},
-		&ir.Const{Op: ir.OpI32Const, I64: 0},
+	const maxMakeElems = 1 << 28
+	maxC := &ir.Const{Op: ir.OpI32Const, I64: maxMakeElems}
+	lenBad := &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
+		&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
+			&ir.Name{Raw: ln.Name, Var: ln},
+			&ir.Const{Op: ir.OpI32Const, I64: 0},
+		}},
+		&ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{
+			&ir.Name{Raw: ln.Name, Var: ln},
+			maxC,
+		}},
 	}}
 	capBad := &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
 		&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
 			&ir.Name{Raw: cp.Name, Var: cp},
 			&ir.Name{Raw: ln.Name, Var: ln},
 		}},
-		&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
-			&ir.Name{Raw: cp.Name, Var: cp},
-			&ir.Const{Op: ir.OpI32Const, I64: 0},
+		&ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
+			&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
+				&ir.Name{Raw: cp.Name, Var: cp},
+				&ir.Const{Op: ir.OpI32Const, I64: 0},
+			}},
+			&ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{
+				&ir.Name{Raw: cp.Name, Var: cp},
+				maxC,
+			}},
 		}},
 	}}
 	return []ir.Stmt{

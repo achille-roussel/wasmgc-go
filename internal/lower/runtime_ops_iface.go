@@ -1049,41 +1049,62 @@ func (rt *runtimeLower) expandStringSlice(s *ir.Assign, in *ir.Instr, n *int) ([
 	}
 	pre = append(pre, p...)
 
-	st := &ir.Ref{Named: "$go.string"}
-	sv := rt.newVar("ss", st)
-	loV := rt.newVar("lo", ir.TypeI32)
-	hiV := rt.newVar("hi", ir.TypeI32)
-	offV := rt.newVar("off", ir.TypeI32)
-	lenV := rt.newVar("len", ir.TypeI32)
-	dataV := rt.newVar("data", &ir.Ref{Named: "$go.bytes"})
-	nlenV := rt.newVar("nlen", ir.TypeI32)
-	noffV := rt.newVar("noff", ir.TypeI32)
-	for _, v := range []*ir.Var{sv, loV, hiV, offV, lenV, dataV, nlenV, noffV} {
-		pre = append(pre, &ir.VarDef{Var: v})
+	helper := rt.ensureStringSliceHelper()
+	pre = append(pre, &ir.Assign{
+		Lhs: s.Lhs,
+		Rhs: &ir.Instr{
+			Op:   ir.OpCall,
+			Func: helper,
+			Type: &ir.Ref{Named: "$go.string"},
+			Args: []ir.Expr{str, lo, hi},
+		},
+	})
+	return pre, nil
+}
+
+// ensureStringSliceHelper materializes $go.sliceStr(s, lo, hi) → string.
+// Preserves 0 <= lo <= hi <= len(s); new off = off+lo; new len = hi-lo.
+func (rt *runtimeLower) ensureStringSliceHelper() string {
+	const name = "$go.sliceStr"
+	if rt.mod.LookupFunc(name) != nil {
+		return name
 	}
-	pre = append(pre,
-		assignV(sv, str), assignV(loV, lo), assignV(hiV, hi),
-		assignV(dataV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "data", Args: []ir.Expr{useV(sv)}}),
-		assignV(offV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "off", Args: []ir.Expr{useV(sv)}}),
-		assignV(lenV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "len", Args: []ir.Expr{useV(sv)}}),
-	)
-	// bounds: 0 <= lo <= hi <= len
-	pre = append(pre, &ir.If{
-		Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(loV), useV(hiV)}},
-		Then: &ir.Seq{Stmts: rt.panicSliceB()},
-	})
-	pre = append(pre, &ir.If{
-		Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(hiV), useV(lenV)}},
-		Then: &ir.Seq{Stmts: rt.panicSliceB()},
-	})
-	pre = append(pre,
-		assignV(nlenV, &ir.Instr{Op: ir.OpI32Sub, Args: []ir.Expr{useV(hiV), useV(loV)}}),
-		assignV(noffV, &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{useV(offV), useV(loV)}}),
-		&ir.Assign{Lhs: s.Lhs, Rhs: &ir.Instr{
+	st := &ir.Ref{Named: "$go.string"}
+	s := &ir.Var{Name: "s", Typ: st}
+	lo := &ir.Var{Name: "lo", Typ: ir.TypeI32}
+	hi := &ir.Var{Name: "hi", Typ: ir.TypeI32}
+	offV := &ir.Var{Name: "off", Typ: ir.TypeI32}
+	lenV := &ir.Var{Name: "len", Typ: ir.TypeI32}
+	dataV := &ir.Var{Name: "data", Typ: &ir.Ref{Named: "$go.bytes"}}
+	use := func(v *ir.Var) ir.Expr { return &ir.Name{Raw: v.Name, Var: v} }
+	body := &ir.Seq{Stmts: []ir.Stmt{
+		&ir.VarDef{Var: offV}, &ir.VarDef{Var: lenV}, &ir.VarDef{Var: dataV},
+		assignV(dataV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "data", Args: []ir.Expr{use(s)}}),
+		assignV(offV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "off", Args: []ir.Expr{use(s)}}),
+		assignV(lenV, &ir.Instr{Op: ir.OpStructGet, Type: st, Field: "len", Args: []ir.Expr{use(s)}}),
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{use(lo), use(hi)}},
+			Then: &ir.Seq{Stmts: rt.panicSliceB()},
+		},
+		&ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{use(hi), use(lenV)}},
+			Then: &ir.Seq{Stmts: rt.panicSliceB()},
+		},
+		&ir.Return{Results: []ir.Expr{&ir.Instr{
 			Op:   ir.OpStructNew,
 			Type: st,
-			Args: []ir.Expr{useV(dataV), useV(noffV), useV(nlenV)},
-		}},
-	)
-	return pre, nil
+			Args: []ir.Expr{
+				use(dataV),
+				&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{use(offV), use(lo)}},
+				&ir.Instr{Op: ir.OpI32Sub, Args: []ir.Expr{use(hi), use(lo)}},
+			},
+		}}},
+	}}
+	rt.mod.Funcs = append(rt.mod.Funcs, &ir.Func{
+		Name:    name,
+		Params:  []*ir.Var{s, lo, hi},
+		Results: []ir.Type{st},
+		Body:    body,
+	})
+	return name
 }
