@@ -348,6 +348,16 @@ func TestM5ClosureMutE2E(t *testing.T) {
 	runM2(t, "closure_mut", "2\n", 8192)
 }
 
+// Type-switch case vars must sync into capture cells (assignLocalSync).
+// Bare assignVar left the cell at the preamble zero so post-capture reads
+// saw nil (go/types MapType later().describef(e.Key)).
+func TestM5TypeSwitchCaptureE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM2(t, "typeswitch_capture", "ok\n", 8192)
+}
+
 func TestM5StrConcatE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
