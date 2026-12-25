@@ -2,6 +2,7 @@ package ir
 
 import (
 	"math"
+	"sort"
 	"strings"
 )
 
@@ -53,7 +54,16 @@ func dedupFuncsOnce(m *Module) bool {
 
 	canonOf := map[string]string{} // duplicate name → canonical name
 	drop := map[string]bool{}
-	for _, idxs := range groups {
+	// Visit signature groups in sorted key order so the pass is deterministic
+	// even when map iteration order varies (groups themselves already list
+	// Funcs indices in ascending order from the scan above).
+	sigKeys := make([]sigKey, 0, len(groups))
+	for k := range groups {
+		sigKeys = append(sigKeys, k)
+	}
+	sort.Slice(sigKeys, func(i, j int) bool { return sigKeys[i] < sigKeys[j] })
+	for _, k := range sigKeys {
+		idxs := groups[k]
 		if len(idxs) < 2 {
 			continue
 		}

@@ -614,7 +614,13 @@ func (g *gen) attachMonoAppliedTypes() {
 	if tab == nil {
 		return
 	}
-	for _, inst := range tab.ByName {
+	names := make([]string, 0, len(tab.ByName))
+	for name := range tab.ByName {
+		names = append(names, name)
+	}
+	sortStrings(names)
+	for _, name := range names {
+		inst := tab.ByName[name]
 		if inst == nil || len(inst.Subst) == 0 || inst.Origin == nil {
 			continue
 		}
@@ -1250,8 +1256,13 @@ func (g *gen) emitAll() error {
 		}
 		ifaceMethods[ifaceKey] = g.filterIfaceMethods(ms)
 	}
-	for ifaceKey, ms := range ifaceMethods {
-		if err := g.emitItabType(ifaceKey, ms); err != nil {
+	ifaceKeys := make([]string, 0, len(ifaceMethods))
+	for ifaceKey := range ifaceMethods {
+		ifaceKeys = append(ifaceKeys, ifaceKey)
+	}
+	sortStrings(ifaceKeys)
+	for _, ifaceKey := range ifaceKeys {
+		if err := g.emitItabType(ifaceKey, ifaceMethods[ifaceKey]); err != nil {
 			return err
 		}
 	}
@@ -1350,7 +1361,12 @@ func (g *gen) emitMissingItabTypes() error {
 		}
 		return g.emitItabType(ifaceKey, g.filterIfaceMethods(ms))
 	}
+	neededKeys := make([]string, 0, len(needed))
 	for ifaceKey := range needed {
+		neededKeys = append(neededKeys, ifaceKey)
+	}
+	sortStrings(neededKeys)
+	for _, ifaceKey := range neededKeys {
 		iface := g.lookupIface(ifaceKey)
 		if iface == nil && ifaceKey == "error" {
 			iface = errorInterface()
@@ -1359,7 +1375,12 @@ func (g *gen) emitMissingItabTypes() error {
 			return err
 		}
 	}
+	sanKeys := make([]string, 0, len(neededSan))
 	for san := range neededSan {
+		sanKeys = append(sanKeys, san)
+	}
+	sortStrings(sanKeys)
+	for _, san := range sanKeys {
 		if g.mod.LookupType("$go.itabtype."+san) != nil {
 			continue
 		}

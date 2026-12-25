@@ -2,6 +2,7 @@ package codegen
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
@@ -151,6 +152,7 @@ func typeSelfRef(td *ir.TypeDef) bool {
 
 func (g *gen) typeDepGraph() map[string][]string {
 	deps := map[string][]string{}
+	seenEdge := map[string]map[string]bool{}
 	add := func(from, to string) {
 		if from == "" || to == "" || from == to {
 			return
@@ -158,6 +160,13 @@ func (g *gen) typeDepGraph() map[string][]string {
 		if g.m.LookupType(to) == nil {
 			return // prelude / abstract
 		}
+		if seenEdge[from] == nil {
+			seenEdge[from] = map[string]bool{}
+		}
+		if seenEdge[from][to] {
+			return
+		}
+		seenEdge[from][to] = true
 		deps[from] = append(deps[from], to)
 	}
 	for _, td := range g.m.Types {
@@ -186,30 +195,42 @@ func (g *gen) typeDepGraph() map[string][]string {
 			deps[td.Name] = nil
 		}
 	}
+	// Stable edge order so Tarjan / Kahn do not depend on InternType order.
+	for _, tos := range deps {
+		sort.Strings(tos)
+	}
 	return deps
 }
 
 // orderedTypeSCCs returns SCCs in dependency-first order. Clos/cell types
 // are preferred early so open-base subtypes see them.
+//
+// All tie-breaks are lexicographic so Wasm type indices are independent of
+// InternType insertion order (map iteration / package lower order).
 func (g *gen) orderedTypeSCCs(deps map[string][]string) [][]string {
-	var names []string
-	seen := map[string]bool{}
 	prefer := func(n string) bool {
 		return n == "$go.clos" || strings.HasPrefix(n, "$go.cell.")
 	}
+	names := make([]string, 0, len(g.m.Types))
+	seen := map[string]bool{}
 	for _, td := range g.m.Types {
-		if prefer(td.Name) && !seen[td.Name] {
-			names = append(names, td.Name)
-			seen[td.Name] = true
+		if td == nil || td.Name == "" || seen[td.Name] {
+			continue
 		}
+		seen[td.Name] = true
+		names = append(names, td.Name)
 	}
-	for _, td := range g.m.Types {
-		if !seen[td.Name] {
-			names = append(names, td.Name)
-			seen[td.Name] = true
+	sort.SliceStable(names, func(i, j int) bool {
+		pi, pj := prefer(names[i]), prefer(names[j])
+		if pi != pj {
+			return pi
 		}
-	}
+		return names[i] < names[j]
+	})
 	sccs := tarjanSCC(names, deps)
+	for i := range sccs {
+		sort.Strings(sccs[i])
+	}
 	indexOf := map[string]int{}
 	for i, scc := range sccs {
 		for _, n := range scc {
@@ -219,12 +240,17 @@ func (g *gen) orderedTypeSCCs(deps map[string][]string) [][]string {
 	indeg := make([]int, len(sccs))
 	edges := make([][]int, len(sccs))
 	edgeSet := map[[2]int]bool{}
-	for from, tos := range deps {
+	fromKeys := make([]string, 0, len(deps))
+	for from := range deps {
+		fromKeys = append(fromKeys, from)
+	}
+	sort.Strings(fromKeys)
+	for _, from := range fromKeys {
 		fi, fok := indexOf[from]
 		if !fok {
 			continue
 		}
-		for _, to := range tos {
+		for _, to := range deps[from] {
 			ti, tok := indexOf[to]
 			if !tok || fi == ti {
 				continue
@@ -239,33 +265,56 @@ func (g *gen) orderedTypeSCCs(deps map[string][]string) [][]string {
 			indeg[fi]++
 		}
 	}
-	var q []int
+	for i := range edges {
+		sort.Ints(edges[i])
+	}
+	// Kahn with a sorted ready set: among indegree-0 SCCs, emit the one
+	// whose lexicographically-smallest member name is smallest.
+	sccKey := make([]string, len(sccs))
+	for i, scc := range sccs {
+		if len(scc) == 0 {
+			continue
+		}
+		sccKey[i] = scc[0] // members already sorted
+	}
+	var ready []int
 	for i, d := range indeg {
 		if d == 0 {
-			q = append(q, i)
+			ready = append(ready, i)
 		}
 	}
+	sort.Slice(ready, func(a, b int) bool { return sccKey[ready[a]] < sccKey[ready[b]] })
 	var ordered [][]string
 	seenSCC := make([]bool, len(sccs))
-	for len(q) > 0 {
-		i := q[0]
-		q = q[1:]
+	for len(ready) > 0 {
+		i := ready[0]
+		ready = ready[1:]
 		if seenSCC[i] {
 			continue
 		}
 		seenSCC[i] = true
 		ordered = append(ordered, sccs[i])
+		var newly []int
 		for _, j := range edges[i] {
 			indeg[j]--
 			if indeg[j] == 0 {
-				q = append(q, j)
+				newly = append(newly, j)
 			}
 		}
-	}
-	for i, scc := range sccs {
-		if !seenSCC[i] {
-			ordered = append(ordered, scc)
+		if len(newly) > 0 {
+			ready = append(ready, newly...)
+			sort.Slice(ready, func(a, b int) bool { return sccKey[ready[a]] < sccKey[ready[b]] })
 		}
+	}
+	var rest []int
+	for i := range sccs {
+		if !seenSCC[i] {
+			rest = append(rest, i)
+		}
+	}
+	sort.Slice(rest, func(a, b int) bool { return sccKey[rest[a]] < sccKey[rest[b]] })
+	for _, i := range rest {
+		ordered = append(ordered, sccs[i])
 	}
 	return ordered
 }
@@ -288,7 +337,7 @@ func tarjanSCC(names []string, deps map[string][]string) [][]string {
 		idx++
 		stack = append(stack, v)
 		onstack[v] = true
-		for _, w := range deps[v] {
+		for _, w := range deps[v] { // deps[v] is sorted
 			if !inNames[w] {
 				continue
 			}
