@@ -553,6 +553,11 @@ func (g *gen) emitFunc(f *ir.Func) (wasm.Code, error) {
 }
 
 func (g *gen) addDeclarativeRefFuncs() {
+	// Only ref.func in function bodies needs an explicit declarative
+	// element entry. ref.func in global (constant) initializers
+	// implicitly declares its target (Wasm function-references rule);
+	// listing those too inflates the element section ~4 B per index
+	// under the old flags=7 encoding.
 	seen := map[uint32]bool{}
 	var idxs []uint32
 	add := func(name string) {
@@ -570,28 +575,8 @@ func (g *gen) addDeclarativeRefFuncs() {
 			}
 		})
 	}
-	for _, gl := range g.m.Globals {
-		if gl.Init != nil {
-			walkInit(gl.Init, func(e ir.Expr) {
-				if in, ok := e.(*ir.Instr); ok && in.Op == ir.OpRefFunc {
-					add(in.Func)
-				}
-			})
-		}
-	}
 	if len(idxs) > 0 {
 		g.wm.AddDeclarativeFuncs(idxs...)
 	}
 }
 
-func walkInit(e ir.Expr, fn func(ir.Expr)) {
-	if e == nil {
-		return
-	}
-	fn(e)
-	if in, ok := e.(*ir.Instr); ok {
-		for _, a := range in.Args {
-			walkInit(a, fn)
-		}
-	}
-}

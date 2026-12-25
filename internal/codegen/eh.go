@@ -49,7 +49,7 @@ func (g *gen) ensureEHTypes() {
 			wasm.Field(wasm.StorageVal(wasm.Ref(wasm.TypeIndexHeap(clos))), false),
 			wasm.Field(wasm.StorageVal(wasm.RefNull(wasm.TypeIndexHeap(deferIdx))), true),
 		)
-		g.types.ByName["$go.defer"] = g.wm.AddRecGroup(wasm.Rec(wasm.SubFinal([]uint32{obj}, comp)))
+		g.types.ByName["$go.defer"] = g.wm.AddRecGroup(wasm.Singleton(wasm.SubFinal([]uint32{obj}, comp)))
 	}
 	if _, ok := g.types.ByName["$go.g"]; !ok {
 		panicIdx := g.types.ByName["$go.panicObj"]

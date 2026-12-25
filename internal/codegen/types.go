@@ -63,7 +63,8 @@ func (g *gen) emitPrelude() {
 		wasm.Field(wasm.StorageVal(wasm.RefNull(wasm.TypeIndexHeap(panicIdx))), false), // next
 		wasm.Field(wasm.StorageVal(wasm.I32()), false),                                   // depth
 	)
-	got := g.wm.AddRecGroup(wasm.Rec(wasm.SubFinal([]uint32{obj}, panicComp)))
+	// Unary self-ref: Singleton omits the (rec 1 …) header (2 bytes).
+	got := g.wm.AddRecGroup(wasm.Singleton(wasm.SubFinal([]uint32{obj}, panicComp)))
 	g.types.ByName["$go.panicObj"] = got
 }
 
@@ -421,7 +422,14 @@ func (g *gen) emitTypeRecGroup(members []string) error {
 			g.types.FuncSig[sigKey(params, results)] = base + uint32(len(subs)-1)
 		}
 	}
-	got := g.wm.AddRecGroup(wasm.Rec(subs...))
+	var group wasm.RecGroup
+	if len(subs) == 1 {
+		// Unary self-ref / singleton SCC: omit (rec 1 …) header.
+		group = wasm.Singleton(subs[0])
+	} else {
+		group = wasm.Rec(subs...)
+	}
+	got := g.wm.AddRecGroup(group)
 	if got != base {
 		return fmt.Errorf("codegen: rec group base mismatch for %v", members)
 	}
@@ -499,7 +507,7 @@ func (g *gen) addTypeDef(td *ir.TypeDef) (uint32, error) {
 				wasm.Field(wasm.StorageVal(wasm.Ref(wasm.TypeIndexHeap(clos))), false),
 				wasm.Field(wasm.StorageVal(wasm.RefNull(wasm.TypeIndexHeap(deferIdx))), true),
 			)
-			return g.wm.AddRecGroup(wasm.Rec(wasm.SubFinal([]uint32{obj}, comp))), nil
+			return g.wm.AddRecGroup(wasm.Singleton(wasm.SubFinal([]uint32{obj}, comp))), nil
 		}
 		fields := make([]wasm.FieldType, 0, len(td.Fields))
 		for _, f := range td.Fields {
@@ -533,9 +541,8 @@ func (g *gen) addTypeDef(td *ir.TypeDef) (uint32, error) {
 		if err != nil {
 			return 0, err
 		}
-		idx := g.wm.AddFuncType(params, results)
-		g.types.FuncSig[sigKey(params, results)] = idx
-		return idx, nil
+		// Reuse structurally identical function types (Binaryen-style).
+		return g.internFuncType(params, results), nil
 	default:
 		return 0, fmt.Errorf("codegen: unknown type kind for %s", td.Name)
 	}

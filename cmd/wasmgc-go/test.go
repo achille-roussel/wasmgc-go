@@ -11,6 +11,7 @@ import (
 
 	"github.com/achille-roussel/wasmgc-go/internal/pipeline"
 	"github.com/achille-roussel/wasmgc-go/internal/stdlib"
+	"github.com/achille-roussel/wasmgc-go/internal/wasmopt"
 	"github.com/achille-roussel/wasmgc-go/testdata/gotest"
 )
 
@@ -23,8 +24,16 @@ func cmdTest(args []string) int {
 	goroot := fs.String("goroot", "", "override materialized GOROOT")
 	timeout := fs.Duration("timeout", 120*time.Second, "per-package run timeout")
 	skipDir := fs.String("skipdir", "", "directory of per-package skip.txt trees (default: testdata/gotest/stdlib)")
+	optFlag := fs.String("opt", "none", "wasm-opt post-pass: none|auto|s|z (default none)")
+	wasmOptBin := fs.String("wasm-opt", "", "path to wasm-opt (default: WASM_OPT or PATH)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
+	}
+
+	optLevel, err := parseOptFlag(*optFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
 	}
 
 	pkgs := fs.Args()
@@ -87,6 +96,8 @@ func cmdTest(args []string) int {
 			Verbose:    *verbose,
 			Short:      *short,
 			Timeout:    *timeout,
+			OptLevel:   optLevel,
+			WasmOptBin: *wasmOptBin,
 		})
 		if code != 0 {
 			failed = 1
@@ -106,6 +117,8 @@ type packageTestOpts struct {
 	Verbose    bool
 	Short      bool
 	Timeout    time.Duration
+	OptLevel   wasmopt.Level
+	WasmOptBin string
 }
 
 func runPackageTest(opts packageTestOpts) int {
@@ -141,8 +154,14 @@ func runPackageTest(opts packageTestOpts) int {
 	_ = tp
 	printWarnings(res.Warnings)
 
+	wasmBytes, err := applyWasmOpt(res.Wasm, opts.OptLevel, opts.WasmOptBin, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "FAIL\t%s\t[%v]\n", opts.ImportPath, err)
+		return 1
+	}
+
 	wasmPath := filepath.Join(work, "test.wasm")
-	if err := os.WriteFile(wasmPath, res.Wasm, 0o644); err != nil {
+	if err := os.WriteFile(wasmPath, wasmBytes, 0o644); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}

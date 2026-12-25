@@ -371,13 +371,18 @@ func (m *Module) SetStart(funcIdx uint32) {
 }
 
 // AddDeclarativeFuncs adds a declarative element segment of funcrefs
-// (needed so ref.func is valid for those indices).
+// (needed so ref.func in code is valid for those indices).
+// Encoded as flags=3 (elemkind + vec(funcidx)) — not flags=7 ref.func
+// expressions — so each index is a bare LEB128 instead of
+// ref.func + idx + end.
+//
+// Only pass function indices that appear in ref.func inside function
+// bodies. ref.func in constant expressions (global inits) implicitly
+// declares its target and must not be listed here.
 func (m *Module) AddDeclarativeFuncs(funcIdxs ...uint32) {
 	m.Elements = append(m.Elements, Element{
 		Mode:     ElemDeclarative,
-		Type:     FuncRef(),
 		FuncIdxs: append([]uint32(nil), funcIdxs...),
-		HasType:  true,
 	})
 }
 

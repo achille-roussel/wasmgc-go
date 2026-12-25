@@ -61,6 +61,7 @@ go install ./cmd/wasmgc-go
 cd cmd/wasmgc-go/testdata/println
 wasmgc-go run .
 wasmgc-go build -o hello.wasm .
+wasmgc-go build -opt=z -o hello.opt.wasm .   # optional Binaryen post-pass
 ./hello.wasm.js
 cd -
 
@@ -113,18 +114,38 @@ python3 -m http.server 8080
 ## Binary sizes
 
 Recorded names-off Wasm sizes from [`testdata/size/sizes.txt`](testdata/size/sizes.txt)
-(bytes):
+(bytes), without `wasm-opt` (`-opt=none`, the default):
 
 | Program | Size |
 |---|---:|
-| empty `main` | 371 |
-| builtin `println` | 1,779 |
-| `fmt` hello | 63,299 |
-| `fmt` + map | 95,443 |
-| `fmt` + float | 177,364 |
-| `fmt` + quote | 87,133 |
+| empty `main` | 369 |
+| builtin `println` | 1,544 |
+| `fmt` hello | 58,104 |
+| `fmt` + map | 89,040 |
+| `fmt` + float | 166,789 |
+| `fmt` + quote | 81,078 |
+| `json_roundtrip` | 906,617 |
 
 Hard CI ceilings are in [`testdata/size/budgets.txt`](testdata/size/budgets.txt).
+
+### Optional `wasm-opt` post-pass
+
+`wasmgc-go build` accepts `-opt=none|auto|s|z` (default **`none`** so CI and
+size corpus stay independent of whether Binaryen is installed):
+
+| Flag | Behavior |
+|---|---|
+| `-opt=none` | Skip (default). Fast, deterministic, no external deps. |
+| `-opt=auto` | Run `wasm-opt -Oz` if `wasm-opt` is on `PATH`, else skip. |
+| `-opt=s` | `wasm-opt -Os` (error with install hint if missing). |
+| `-opt=z` | `wasm-opt -Oz` (error with install hint if missing). |
+
+Override the binary with `-wasm-opt=/path/to/wasm-opt` or `$WASM_OPT`.
+`run` / `test` also accept `-opt` but default to `none` so dev loops stay fast.
+
+On large programs (`json_roundtrip`, examples), `-opt=z` typically cuts **~35%**
+off the names-off Wasm. Install Binaryen from
+https://github.com/WebAssembly/binaryen/releases (v134+ for Wasm GC + EH).
 
 ## Test coverage
 

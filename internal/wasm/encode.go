@@ -278,13 +278,17 @@ func encodeElement(buf []byte, el Element) ([]byte, error) {
 		return buf, nil
 
 	case ElemDeclarative:
-		if useExprs || el.HasType {
+		// Prefer compact flags=3 (elemkind + vec(funcidx)) for funcref
+		// segments without custom exprs. flags=7 (reftype + vec(expr))
+		// costs ~4 B per entry (ref.func + idx + end) vs 1–2 B LEB.
+		if useExprs {
 			buf = append(buf, 0x07)
 			buf = el.Type.encode(buf)
-			if useExprs {
-				return encodeElemExprs(buf, el)
-			}
-			// Declarative with type + funcidxs: encode as ref.func exprs.
+			return encodeElemExprs(buf, el)
+		}
+		if el.HasType && !el.Type.Equal(FuncRef()) {
+			buf = append(buf, 0x07)
+			buf = el.Type.encode(buf)
 			buf = AppendU32(buf, uint32(len(el.FuncIdxs)))
 			for _, f := range el.FuncIdxs {
 				buf = append(buf, OpRefFunc)
@@ -294,7 +298,7 @@ func encodeElement(buf []byte, el Element) ([]byte, error) {
 			return buf, nil
 		}
 		buf = append(buf, 0x03)
-		buf = append(buf, 0x00)
+		buf = append(buf, 0x00) // elemkind funcref
 		buf = AppendU32(buf, uint32(len(el.FuncIdxs)))
 		for _, f := range el.FuncIdxs {
 			buf = AppendU32(buf, f)

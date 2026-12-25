@@ -5,8 +5,6 @@
 # cut hello ~294 KiB → ~248 KiB (#73). unitLookup (no package-level unitMap)
 # drops map runtime from os→io/fs→time init: hello ~248 KiB → ~230 KiB.
 # Remaining gap vs same-env #65 (~175 KiB): fmt/reflect/panic-assert growth.
-empty_main	512
-println	2300
 # Round 1 (#95): blank dead Interface kinds and fmt float paths.
 # hello ~250→169 KiB, quote ~265→184, map ~298→218; float stayed ~291.
 # Round 2 (#96): packed ReflectTypeName / ReflectImplements tables, Println-only
@@ -54,8 +52,13 @@ println	2300
 # freq type/global indices; strlit pool.
 # json ~1008→909 KiB; browser ~1231→1099 KiB; node ~1662→1492 KiB;
 # float ~176→167 KiB.
-m8_fmt_hello	60000
-m8_fmt_map	91500
-m8_fmt_float	170000
-m8_fmt_quote	83500
-json_roundtrip	930000
+# Compact Type/Element encoding: declarative elem flags=3 + code-only
+# ref.func declare set (Element 8430→224); func-type intern + unary Singleton
+# rec. json ~917→907 KiB (-opt=none); -opt=z ≈619 KiB (~32%).
+empty_main	512
+println	2000
+m8_fmt_hello	59500
+m8_fmt_map	90500
+m8_fmt_float	169000
+m8_fmt_quote	82500
+json_roundtrip	920000
