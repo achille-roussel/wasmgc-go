@@ -45,6 +45,12 @@ func TestGoTestFuncPackageDetection(t *testing.T) {
 	if got := irFuncPackage("encoding.json.TestEncodeBytekind"); got != "encoding.json" {
 		t.Fatalf("pkg = %q", got)
 	}
+	if got := irFuncPackage("encoding.json.init.0"); got != "encoding.json" {
+		t.Fatalf("init pkg = %q", got)
+	}
+	if got := irFuncPackage("encoding.json.init"); got != "encoding.json" {
+		t.Fatalf("init pkg = %q", got)
+	}
 	if got := irFuncPackage("(*time.Time).UnmarshalJSON"); got != "time" {
 		t.Fatalf("method pkg = %q", got)
 	}

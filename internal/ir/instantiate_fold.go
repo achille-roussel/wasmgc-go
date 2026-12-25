@@ -3,12 +3,12 @@ package ir
 import "strings"
 
 // foldMakeTimeArshaler replaces makeTimeArshaler with an identity when neither
-// time.Time nor time.Duration is value-instantiated. The function's only job is
-// to install time-specific marshal closures when t equals a TypeFor token; if
-// those types never exist as values, returning fncs unchanged is sound and
-// lets DCE drop ~120 KiB of time.
+// time.Time nor time.Duration is ReflectReachable. Instantiated alone is not
+// enough: time.Now().UTC() Instantiates time.Time without ever exposing it to
+// any/reflect/json. Returning fncs unchanged is sound and lets DCE drop
+// time.parse (~15 KiB+) from browser-app / node-cli.
 func foldMakeTimeArshaler(m *Module, s *InstantiatedSet) bool {
-	if timeTypesInstantiated(s) {
+	if timeTypesReflectReachable(s) {
 		return false
 	}
 	changed := false
@@ -50,10 +50,12 @@ func refTypeName(t Type) string {
 	return ""
 }
 
-// foldMakeDefaultBytesKind blanks Elem().Kind()==Uint8 arms in makeDefaultArshaler
-// when no Instantiated slice/array has a Uint8 element (and dyn reflect cannot
-// mint one).
+// timeTypesInstantiated reports Instantiated time values (Round 9). Prefer
+// timeTypesReflectReachable for arshaler folds (Round 11).
 func timeTypesInstantiated(s *InstantiatedSet) bool {
+	if s == nil {
+		return false
+	}
 	for _, k := range []string{"time.Time", "*time.Time", "time.Duration", "*time.Duration"} {
 		if s.Instantiated[k] {
 			return true
@@ -62,6 +64,10 @@ func timeTypesInstantiated(s *InstantiatedSet) bool {
 	return false
 }
 
+// foldMakeDefaultBytesKind blanks Elem().Kind()==Uint8 arms in makeDefaultArshaler
+// when no Instantiated slice/array has a Uint8 element (Round 9). ReflectReachable
+// may include []uint8 via fmt/error field closure without the app marshaling
+// []byte through json — keep Instantiated (+ stdlib buffer skips) for this fold.
 func foldMakeDefaultBytesKind(m *Module, s *InstantiatedSet) bool {
 	if s.HasUint8Elem || hasByteSliceKey(s.Instantiated) {
 		return false
@@ -193,7 +199,9 @@ func isGlobalSetTo(e Expr, targets map[string]bool) bool {
 
 // pruneNonInstantiatedAssertArms blanks iface→iface / error TypeAssert arms
 // whose concrete C is not Instantiated. Sound because TypeAssert inspects a
-// live reflect.Value / iface payload — a non-Instantiated C can never match.
+// live iface payload — a non-Instantiated C can never match. Still gated on
+// Instantiated (not ReflectReachable): non-reflection iface asserts must keep
+// arms for Instantiated concretes that never enter reflect.
 func pruneNonInstantiatedAssertArms(m *Module, s *InstantiatedSet) bool {
 	if m == nil || s == nil {
 		return false
@@ -300,13 +308,14 @@ func blankDeadPackageInits(m *Module, s *InstantiatedSet) bool {
 			continue
 		}
 		// makeBytesArshaler still needs StdEncoding / hex tables when Uint8
-		// elems are Instantiated — blanking init leaves those globals nil and
-		// AppendEncode nil-derefs. StdEncoding / Location existing as package
-		// globals does not by itself keep these inits.
+		// elems are ReflectReachable — blanking init leaves those globals nil
+		// and AppendEncode nil-derefs.
 		if bytesLive && (pkg == "encoding.base64" || pkg == "encoding.base32" || pkg == "encoding.hex") {
 			continue
 		}
-		if pkg == "time" && timeTypesInstantiated(s) {
+		// Keep time.init when time types are ReflectReachable (json time) OR
+		// Instantiated values still read package globals (time.Now → localLoc).
+		if pkg == "time" && (timeTypesReflectReachable(s) || timeTypesInstantiated(s)) {
 			continue
 		}
 		// If any package global is still read, init must run (StdEncoding,
@@ -485,7 +494,12 @@ func isDeadTypeForCall(e Expr, s *InstantiatedSet) bool {
 	if !ok || in.Op != OpCall || !strings.HasPrefix(in.Func, "reflect.TypeFor$") {
 		return false
 	}
-	key := strings.TrimPrefix(in.Func, "reflect.TypeFor$")
+	key := normalizeTypeForKey(strings.TrimPrefix(in.Func, "reflect.TypeFor$"))
+	// Keep TypeFor[T] when T is ReflectReachable (inspected/escaped) even if
+	// T was never value-Instantiated — NumField/Field need the token + metadata.
+	if typeReflectReachable(s, key) {
+		return false
+	}
 	return !concreteInstantiated(s.Instantiated, key)
 }
 
@@ -511,13 +525,17 @@ func collectNameUses(r Region, used map[string]bool) {
 }
 
 // pruneReflectTypeArms blanks ReflectTypeAt / ReflectMakeSlice / ReflectNew /
-// ReflectPointerTo switch arms whose concrete type is not Instantiated.
+// ReflectPointerTo switch arms whose concrete type is not ReflectReachable.
 // Sound: those helpers only run on live reflect.Type / reflect.Value payloads;
-// a non-Instantiated T can never appear. Blanking removes global.get of
+// a non-ReflectReachable T can never appear. Blanking removes global.get of
 // $go.type.T so dropUnreferencedTypeGlobals can reclaim descriptors.
 func pruneReflectTypeArms(m *Module, s *InstantiatedSet) bool {
 	if m == nil || s == nil {
 		return false
+	}
+	rr := s.ReflectReachable
+	if rr == nil {
+		rr = s.Instantiated
 	}
 	idToKey := typeIDToKey(m)
 	kinds := typeKeyKind(m)
@@ -538,25 +556,52 @@ func pruneReflectTypeArms(m *Module, s *InstantiatedSet) bool {
 		{"runtime.ReflectSliceOf", false, typeNull},
 		{"runtime.ReflectMapOfEmpty", false, typeNull},
 	}
+	// When SliceOf/MapOf/MakeSlice are reachable, their arm tables are the
+	// only place []int / map[K]V get allocated. Those types are often NOT in
+	// Instantiated (ReflectMakeSlice is skipped by isReflectTypeTableFunc),
+	// so pruning by Instantiated|RR breaks m9_reflect_make. Skip arm pruning
+	// for dyn constructors while DynMake/SliceOf is live.
+	// ReflectNew: keep Instantiated arms too (m9_reflect_nested_array New+Set).
+	skipDynArms := s.ReflectDynMake || s.SliceOfReachable || s.DynReflect
+	instOrRR := map[string]bool{}
+	for k := range rr {
+		instOrRR[k] = true
+	}
+	for k := range s.Instantiated {
+		instOrRR[k] = true
+	}
 	for _, t := range targets {
 		f := m.LookupFunc(t.name)
 		if f == nil || f.Body == nil {
 			continue
 		}
-		if pruneReflectArmsInRegion(f.Body, s.Instantiated, idToKey, kinds, t.byGlobal, t.nullTy) {
+		live := rr
+		switch t.name {
+		case "runtime.ReflectMakeSlice", "runtime.ReflectMakeMap",
+			"runtime.ReflectSliceOf", "runtime.ReflectMapOfEmpty":
+			if skipDynArms {
+				continue
+			}
+		case "runtime.ReflectNew":
+			live = instOrRR
+		}
+		if pruneReflectArmsInRegion(f.Body, live, idToKey, kinds, t.byGlobal, t.nullTy) {
 			changed = true
 		}
 	}
 	if stubDeadFieldTypeHelpers(m, s) {
 		changed = true
 	}
+	// getField/setField/fieldName die via PruneUnreachable once type globals
+	// drop (after Reflect* arms no longer global.get them). Do not stub their
+	// bodies with ref.null — many return non-null $go.string / heap refs.
 	return changed
 }
 
 // stubDeadFieldTypeHelpers blanks $go.fieldType.* for structs that are not
-// Instantiated. Their bodies global.get nested $go.type.* descriptors, which
-// otherwise keep the whole time.* type graph alive after Reflect* arms are
-// nulled. getField/setField die via PruneUnreachable once type globals drop.
+// ReflectReachable. Their bodies global.get nested $go.type.* descriptors,
+// which otherwise keep the whole time.* type graph alive after Reflect* arms
+// are nulled. getField/setField die via PruneUnreachable once type globals drop.
 func stubDeadFieldTypeHelpers(m *Module, s *InstantiatedSet) bool {
 	if m == nil || s == nil {
 		return false
@@ -574,8 +619,11 @@ func stubDeadFieldTypeHelpers(m *Module, s *InstantiatedSet) bool {
 		if f == nil || f.Body == nil || !strings.HasPrefix(f.Name, "$go.fieldType.") {
 			continue
 		}
-		key, ok := fieldHelperTypeKey(f.Name)
-		if !ok || concreteInstantiated(s.Instantiated, key) {
+		enc := strings.TrimPrefix(f.Name, "$go.fieldType.")
+		if enc == "" || enc == "shared" || enc == "tab" || enc == "structempty" || enc == "empty" {
+			continue
+		}
+		if fieldHelperTypeReachable(s, enc) {
 			continue
 		}
 		f.Body = &Seq{Stmts: []Stmt{
@@ -585,6 +633,65 @@ func stubDeadFieldTypeHelpers(m *Module, s *InstantiatedSet) bool {
 		changed = true
 	}
 	return changed
+}
+
+// fieldHelperTypeReachable reports whether the sanitized helper suffix enc
+// corresponds to a ReflectReachable type. decodeFieldHelperKey alone fails for
+// anonymous structs (struct{A:int} → struct_A:int_). Matching also tries
+// normalizeTypeForKey so TypeFor$main.Pair$slice.uint8 (mono spelling) keeps
+// $go.fieldType.main_Pair_arr_uint8 (TypeKey spelling) alive.
+func fieldHelperTypeReachable(s *InstantiatedSet, enc string) bool {
+	if s == nil || enc == "" {
+		return false
+	}
+	if key := decodeFieldHelperKey(enc); typeReflectReachable(s, key) || typeForInspectedReachable(s, key) {
+		return true
+	}
+	match := func(set map[string]bool) bool {
+		for k := range set {
+			for _, cand := range []string{k, strings.TrimPrefix(k, "*"), normalizeTypeForKey(k), normalizeTypeForKey(strings.TrimPrefix(k, "*"))} {
+				if cand == "" {
+					continue
+				}
+				if sanitizeTypeKey(cand) == enc || sanitizeTypeKey(strings.TrimPrefix(cand, "*")) == enc {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if match(s.ReflectReachable) || match(s.TypeForInspectedKeys) {
+		return true
+	}
+	if s.ReflectReachable == nil && match(s.Instantiated) {
+		return true
+	}
+	return false
+}
+
+func typeForInspectedReachable(s *InstantiatedSet, key string) bool {
+	if s == nil || s.TypeForInspectedKeys == nil {
+		return false
+	}
+	return concreteInstantiated(s.TypeForInspectedKeys, key)
+}
+
+// sanitizeTypeKey mirrors desc.Sanitize for matching $go.fieldType.* suffixes.
+func sanitizeTypeKey(s string) string {
+	s = strings.ReplaceAll(s, "*", "ptr_")
+	s = strings.ReplaceAll(s, "[", "arr_")
+	s = strings.ReplaceAll(s, "]", "")
+	s = strings.ReplaceAll(s, ".", "_")
+	s = strings.ReplaceAll(s, "/", "_")
+	s = strings.ReplaceAll(s, " ", "_")
+	s = strings.ReplaceAll(s, "{}", "empty")
+	s = strings.ReplaceAll(s, "{", "_")
+	s = strings.ReplaceAll(s, "}", "_")
+	s = strings.ReplaceAll(s, "(", "_")
+	s = strings.ReplaceAll(s, ")", "_")
+	s = strings.ReplaceAll(s, ",", "_")
+	s = strings.ReplaceAll(s, "$", "_")
+	return s
 }
 
 // fieldHelperTypeKey maps $go.fieldType.time_Time → time.Time.
@@ -750,14 +857,13 @@ func pruneReflectArmsInRegion(r Region, inst map[string]bool, idToKey map[int64]
 	return changed
 }
 
-// reflect.Kind Interface / Func — keep TypeAt arms (Implements / TypeFor tokens).
-const (
-	reflectKindFunc      = 19
-	reflectKindInterface = 20
-)
+// reflect.Kind Func — keep TypeAt arms (Implements / TypeFor tokens).
+// reflectKindInterface is defined in instantiate.go.
+const reflectKindFunc = 19
 
-func reflectArmDead(inst map[string]bool, kinds map[string]int64, key string) bool {
-	if typeKeyInstantiated(inst, key) {
+func reflectArmDead(rr map[string]bool, kinds map[string]int64, key string) bool {
+	// rr is ReflectReachable (Round 11); Instantiated fallback when nil.
+	if typeKeyInstantiated(rr, key) {
 		return false
 	}
 	// Never strip interface/func descriptors — they are TypeFor / Implements tokens
@@ -900,6 +1006,224 @@ func hasByteSliceKey(inst map[string]bool) bool {
 	return false
 }
 
+// foldDeadArshalerKinds blanks Kind==Map/Array/Interface arms in
+// makeDefaultArshaler when no ReflectReachable type has that kind, and stubs
+// the corresponding make*Arshaler helpers so DCE can drop them.
+func foldDeadArshalerKinds(m *Module, s *InstantiatedSet) bool {
+	if m == nil || s == nil || s.ReflectReachable == nil {
+		return false
+	}
+	type kindFold struct {
+		kind    int64
+		helpers []string // make*Arshaler name fragments
+	}
+	folds := []kindFold{
+		{reflectKindMap, []string{"makeMapArshaler"}},
+		{reflectKindArray, []string{"makeArrayArshaler"}},
+		{reflectKindInterface, []string{"makeInterfaceArshaler"}},
+	}
+	changed := false
+	for _, kf := range folds {
+		if hasReflectReachableKind(s, m, kf.kind) {
+			continue
+		}
+		for _, f := range m.Funcs {
+			if f == nil || f.Body == nil {
+				continue
+			}
+			if strings.Contains(f.Name, "makeDefaultArshaler") {
+				if foldKindEqInArshaler(f.Body, kf.kind, kf.helpers) {
+					changed = true
+				}
+			}
+			for _, h := range kf.helpers {
+				if strings.Contains(f.Name, h) && !strings.Contains(f.Name, "makeDefault") {
+					if stubMakeArshalerIdentity(f) {
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func stubMakeArshalerIdentity(f *Func) bool {
+	if f == nil || len(f.Params) < 1 || len(f.Results) < 1 {
+		return false
+	}
+	// Same shape as makeTimeArshaler identity: return the arshaler/fncs
+	// parameter unchanged. Match result type so IR verify accepts the stub
+	// (makeMap returns *arshaler, not $go.iface).
+	var fncs *Var
+	resTy := f.Results[0]
+	for _, p := range f.Params {
+		if p == nil {
+			continue
+		}
+		if p.Name == "fncs" || strings.Contains(refTypeName(p.Typ), "arshaler") {
+			fncs = p
+			break
+		}
+		if typesEqual(p.Typ, resTy) {
+			fncs = p
+		}
+	}
+	if fncs == nil {
+		fncs = f.Params[0]
+	}
+	if fncs == nil || !typesEqual(fncs.Typ, resTy) {
+		return false
+	}
+	f.Body = &Seq{Stmts: []Stmt{
+		&Return{Results: []Expr{&Name{Raw: fncs.Name, Var: fncs}}},
+	}}
+	f.Locals = nil
+	return true
+}
+
+func typesEqual(a, b Type) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(b) // Type.Equal is package-local
+}
+
+func foldKindEqInArshaler(r Region, kind int64, helperFrags []string) bool {
+	if r == nil {
+		return false
+	}
+	changed := false
+	switch r := r.(type) {
+	case *Seq:
+		for _, s := range r.Stmts {
+			if reg, ok := s.(Region); ok {
+				if foldKindEqInArshaler(reg, kind, helperFrags) {
+					changed = true
+				}
+			}
+			if iff, ok := s.(*If); ok {
+				if isKindEqConst(iff.Cond, kind) && thenCallsHelper(iff.Then, helperFrags) {
+					iff.Cond = &Const{Op: OpI32Const, I64: 0}
+					iff.Then = &Seq{}
+					changed = true
+				}
+				if foldKindEqInArshaler(iff.Then, kind, helperFrags) {
+					changed = true
+				}
+				if foldKindEqInArshaler(iff.Else, kind, helperFrags) {
+					changed = true
+				}
+			}
+			if sw, ok := s.(*Switch); ok {
+				if blankSwitchKindCase(sw, kind, helperFrags) {
+					changed = true
+				}
+			}
+		}
+	case *Block:
+		changed = foldKindEqInArshaler(r.Body, kind, helperFrags) || changed
+	case *Loop:
+		changed = foldKindEqInArshaler(r.Body, kind, helperFrags) || changed
+	case *If:
+		if isKindEqConst(r.Cond, kind) && thenCallsHelper(r.Then, helperFrags) {
+			r.Cond = &Const{Op: OpI32Const, I64: 0}
+			r.Then = &Seq{}
+			changed = true
+		}
+		changed = foldKindEqInArshaler(r.Then, kind, helperFrags) || changed
+		changed = foldKindEqInArshaler(r.Else, kind, helperFrags) || changed
+	case *Switch:
+		if blankSwitchKindCase(r, kind, helperFrags) {
+			changed = true
+		}
+		for i := range r.Cases {
+			changed = foldKindEqInArshaler(r.Cases[i].Body, kind, helperFrags) || changed
+		}
+		changed = foldKindEqInArshaler(r.Default, kind, helperFrags) || changed
+	case *Try:
+		changed = foldKindEqInArshaler(r.Body, kind, helperFrags) || changed
+		changed = foldKindEqInArshaler(r.Handler, kind, helperFrags) || changed
+	case *Dispatch:
+		for i := range r.Arms {
+			changed = foldKindEqInArshaler(r.Arms[i], kind, helperFrags) || changed
+		}
+	}
+	return changed
+}
+
+// blankSwitchKindCase redirects makeDefaultArshaler's Kind switch arms
+// (Map/Array/Interface) through the default path when that kind is absent
+// from ValueReflectReachable. Replacing the case body with a clone of Default
+// (makeInvalidArshaler) keeps the switch well-typed.
+func blankSwitchKindCase(sw *Switch, kind int64, helperFrags []string) bool {
+	if sw == nil {
+		return false
+	}
+	changed := false
+	for i := range sw.Cases {
+		c := &sw.Cases[i]
+		if c.Value != kind || !thenCallsHelper(c.Body, helperFrags) {
+			continue
+		}
+		if sw.Default != nil {
+			c.Body = cloneRegionShallow(sw.Default)
+		} else {
+			c.Body = &Seq{}
+		}
+		changed = true
+	}
+	return changed
+}
+
+func cloneRegionShallow(r Region) Region {
+	if r == nil {
+		return &Seq{}
+	}
+	switch r := r.(type) {
+	case *Seq:
+		out := &Seq{Pos: r.Pos}
+		out.Stmts = append(out.Stmts, r.Stmts...)
+		return out
+	default:
+		// Shared subtree is fine for a pure default return of makeInvalid*.
+		return r
+	}
+}
+
+func isKindEqConst(cond Expr, kind int64) bool {
+	in, ok := cond.(*Instr)
+	if !ok || in.Op != OpI32Eq || len(in.Args) != 2 {
+		return false
+	}
+	c0, ok0 := in.Args[0].(*Const)
+	c1, ok1 := in.Args[1].(*Const)
+	if ok1 && c1.Op == OpI32Const && c1.I64 == kind && !ok0 {
+		return true
+	}
+	if ok0 && c0.Op == OpI32Const && c0.I64 == kind && !ok1 {
+		return true
+	}
+	return false
+}
+
+func thenCallsHelper(r Region, frags []string) bool {
+	found := false
+	walkRegionVals(r, func(e Expr) {
+		in, ok := e.(*Instr)
+		if !ok || in.Op != OpCall {
+			return
+		}
+		for _, frag := range frags {
+			if strings.Contains(in.Func, frag) {
+				found = true
+				return
+			}
+		}
+	})
+	return found
+}
+
 func foldUint8KindInArshaler(r Region) bool {
 	if r == nil {
 		return false
@@ -967,7 +1291,7 @@ func thenCallsMakeBytes(r Region) bool {
 }
 
 // foldDeadTokenIfaceEq folds x == tokenGlobal to false only when tokenGlobal
-// holds a TypeFor token whose concrete type is not Instantiated, the token
+// holds a TypeFor token whose concrete type is not ReflectReachable, the token
 // does not escape, and x cannot itself be TypeFor[T](). TypeFor[T]() ==
 // TypeFor[T]() is never folded. The scan is linear in IR size.
 func foldDeadTokenIfaceEq(m *Module, s *InstantiatedSet) bool {
@@ -978,7 +1302,9 @@ func foldDeadTokenIfaceEq(m *Module, s *InstantiatedSet) bool {
 	escaping := tokenGlobalsThatEscape(m, s.TokenGlobals)
 	for gname, key := range s.TokenGlobals {
 		base := strings.TrimPrefix(key, "*")
-		if s.Instantiated[key] || s.Instantiated[base] || s.Instantiated["*"+base] {
+		// Round 11: ReflectReachable (not Instantiated) — time.Now Instantiates
+		// time.Time without exposing it to json TypeFor equality.
+		if typeReflectReachable(s, key) || typeReflectReachable(s, base) {
 			continue
 		}
 		if escaping[gname] {

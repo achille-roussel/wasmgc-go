@@ -2,13 +2,16 @@ package ir
 
 import "strings"
 
-// PruneNonInstantiatedTypes is Round 9's closed-world instantiated-type pass.
-// It folds reflect.Type token equality and Elem().Kind()==Uint8 checks that
-// are unreachable given the concrete values the program can actually construct,
-// then DCE's the resulting dead encoding/json time and base64/base32/hex paths.
+// PruneNonInstantiatedTypes is Round 9's closed-world instantiated-type pass,
+// extended in Round 11 with ReflectReachable gating. It folds reflect.Type
+// token equality and Kind checks that are unreachable given the concrete
+// types that can actually be observed via any/reflect, then DCE's the
+// resulting dead encoding/json time, map/array/interface arshalers, and
+// base64/base32/hex paths. Reflect* table arms and field helpers for
+// non-ReflectReachable types are blanked so descriptors can die.
 //
 // Fixed-point with reachability: folding can kill calls, which drops more
-// Instantiated seeds on the next round.
+// Instantiated / ReflectReachable seeds on the next round.
 func PruneNonInstantiatedTypes(m *Module) {
 	if m == nil {
 		return
@@ -16,29 +19,27 @@ func PruneNonInstantiatedTypes(m *Module) {
 	for round := 0; round < 8; round++ {
 		s := AnalyzeInstantiatedTypes(m)
 		changed := FoldNonInstantiatedReflect(m, s)
-		// TypeAssert arm pruning is deferred: Instantiated seeding still misses
-		// some concretes that errors.As / iface conversion need (PathError via
-		// wrap, poser types, …). makeTime/makeBytes folds already drop ~time
-		// and encoding/base64|base32|hex without assert pruning.
+		// TypeAssert arm pruning stays deferred: Instantiated seeding still
+		// misses some concretes that errors.As / iface conversion need.
 		if blankDeadPackageInits(m, s) {
 			changed = true
 		}
 		if scrubDeadTypeForInits(m, s) {
 			changed = true
 		}
-		// ReflectTypeAt/MakeSlice/New arm pruning is deferred: Instantiated
-		// seeding must not read those tables (circular), and blanking arms for
-		// non-Instantiated keys needs a fuller value-construction analysis.
-		// makeTime/makeBytes folds + TypeAssert/TypeFor scrub already drop
-		// ~time and encoding/base64|base32|hex from json_roundtrip.
-		// Drop makeBytesArshaler / time arshaler callees before scrubbing
-		// inits — otherwise their global.gets keep appendEncodeBase64 live.
-		// Do not PruneUnusedData here: late EnsureSynthAddr may restore map
-		// runtime funcs whose string literals were interned before this pass.
+		// Round 11: blank Reflect* arms / fieldType helpers for types that
+		// are not ReflectReachable. Instantiated must not seed from those
+		// tables (circular); ReflectReachable only consumes them.
+		if pruneReflectTypeArms(m, s) {
+			changed = true
+		}
 		PruneUnreachable(m)
 		ScrubDeadGlobalStores(m)
 		PruneEmptyInits(m)
 		PruneUnreachable(m)
+		if round == 0 || changed {
+			dropUnreferencedTypeGlobals(m)
+		}
 		if !changed {
 			return
 		}
@@ -50,6 +51,21 @@ func PruneNonInstantiatedTypes(m *Module) {
 type InstantiatedSet struct {
 	// Instantiated maps TypeKey → true for value-instantiated concretes.
 	Instantiated map[string]bool
+	// ReflectReachable maps TypeKey → true for concretes whose reflect.Type
+	// or reflect.Value can be observed (Round 11). Subset of Instantiated
+	// plus escaped/inspected TypeFor roots, closed under structure.
+	ReflectReachable map[string]bool
+	// ValueReflectReachable is the any-boxed / any-sink subset of
+	// ReflectReachable (no TypeFor-only roots). Kind folds and makeTime gate
+	// on this so TypeFor[map[string]any]() tokens do not keep makeMapArshaler.
+	ValueReflectReachable map[string]bool
+	// IfaceCanReachAny maps interface TypeKey → true when values of that
+	// interface can flow into any / reflect.ValueOf / panic / fmt.
+	IfaceCanReachAny map[string]bool
+	// TypeForInspectedKeys is the closed set of TypeFor[T] keys whose
+	// descriptors are read (NumField/Field/Name/String/…) plus structural
+	// constituents. fieldType helpers must stay live for these structs.
+	TypeForInspectedKeys map[string]bool
 	// TokenGlobals are package globals that hold TypeFor tokens (e.g.
 	// encoding.json.v2.timeTimeType). Equality against these can fold to false
 	// when the token's concrete type is not Instantiated.
@@ -57,6 +73,9 @@ type InstantiatedSet struct {
 	// HasUint8Elem is true when some Instantiated slice/array has element
 	// underlying kind Uint8 (including []byte, [N]byte, named byte, json.RawMessage).
 	HasUint8Elem bool
+	// HasReflectUint8Elem is true when some ReflectReachable slice/array has
+	// a Uint8 element — gates makeBytesArshaler (Round 11).
+	HasReflectUint8Elem bool
 	// DynReflect is true when SliceOf/ArrayOf/MapOf/StructOf/etc. are
 	// call-reachable.
 	DynReflect bool
@@ -69,6 +88,15 @@ type InstantiatedSet struct {
 	// TokenUsedForAlloc is true when ReflectNew/MakeSlice/etc. are reachable
 	// while TypeFor tokens exist — those tokens may be allocated as values.
 	TokenUsedForAlloc bool
+	// ReflectPointerTo / ReflectMethodAPI / ReflectDynMake track whether
+	// those reflect APIs are call-reachable (closure rules for Round 11).
+	ReflectPointerTo bool
+	ReflectMethodAPI bool
+	ReflectDynMake   bool
+	// ReflectArrayOf / ReflectMapOf: dyn constructors that can mint any
+	// [N]T / map[K]V — Kind folds must not blank makeArray/makeMap when live.
+	ReflectArrayOf bool
+	ReflectMapOf   bool
 }
 
 // AnalyzeInstantiatedTypes computes Instantiated from export-reachable IR.
@@ -202,6 +230,10 @@ func AnalyzeInstantiatedTypes(m *Module) *InstantiatedSet {
 			break
 		}
 	}
+	// Round 11: ReflectReachable / IfaceCanReachAny — gate folds & descriptor
+	// pruning on types that can actually be observed via reflect/any.
+	s.computeReflectReachable(m, seedFn, scanAll, false)
+	s.HasReflectUint8Elem = hasReflectUint8Elem(s, m)
 	return s
 }
 
@@ -416,6 +448,8 @@ func isFoldableStdlibSeedFunc(name string) bool {
 		"encoding.base64.", "encoding.base32.", "encoding.hex.",
 		"bytes.", "(*bytes.",
 		"encoding.json.", "(*encoding.json.",
+		// encoding/json/v2 is emitted with package path "json".
+		"json.", "(*json.",
 	} {
 		if strings.HasPrefix(name, p) {
 			return true
@@ -512,6 +546,27 @@ func isGoTestFuncName(name string) bool {
 	return false
 }
 
+// stripIRInitIndex maps encoding.json.init.0 → encoding.json.init so
+// irFuncPackage returns encoding.json. Package inits box test-table values
+// (unmarshalTests.ptr) into any; treating init.0 as package "encoding.json.init"
+// skipped those boxes and stubbed fieldType helpers.
+func stripIRInitIndex(name string) string {
+	i := strings.LastIndex(name, ".init.")
+	if i < 0 {
+		return name
+	}
+	rest := name[i+len(".init."):]
+	if rest == "" {
+		return name
+	}
+	for _, c := range rest {
+		if c < '0' || c > '9' {
+			return name
+		}
+	}
+	return name[:i+len(".init")]
+}
+
 func stripIRClosures(name string) string {
 	for {
 		i := strings.LastIndex(name, ".func")
@@ -533,6 +588,7 @@ func stripIRClosures(name string) string {
 
 func irFuncPackage(name string) string {
 	name = stripIRClosures(name)
+	name = stripIRInitIndex(name)
 	if strings.HasPrefix(name, "(*") {
 		inner := strings.TrimPrefix(name, "(*")
 		if i := strings.Index(inner, ")"); i >= 0 {
@@ -1299,7 +1355,8 @@ func isStdlibInternalType(key string) bool {
 			"reflect", "runtime", "sync", "os", "io", "path", "time",
 			"syscall", "internal", "unique", "weak", "maps", "slices",
 			"cmp", "iter", "log", "errors", "sort", "utf8", "utf16",
-			"net", "mime", "hash", "crypto":
+			"net", "mime", "hash", "crypto",
+			"json": // encoding/json/v2 IR package path
 			return true
 		}
 		// encoding.json.* / encoding.base64.* / …
@@ -1321,7 +1378,7 @@ func fieldTypeGoKeys(m *Module, structKey string) []string {
 	if m == nil || structKey == "" {
 		return nil
 	}
-	enc := strings.ReplaceAll(structKey, ".", "_")
+	enc := sanitizeTypeKey(strings.TrimPrefix(structKey, "*"))
 	f := m.LookupFunc("$go.fieldType." + enc)
 	if f == nil || f.Body == nil {
 		return nil
@@ -1441,7 +1498,7 @@ func typeForCallKey(e Expr) string {
 		return ""
 	}
 	if strings.HasPrefix(in.Func, "reflect.TypeFor$") {
-		return strings.TrimPrefix(in.Func, "reflect.TypeFor$")
+		return normalizeTypeForKey(strings.TrimPrefix(in.Func, "reflect.TypeFor$"))
 	}
 	return ""
 }
@@ -1516,9 +1573,14 @@ func hasUint8ElemFromTypeDescs(m *Module, inst map[string]bool) bool {
 }
 
 const (
-	reflectKindUint8 = 8
-	reflectKindArray = 17
-	reflectKindSlice = 23
+	reflectKindUint8     = 8
+	reflectKindArray     = 17
+	reflectKindChan      = 18
+	reflectKindInterface = 20 // also in instantiate_fold.go; keep in sync
+	reflectKindMap       = 21
+	reflectKindPointer   = 22
+	reflectKindSlice     = 23
+	reflectKindStruct    = 25
 )
 
 func typeDescIsUint8ElemSliceOrArray(m *Module, key string) bool {
@@ -1621,8 +1683,9 @@ func callsReflectAlloc(r Region) bool {
 	return found
 }
 
-// FoldNonInstantiatedReflect folds sound-false type equality and Uint8 kind
-// checks so dead encoding/json time / bytes arshaler paths can DCE.
+// FoldNonInstantiatedReflect folds sound-false type equality and Kind checks
+// so dead encoding/json time / bytes / map / array / interface arshaler paths
+// can DCE. Round 11 gates on ReflectReachable rather than Instantiated.
 func FoldNonInstantiatedReflect(m *Module, s *InstantiatedSet) bool {
 	if m == nil || s == nil {
 		return false
@@ -1634,8 +1697,11 @@ func FoldNonInstantiatedReflect(m *Module, s *InstantiatedSet) bool {
 	if foldMakeDefaultBytesKind(m, s) {
 		changed = true
 	}
-	// Scrub json bytes-arshaler hook inits whenever Uint8 elems are absent,
-	// including rounds where the Kind fold already applied (see foldMakeDefaultBytesKind).
+	if foldDeadArshalerKinds(m, s) {
+		changed = true
+	}
+	// Scrub json bytes-arshaler hook inits whenever Instantiated Uint8 elems
+	// are absent (Round 9 buffer-aware Instantiated; see foldMakeDefaultBytesKind).
 	if !s.HasUint8Elem && !hasByteSliceKey(s.Instantiated) {
 		if scrubUnreadBytesArshalerGlobals(m) {
 			changed = true

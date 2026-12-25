@@ -1916,10 +1916,12 @@ func (rt *runtimeLower) expandSliceGet(s *ir.Assign, in *ir.Instr, n *int) ([]ir
 		// Packed i8/i16 arrays require get_u (or get_s); plain get is invalid.
 		getOp = ir.OpArrayGetU
 	}
-	pre = append(pre, &ir.Assign{
-		Lhs: s.Lhs,
-		Rhs: &ir.Instr{Op: getOp, Type: &ir.Ref{Named: arrName}, Args: []ir.Expr{&ir.Name{Temp: dataT, Raw: dataT.Name}, at}},
-	})
+	get := &ir.Instr{Op: getOp, Type: &ir.Ref{Named: arrName}, Args: []ir.Expr{&ir.Name{Temp: dataT, Raw: dataT.Name}, at}}
+	if in.Global != "" {
+		// Preserve iface element TypeKey for ReflectReachable analysis.
+		get.Global = in.Global
+	}
+	pre = append(pre, &ir.Assign{Lhs: s.Lhs, Rhs: get})
 	return pre, nil
 }
 

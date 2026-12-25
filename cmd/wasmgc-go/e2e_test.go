@@ -1460,6 +1460,106 @@ func TestR9TypeForPickE2E(t *testing.T) {
 	runM8Host(t, "r9_typefor_pick")
 }
 
+// --- Round 11: ReflectReachable / any-flow type pruning ---
+
+func TestR11JsonNestedE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_json_nested")
+}
+
+func TestR11TypeForInspectE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_typefor_inspect")
+}
+
+func TestR11IfaceWidenE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_iface_widen")
+}
+
+func TestR11TimeNowJsonE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_time_now_json")
+}
+
+func TestR11ReflectCtorsE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_reflect_ctors")
+}
+
+func TestR11JsonAnyE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_json_any")
+}
+
+func TestR11IfaceWidenCallE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_iface_widen_call")
+}
+
+func TestR11MapOfJsonE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_mapof_json")
+}
+
+func TestR11JsonNilMarshalerE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_json_nil_marshaler")
+}
+
+func TestR11IfaceChanE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_iface_chan")
+}
+
+func TestR11IfaceClosureE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_iface_closure")
+}
+
+func TestR11IfaceSliceE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_iface_slice")
+}
+
+func TestR11TypeForGenericE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_typefor_generic")
+}
+
+func TestR11StructOfAnyE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r11_structof_any")
+}
+
 // --- M9: encoding/json marshal/unmarshal (docs/design/06, 09) ---
 
 func TestM9JsonStructE2E(t *testing.T) {

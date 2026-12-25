@@ -55,10 +55,16 @@
 # Compact Type/Element encoding: declarative elem flags=3 + code-only
 # ref.func declare set (Element 8430→224); func-type intern + unary Singleton
 # rec. json ~917→907 KiB (-opt=none); -opt=z ≈619 KiB (~32%).
-empty_main	512
-println	2000
-m8_fmt_hello	59500
-m8_fmt_map	90500
-m8_fmt_float	169000
-m8_fmt_quote	82500
-json_roundtrip	920000
+# Round 11: ReflectReachable / ValueReflectReachable any-flow type pruning.
+# Gate desc helpers + json Kind folds on types observable via any/reflect
+# (not every Instantiated value). json ~907→748 KiB; browser ~1099→898 KiB;
+# node ~1492→1414 KiB; float ~167→163 KiB.
+# Soundness follow-up: json marshal closures seed ReflectReachable so
+# reflect.New / Field stay live for v1 nil-marshaler wrappers.
+empty_main	369
+println	1544
+m8_fmt_hello	57764
+m8_fmt_map	88694
+m8_fmt_float	166433
+m8_fmt_quote	80738
+json_roundtrip	768913
