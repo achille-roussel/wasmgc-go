@@ -117,6 +117,43 @@ func TestReflectReachableTypeForNewSeedsVRR(t *testing.T) {
 	}
 }
 
+func TestHasReflectReachableKindSeesCompoundInterface(t *testing.T) {
+	m := &Module{}
+	for _, key := range []string{"*any", "[]any", "map[string]any", "map[any]int", "chan_any"} {
+		s := &InstantiatedSet{
+			ValueReflectReachable: map[string]bool{key: true},
+		}
+		if !hasReflectReachableKind(s, m, reflectKindInterface) {
+			t.Fatalf("%s must keep interface kind", key)
+		}
+		if !hasReflectReachableKind(s, m, reflectKindMap) {
+			t.Fatalf("%s must keep map kind (interface unmarshal allocates maps)", key)
+		}
+		if !hasReflectReachableKind(s, m, reflectKindSlice) {
+			t.Fatalf("%s must keep slice kind (interface unmarshal allocates slices)", key)
+		}
+	}
+}
+
+func TestHasReflectReachableKindIgnoresBareAnyToken(t *testing.T) {
+	s := &InstantiatedSet{
+		ValueReflectReachable: map[string]bool{"any": true, "main.Config": true},
+	}
+	if hasReflectReachableKind(s, &Module{}, reflectKindInterface) {
+		t.Fatal("bare any TypeFor token must not keep interface kind")
+	}
+}
+
+func TestHasReflectReachableKindMapOfCallSite(t *testing.T) {
+	s := &InstantiatedSet{
+		ValueReflectReachable: map[string]bool{"main.Config": true},
+		ReflectMapOf:          true,
+	}
+	if !hasReflectReachableKind(s, &Module{}, reflectKindMap) {
+		t.Fatal("reflect.MapOf call site must keep map kind")
+	}
+}
+
 func TestHasReflectReachableKindIgnoresTypeForMapToken(t *testing.T) {
 	s := &InstantiatedSet{
 		ReflectReachable: map[string]bool{
@@ -169,12 +206,103 @@ func TestIfaceCanReachAnyStartsWithAny(t *testing.T) {
 	}
 }
 
+func TestSkipReflectReachableSeedFuncKeepsJSONClosures(t *testing.T) {
+	if skipReflectReachableSeedFunc("encoding.json.v2.clos.156") {
+		t.Fatal("json marshal closures construct reflected wrapper values")
+	}
+	if !skipReflectReachableSeedFunc("encoding.json.v2.makeInterfaceArshaler") {
+		t.Fatal("interface arshaler factory must not seed RR")
+	}
+	if !skipReflectReachableSeedFunc("encoding.json.v2.makeTimeArshaler") {
+		t.Fatal("time arshaler factory must not seed RR")
+	}
+}
+
+func TestJSONClosureSeedsReflectReachable(t *testing.T) {
+	// json v1 nil-marshaler path: makeInterfaceArshaler's closure boxes
+	// struct{TextMarshaler:encoding.TextMarshaler} into any, then reflect.New.
+	itab := "$go.itab.any.@.struct{TextMarshaler:encoding.TextMarshaler}"
+	m := &Module{
+		Funcs: []*Func{
+			{Name: "encoding.json.v2.clos.156", Body: &Seq{Stmts: []Stmt{
+				&ExprStmt{X: &Instr{
+					Op:   OpStructNew,
+					Type: &Ref{Named: "$go.iface"},
+					Args: []Expr{
+						&Instr{Op: OpGlobalGet, Global: itab},
+						&Instr{Op: OpStructNew, Type: &Ref{Named: "$go.struct.anon.TextMarshaler.encoding.TextMarshaler"}},
+					},
+				}},
+			}}},
+			{Name: "main.run", Export: "run", Body: &Seq{Stmts: []Stmt{
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "encoding.json.v2.clos.156"}},
+			}}},
+		},
+		Globals: []*Global{
+			{Name: itab},
+			{Name: "$go.type.struct{TextMarshaler:encoding.TextMarshaler}", Init: &Instr{Op: OpStructNew, Type: &Ref{Named: "$go.type"},
+				Args: []Expr{&Const{Op: OpI32Const, I64: 1}, &Const{Op: OpI32Const, I64: 25}}}},
+		},
+	}
+	s := AnalyzeInstantiatedTypes(m)
+	if !s.ReflectReachable["struct{TextMarshaler:encoding.TextMarshaler}"] {
+		t.Fatalf("json closure any-box must seed ReflectReachable: rr=%v", keysOf(s.ReflectReachable))
+	}
+}
+
 func TestSkipReflectValueSeedFuncStdlib(t *testing.T) {
 	if !skipReflectValueSeedFunc("encoding.json.v2.makeMapArshaler", nil) {
 		t.Fatal("json arshaler should skip VRR seed")
 	}
 	if skipReflectValueSeedFunc("main.main", nil) {
 		t.Fatal("app main must not skip")
+	}
+	testPkgs := map[string]bool{"encoding.json": true}
+	if skipReflectValueSeedFunc("encoding.json.init.0", testPkgs) {
+		t.Fatal("test package init must seed ReflectReachable")
+	}
+}
+
+func TestTestPackageInitSeedsReflectReachable(t *testing.T) {
+	// encoding/json TestUnmarshal stores destinations as any in unmarshalTests,
+	// boxed in encoding.json.init.0 after RuntimeOps lowering.
+	itab := "$go.itab.any.@.*encoding.json.T"
+	m := &Module{
+		Funcs: []*Func{
+			{Name: "encoding.json.TestUnmarshal", Body: &Seq{Stmts: []Stmt{
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "encoding.json.Unmarshal"}},
+			}}},
+			{Name: "encoding.json.init.0", Body: &Seq{Stmts: []Stmt{
+				&Assign{
+					Lhs: []Dest{{Name: "t"}},
+					Rhs: &Instr{Op: OpGlobalGet, Global: itab},
+				},
+				&ExprStmt{X: &Instr{
+					Op:   OpStructNew,
+					Type: &Ref{Named: "$go.iface"},
+					Args: []Expr{
+						&Name{Raw: "t"},
+						&Instr{Op: OpStructNew, Type: &Ref{Named: "$go.ptr.encoding.json.T"}},
+					},
+				}},
+			}}},
+			{Name: "encoding.json.Unmarshal", Body: &Seq{Stmts: []Stmt{&Return{}}}},
+			{Name: "main.run", Export: "run", Body: &Seq{Stmts: []Stmt{
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "encoding.json.init.0"}},
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "encoding.json.TestUnmarshal"}},
+			}}},
+		},
+		Globals: []*Global{
+			{Name: itab},
+			{Name: "$go.type.*encoding.json.T", Init: &Instr{Op: OpStructNew, Type: &Ref{Named: "$go.type"},
+				Args: []Expr{&Const{Op: OpI32Const, I64: 1}, &Const{Op: OpI32Const, I64: 22}}}},
+			{Name: "$go.type.encoding.json.T", Init: &Instr{Op: OpStructNew, Type: &Ref{Named: "$go.type"},
+				Args: []Expr{&Const{Op: OpI32Const, I64: 2}, &Const{Op: OpI32Const, I64: 25}}}},
+		},
+	}
+	s := AnalyzeInstantiatedTypes(m)
+	if !s.ReflectReachable["*encoding.json.T"] && !s.ReflectReachable["encoding.json.T"] {
+		t.Fatalf("test init box must seed ReflectReachable: rr=%v", keysOf(s.ReflectReachable))
 	}
 }
 

@@ -261,6 +261,7 @@ func (g *gen) scanModule() {
 	// methods for types only boxed in dead code (time.NewTicker leak).
 	live := g.reachableFuncs()
 	escapedTypeFor := ir.TypeForEscapedKeys(g.mod, live, len(live) == 0)
+	g.seedValueConstructedTypes(live)
 	for _, f := range g.mod.Funcs {
 		if f.Body == nil {
 			continue
@@ -620,7 +621,53 @@ func (g *gen) collectFromProgram() {
 			tr.goType = it.iface
 		}
 	}
+	g.attachValueConstructedTypes()
 	g.closeUniverse()
+}
+
+// seedValueConstructedTypes registers descriptors for types minted by
+// reflect.MapOf / New / SliceOf / … from TypeFor tokens. MapOf(string, int)
+// has no Go-level map[string]int value, so scanModule would otherwise omit
+// $go.type.map[string]int and MapOf would intern a dyn type that json
+// marshal cannot address (Len on ptr).
+func (g *gen) seedValueConstructedTypes(live map[string]bool) {
+	if g.mod == nil {
+		return
+	}
+	scanAll := len(live) == 0
+	for key := range ir.TypeForValueConstructedKeys(g.mod, live, scanAll) {
+		if key == "" {
+			continue
+		}
+		g.needTypeKey(key)
+		g.needTypeKey("*" + strings.TrimPrefix(key, "*"))
+	}
+}
+
+func (g *gen) attachValueConstructedTypes() {
+	if g.mod == nil {
+		return
+	}
+	live := g.reachableFuncs()
+	scanAll := len(live) == 0
+	for key := range ir.TypeForValueConstructedKeys(g.mod, live, scanAll) {
+		if key == "" {
+			continue
+		}
+		g.needTypeKey(key)
+		if tr := g.types[key]; tr != nil && tr.goType == nil {
+			if t := g.lookupType(key); t != nil {
+				tr.goType = t
+			}
+		}
+		pk := "*" + strings.TrimPrefix(key, "*")
+		g.needTypeKey(pk)
+		if tr := g.types[pk]; tr != nil && tr.goType == nil {
+			if t := g.lookupType(pk); t != nil {
+				tr.goType = t
+			}
+		}
+	}
 }
 
 // attachMonoAppliedTypes registers Subst.Apply(t) for types in generic bodies
@@ -1140,7 +1187,81 @@ func (g *gen) lookupType(key string) types.Type {
 		}
 	}
 	// Builtins / universe.
-	return builtinType(key)
+	if t := builtinType(key); t != nil {
+		return t
+	}
+	// Unnamed compounds (map[string]int, []T, [N]T) are not in package scope.
+	return g.compoundTypeFromKey(key)
+}
+
+// compoundTypeFromKey rebuilds unnamed map/slice/array/pointer types from
+// TypeKey strings so MapOf(TypeFor[K](), TypeFor[V]()) can match a compiled
+// descriptor even when the program never writes a Go value of map[K]V.
+func (g *gen) compoundTypeFromKey(key string) types.Type {
+	if key == "" {
+		return nil
+	}
+	resolve := func(k string) types.Type {
+		if t := builtinType(k); t != nil {
+			return t
+		}
+		if k != key && (strings.HasPrefix(k, "*") || strings.HasPrefix(k, "[]") ||
+			strings.HasPrefix(k, "map[") || strings.HasPrefix(k, "[")) {
+			if t := g.compoundTypeFromKey(k); t != nil {
+				return t
+			}
+		}
+		if g != nil {
+			if t := g.lookupType(k); t != nil {
+				return t
+			}
+		}
+		return nil
+	}
+	if strings.HasPrefix(key, "*") {
+		if elem := resolve(strings.TrimPrefix(key, "*")); elem != nil {
+			return types.NewPointer(elem)
+		}
+		return nil
+	}
+	if strings.HasPrefix(key, "[]") {
+		if elem := resolve(key[2:]); elem != nil {
+			return types.NewSlice(elem)
+		}
+		return nil
+	}
+	if strings.HasPrefix(key, "map[") {
+		depth := 0
+		for i := 4; i < len(key); i++ {
+			switch key[i] {
+			case '[':
+				depth++
+			case ']':
+				if depth == 0 {
+					kt := resolve(key[4:i])
+					vt := resolve(key[i+1:])
+					if kt != nil && vt != nil {
+						return types.NewMap(kt, vt)
+					}
+					return nil
+				}
+				depth--
+			}
+		}
+		return nil
+	}
+	if strings.HasPrefix(key, "[") {
+		i := strings.IndexByte(key, ']')
+		if i > 1 {
+			n, err := strconv.Atoi(key[1:i])
+			if err == nil && n >= 0 {
+				if elem := resolve(key[i+1:]); elem != nil {
+					return types.NewArray(elem, int64(n))
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (g *gen) lookupIface(key string) *types.Interface {

@@ -67,6 +67,21 @@ func TestTypeKeySignatureIgnoresParamNames(t *testing.T) {
 	}
 }
 
+func TestCompoundTypeFromKeyMap(t *testing.T) {
+	g := &gen{types: map[string]*typeRec{}}
+	got := g.compoundTypeFromKey("map[string]int")
+	if got == nil {
+		t.Fatal("nil map type")
+	}
+	if TypeKey(got) != "map[string]int" {
+		t.Fatalf("TypeKey=%q", TypeKey(got))
+	}
+	ptr := g.compoundTypeFromKey("*map[string]int")
+	if ptr == nil || TypeKey(ptr) != "*map[string]int" {
+		t.Fatalf("pointer key=%v", ptr)
+	}
+}
+
 func TestCloseUniverse(t *testing.T) {
 	mod := &ir.Module{}
 	g := &gen{

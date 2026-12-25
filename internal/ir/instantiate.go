@@ -62,6 +62,10 @@ type InstantiatedSet struct {
 	// IfaceCanReachAny maps interface TypeKey → true when values of that
 	// interface can flow into any / reflect.ValueOf / panic / fmt.
 	IfaceCanReachAny map[string]bool
+	// TypeForInspectedKeys is the closed set of TypeFor[T] keys whose
+	// descriptors are read (NumField/Field/Name/String/…) plus structural
+	// constituents. fieldType helpers must stay live for these structs.
+	TypeForInspectedKeys map[string]bool
 	// TokenGlobals are package globals that hold TypeFor tokens (e.g.
 	// encoding.json.v2.timeTimeType). Equality against these can fold to false
 	// when the token's concrete type is not Instantiated.
@@ -540,6 +544,27 @@ func isGoTestFuncName(name string) bool {
 	return false
 }
 
+// stripIRInitIndex maps encoding.json.init.0 → encoding.json.init so
+// irFuncPackage returns encoding.json. Package inits box test-table values
+// (unmarshalTests.ptr) into any; treating init.0 as package "encoding.json.init"
+// skipped those boxes and stubbed fieldType helpers.
+func stripIRInitIndex(name string) string {
+	i := strings.LastIndex(name, ".init.")
+	if i < 0 {
+		return name
+	}
+	rest := name[i+len(".init."):]
+	if rest == "" {
+		return name
+	}
+	for _, c := range rest {
+		if c < '0' || c > '9' {
+			return name
+		}
+	}
+	return name[:i+len(".init")]
+}
+
 func stripIRClosures(name string) string {
 	for {
 		i := strings.LastIndex(name, ".func")
@@ -561,6 +586,7 @@ func stripIRClosures(name string) string {
 
 func irFuncPackage(name string) string {
 	name = stripIRClosures(name)
+	name = stripIRInitIndex(name)
 	if strings.HasPrefix(name, "(*") {
 		inner := strings.TrimPrefix(name, "(*")
 		if i := strings.Index(inner, ")"); i >= 0 {
@@ -1349,7 +1375,7 @@ func fieldTypeGoKeys(m *Module, structKey string) []string {
 	if m == nil || structKey == "" {
 		return nil
 	}
-	enc := strings.ReplaceAll(structKey, ".", "_")
+	enc := sanitizeTypeKey(strings.TrimPrefix(structKey, "*"))
 	f := m.LookupFunc("$go.fieldType." + enc)
 	if f == nil || f.Body == nil {
 		return nil

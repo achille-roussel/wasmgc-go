@@ -354,6 +354,12 @@ func collectTypeForKeysHeld(e Expr, local, globals typeForKeySet, out map[string
 			collectTypeForKeysHeld(e.Args[0], local, globals, out)
 			return
 		}
+		// Lowered Type.Field / NumField is call_ref on iface.data; the data
+		// local still carries the TypeFor keys of the source interface.
+		if (e.Op == OpStructGet || e.Op == OpStructGetS || e.Op == OpStructGetU) && len(e.Args) > 0 {
+			collectTypeForKeysHeld(e.Args[0], local, globals, out)
+			return
+		}
 		// StructField{Type: TypeFor[T]()} / slice literals feeding StructOf.
 		switch e.Op {
 		case OpStructNew, OpStructNewDefault, OpArrayNewFixed, OpArrayNew, OpArrayNewData:
@@ -404,6 +410,7 @@ func TypeForValueConstructedKeys(m *Module, liveFn map[string]bool, scanAll bool
 		return out
 	}
 	globals := typeForGlobalHolders(m)
+	testPkgs := packagesWithGoTests(m)
 	for _, f := range m.Funcs {
 		if f == nil || f.Body == nil {
 			continue
@@ -412,6 +419,11 @@ func TypeForValueConstructedKeys(m *Module, liveFn map[string]bool, scanAll bool
 			continue
 		}
 		if !scanAll && liveFn != nil && !liveFn[f.Name] {
+			continue
+		}
+		// json/reflect internals construct map[string]any via MapOf(TypeFor[any]);
+		// seeding those TypeFor keys into VRR keeps makeInterface on json_roundtrip.
+		if skipReflectReachableSeedFunc(f.Name) || skipReflectValueSeedFunc(f.Name, testPkgs) {
 			continue
 		}
 		local := typeForLocalHolders(f.Body, globals)
@@ -430,9 +442,38 @@ func TypeForValueConstructedKeys(m *Module, liveFn map[string]bool, scanAll bool
 					out[strings.TrimPrefix(key, "*")] = true
 				}
 			})
+			if isReflectMapOfCall(in.Func) && len(in.Args) >= 2 {
+				k0 := firstTypeForKey(typeForKeysHeld(in.Args[0], local, globals))
+				k1 := firstTypeForKey(typeForKeysHeld(in.Args[1], local, globals))
+				if k0 != "" && k1 != "" {
+					out["map["+k0+"]"+k1] = true
+				}
+			}
 		})
 	}
 	return out
+}
+
+func firstTypeForKey(keys map[string]bool) string {
+	var best string
+	for k := range keys {
+		k = strings.TrimPrefix(k, "*")
+		if k == "" {
+			continue
+		}
+		if best == "" || k < best {
+			best = k
+		}
+	}
+	return best
+}
+
+func isReflectMapOfCall(name string) bool {
+	switch name {
+	case "reflect.MapOf", "runtime.ReflectMapOf", "runtime.ReflectMapOfEmpty":
+		return true
+	}
+	return strings.HasSuffix(name, ".MapOf")
 }
 
 func isReflectValueConstructCall(name string) bool {

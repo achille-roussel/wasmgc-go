@@ -20,6 +20,12 @@ func main() {
 	if f0.Type == nil {
 		panic("Field.Type nil")
 	}
+	if f0.Type.String() != "string" {
+		panic("Field.Type: " + f0.Type.String())
+	}
+	if t.Field(1).Type.String() != "int" {
+		panic("Field(1).Type: " + t.Field(1).Type.String())
+	}
 	if t.Name() != "NeverInstantiated" {
 		panic("Name: " + t.Name())
 	}

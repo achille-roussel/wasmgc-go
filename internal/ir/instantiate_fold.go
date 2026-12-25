@@ -620,7 +620,10 @@ func stubDeadFieldTypeHelpers(m *Module, s *InstantiatedSet) bool {
 			continue
 		}
 		enc := strings.TrimPrefix(f.Name, "$go.fieldType.")
-		if enc == "" || fieldHelperTypeReachable(s, enc) {
+		if enc == "" || enc == "shared" || enc == "tab" || enc == "structempty" || enc == "empty" {
+			continue
+		}
+		if fieldHelperTypeReachable(s, enc) {
 			continue
 		}
 		f.Body = &Seq{Stmts: []Stmt{
@@ -639,20 +642,32 @@ func fieldHelperTypeReachable(s *InstantiatedSet, enc string) bool {
 	if s == nil || enc == "" {
 		return false
 	}
-	if key := decodeFieldHelperKey(enc); typeReflectReachable(s, key) {
+	if key := decodeFieldHelperKey(enc); typeReflectReachable(s, key) || typeForInspectedReachable(s, key) {
 		return true
 	}
-	set := s.ReflectReachable
-	if set == nil {
-		set = s.Instantiated
-	}
-	for k := range set {
-		base := strings.TrimPrefix(k, "*")
-		if sanitizeTypeKey(base) == enc || sanitizeTypeKey(k) == enc {
-			return true
+	match := func(set map[string]bool) bool {
+		for k := range set {
+			base := strings.TrimPrefix(k, "*")
+			if sanitizeTypeKey(base) == enc || sanitizeTypeKey(k) == enc {
+				return true
+			}
 		}
+		return false
+	}
+	if match(s.ReflectReachable) || match(s.TypeForInspectedKeys) {
+		return true
+	}
+	if s.ReflectReachable == nil && match(s.Instantiated) {
+		return true
 	}
 	return false
+}
+
+func typeForInspectedReachable(s *InstantiatedSet, key string) bool {
+	if s == nil || s.TypeForInspectedKeys == nil {
+		return false
+	}
+	return concreteInstantiated(s.TypeForInspectedKeys, key)
 }
 
 // sanitizeTypeKey mirrors desc.Sanitize for matching $go.fieldType.* suffixes.
@@ -671,86 +686,6 @@ func sanitizeTypeKey(s string) string {
 	s = strings.ReplaceAll(s, ",", "_")
 	s = strings.ReplaceAll(s, "$", "_")
 	return s
-}
-
-// stubDeadReflectFieldHelpers blanks $go.getField.*/setField.*/addrField.*/
-// fieldName.*/acc.*/{,set}Index.*/len.*/cap.*/setLen.* for types that are not
-// ReflectReachable so their bodies stop retaining nested descriptors.
-func stubDeadReflectFieldHelpers(m *Module, s *InstantiatedSet) bool {
-	if m == nil || s == nil {
-		return false
-	}
-	// Index/len/cap helpers use sanitize(tr.key) names like arr_int that
-	// decodeFieldHelperKey cannot map back to []int / Instantiated keys.
-	// Stubbing them breaks MakeSlice+Index (m9_reflect_make). Leave them for
-	// DCE once ReflectMakeSlice arms drop their refs.
-	prefixes := []string{
-		"$go.getField.", "$go.setField.", "$go.addrField.",
-		"$go.fieldName.", "$go.fieldTag.", "$go.acc.",
-	}
-	changed := false
-	for _, f := range m.Funcs {
-		if f == nil || f.Body == nil {
-			continue
-		}
-		var key string
-		var ok bool
-		for _, p := range prefixes {
-			if strings.HasPrefix(f.Name, p) {
-				key, ok = decodeHelperTypeKey(strings.TrimPrefix(f.Name, p))
-				break
-			}
-		}
-		if !ok || key == "" || typeReflectReachable(s, key) {
-			continue
-		}
-		// Shared stubs / empty helpers — leave alone.
-		if strings.Contains(f.Name, ".stub") || strings.Contains(f.Name, ".empty") {
-			continue
-		}
-		f.Body = stubReflectHelperBody(f)
-		f.Locals = nil
-		changed = true
-	}
-	return changed
-}
-
-func decodeHelperTypeKey(enc string) (string, bool) {
-	if enc == "" || enc == "stub" || enc == "empty" {
-		return "", false
-	}
-	return decodeFieldHelperKey(enc), true
-}
-
-func stubReflectHelperBody(f *Func) *Seq {
-	// Best-effort: return zero/null matching the first result type.
-	if f == nil || len(f.Results) == 0 {
-		return &Seq{}
-	}
-	res := make([]Expr, len(f.Results))
-	for i, t := range f.Results {
-		res[i] = zeroExprForType(t)
-	}
-	return &Seq{Stmts: []Stmt{&Return{Results: res}}}
-}
-
-func zeroExprForType(t Type) Expr {
-	switch t := t.(type) {
-	case *Ref:
-		return &Instr{Op: OpRefNull, Type: t}
-	case *NumType:
-		switch t.Kind {
-		case I64:
-			return &Const{Op: OpI64Const, I64: 0}
-		case F32:
-			return &Const{Op: OpF32Const}
-		case F64:
-			return &Const{Op: OpF64Const}
-		default:
-			return &Const{Op: OpI32Const, I64: 0}
-		}
-	}
-	return &Const{Op: OpI32Const, I64: 0}
 }
 
 // fieldHelperTypeKey maps $go.fieldType.time_Time → time.Time.
