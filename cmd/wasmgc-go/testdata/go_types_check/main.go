@@ -7,21 +7,27 @@ import (
 	"go/types"
 )
 
-// Config.Check exercises Checker.objDecl, which ranges map[Object] and calls
-// Object methods (including unexported order). Map keys must keep Object itabs.
+// Config.Check exercises Checker.objDecl (map[Object] + Object methods) and
+// typ() MapType later().describef, which captures the type-switch case var.
 func main() {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "p.go", "package p\nfunc F() {}\n", 0)
-	if err != nil {
-		panic(err)
+	srcs := []string{
+		"package p\nfunc F() {}\n",
+		"package p\ntype M map[string]int\n",
+		"package p\nvar M map[string]int\n",
+		"package p\nfunc F(m map[string]int) {}\n",
+		"package p\ntype M = map[string]int\n",
 	}
-	var conf types.Config
-	pkg, err := conf.Check("p", fset, []*ast.File{f}, nil)
-	if err != nil {
-		panic(err)
-	}
-	if pkg.Scope().Lookup("F") == nil {
-		panic("missing F")
+	for _, src := range srcs {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "p.go", src, 0)
+		if err != nil {
+			panic(err)
+		}
+		var conf types.Config
+		_, err = conf.Check("p", fset, []*ast.File{f}, nil)
+		if err != nil {
+			panic(err)
+		}
 	}
 	println("ok")
 }
