@@ -1342,6 +1342,22 @@ func TestDeferNamedStructE2E(t *testing.T) {
 	runM2(t, "defer_named_struct", "1 ok\n", 16384)
 }
 
+// --- Round 9: Instantiated-type soundness (time / []byte keep paths alive) ---
+
+func TestR9TimeInstantiatedE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_time_instantiated")
+}
+
+func TestR9BytesInstantiatedE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_bytes_instantiated")
+}
+
 // --- M9: encoding/json marshal/unmarshal (docs/design/06, 09) ---
 
 func TestM9JsonStructE2E(t *testing.T) {

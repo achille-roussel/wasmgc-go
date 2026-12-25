@@ -269,6 +269,10 @@ func (g *gen) scanModule() {
 		// those itabs here; rewriteReflectInterfaceKinds keeps only kinds
 		// justified by other live boxes (see interface_prune.go).
 		skipIfaceSeed := isReflectValueInterface(f.Name)
+		// TypeFor[T] / TypeOf((*T)(nil)) build a typed-nil *T as a reflect.Type
+		// token only — that must not seed liveAnyConcretes / assert itabs for
+		// Marshaler×time.Time (Round 9 closed-world instantiated types).
+		typeTokenOnly := isReflectTypeTokenFunc(f.Name)
 		walkRegion(f.Body, func(e ir.Expr) {
 			in, ok := e.(*ir.Instr)
 			if !ok {
@@ -278,7 +282,11 @@ func (g *gen) scanModule() {
 			case ir.OpIfaceMake:
 				if in.Global != "" && !skipIfaceSeed {
 					g.needItabFromName(in.Global)
-					if inLive {
+					// TypeFor$ tokens still need the itab/descriptor (needItab /
+					// needTypeKey) but must not enter assertItabs or
+					// liveAnyConcretes — assertItabs alone feeds liveMonoOrigins
+					// and would re-admit *time.Time into Marshaler assert itabs.
+					if inLive && !typeTokenOnly {
 						g.assertItabs[in.Global] = true
 						g.noteLiveAnyConcrete(in.Global)
 					}
@@ -292,7 +300,7 @@ func (g *gen) scanModule() {
 			case ir.OpGlobalGet:
 				if strings.HasPrefix(in.Global, "$go.itab.") && !skipIfaceSeed {
 					g.needItabFromName(in.Global)
-					if inLive {
+					if inLive && !typeTokenOnly {
 						g.assertItabs[in.Global] = true
 						g.noteLiveAnyConcrete(in.Global)
 					}
