@@ -37,10 +37,15 @@ println	2300
 # hello 76→63 KiB, quote 110→87, map 121→95, float 220→177.
 # Soundness hardening (nested struct.new_default, DA/goto/switch, non-null /
 # BCE escape checks) costs ~100–400 B vs the first R7 landing.
-# Headroom ~1.5 KiB (builds jitter by tens of bytes).
-m8_fmt_hello	65000
-m8_fmt_map	97000
-m8_fmt_float	179000
-m8_fmt_quote	89000
-# encoding/json pull (reflect + json/v2). Headroom ~10 KiB.
-json_roundtrip	1385000
+# Round 8: dead package-init composite/map scrub (iterative read set +
+# exclusive fresh-map mapAssign / fresh-composite struct.set·array.set DCE);
+# ReflectNew null-arm prune; shared MakeSlice bounds checks; dense id→br_table
+# dispatch; identical-func Wasm dedup (reflect helpers + monomorphized generics).
+# json_roundtrip ~1342→1165 KiB; browser-app ~1420→1240 KiB; node-cli
+# ~1714→1628 KiB; hello/quote/map/float down a few hundred B.
+# Headroom ~1.5 KiB on fmt programs; ~16 KiB on json.
+m8_fmt_hello	64500
+m8_fmt_map	96500
+m8_fmt_float	178500
+m8_fmt_quote	88500
+json_roundtrip	1210000

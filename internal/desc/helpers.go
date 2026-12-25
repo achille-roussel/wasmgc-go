@@ -2195,21 +2195,17 @@ func (g *gen) fillReflectTypeTable() {
 	typeTy := &ir.Ref{Null: true, Named: "$go.type"}
 	iV := &ir.Var{Name: "i", Typ: ir.TypeI32}
 	nullT := &ir.Instr{Op: ir.OpRefNull, Type: typeTy}
-	var chain ir.Stmt = &ir.Return{Results: []ir.Expr{nullT}}
-	for i := len(recs) - 1; i >= 0; i-- {
-		chain = &ir.If{
-			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
-				&ir.Name{Raw: "i", Var: iV},
-				&ir.Const{Op: ir.OpI32Const, I64: int64(i)},
-			}},
-			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
-				&ir.Instr{Op: ir.OpGlobalGet, Global: recs[i].global},
-			}}}},
-			Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
-		}
+	ids := make([]int32, len(recs))
+	for i := range recs {
+		ids[i] = int32(i)
 	}
+	dispatch := buildIDDispatch(iV, ids, func(id int32) ir.Stmt {
+		return &ir.Return{Results: []ir.Expr{
+			&ir.Instr{Op: ir.OpGlobalGet, Global: recs[id].global},
+		}}
+	}, &ir.Return{Results: []ir.Expr{nullT}})
 	g.replaceBody(atName, []*ir.Var{iV}, []ir.Type{typeTy}, &ir.Seq{Stmts: []ir.Stmt{
-		chain,
+		dispatch,
 		&ir.Unreachable{},
 	}})
 }
@@ -2249,20 +2245,17 @@ func (g *gen) fillReflectCtorByElemID(name string, lookup func(*typeRec) *typeRe
 		arms = append(arms, arm{id: elem.id, global: res.global})
 	}
 
-	var chain ir.Stmt = &ir.Return{Results: []ir.Expr{nullT}}
-	for i := len(arms) - 1; i >= 0; i-- {
-		a := arms[i]
-		chain = &ir.If{
-			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
-				&ir.Name{Raw: "id", Var: idV},
-				&ir.Const{Op: ir.OpI32Const, I64: int64(a.id)},
-			}},
-			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
-				&ir.Instr{Op: ir.OpGlobalGet, Global: a.global},
-			}}}},
-			Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
-		}
+	ids := make([]int32, len(arms))
+	globals := make(map[int32]string, len(arms))
+	for i, a := range arms {
+		ids[i] = a.id
+		globals[a.id] = a.global
 	}
+	dispatch := buildIDDispatch(idV, ids, func(id int32) ir.Stmt {
+		return &ir.Return{Results: []ir.Expr{
+			&ir.Instr{Op: ir.OpGlobalGet, Global: globals[id]},
+		}}
+	}, &ir.Return{Results: []ir.Expr{nullT}})
 
 	body := &ir.Seq{Stmts: []ir.Stmt{
 		&ir.VarDef{Var: idV},
@@ -2274,12 +2267,105 @@ func (g *gen) fillReflectCtorByElemID(name string, lookup func(*typeRec) *typeRe
 					Op: ir.OpStructGet, Type: &ir.Ref{Named: "$go.type"}, Field: "id",
 					Args: []ir.Expr{&ir.Name{Raw: "t", Var: t}},
 				}},
-				chain,
+				dispatch,
 			}},
 		},
 		&ir.Unreachable{},
 	}}
 	g.replaceBody(name, []*ir.Var{t}, []ir.Type{typeTy}, body)
+}
+
+// buildIDDispatch lowers a dense id→action table to Switch (br_table) when the
+// id span is compact (same density rule as ir.Verify), otherwise an if-chain.
+// Sparse gaps must not explode into a huge br_table.
+func buildIDDispatch(idV *ir.Var, ids []int32, thenFor func(id int32) ir.Stmt, fallback ir.Stmt) ir.Stmt {
+	if len(ids) == 0 {
+		return fallback
+	}
+	min, max := ids[0], ids[0]
+	seen := map[int32]bool{}
+	for _, id := range ids {
+		seen[id] = true
+		if id < min {
+			min = id
+		}
+		if id > max {
+			max = id
+		}
+	}
+	width := int64(max) - int64(min) + 1
+	dense := width > 0 && width <= 4*int64(len(ids))
+	if dense {
+		cases := make([]ir.Case, 0, len(ids))
+		for id := range seen {
+			cases = append(cases, ir.Case{
+				Value: int64(id),
+				Body:  &ir.Seq{Stmts: []ir.Stmt{thenFor(id)}},
+			})
+		}
+		// Stable order for determinism.
+		for i := 0; i < len(cases); i++ {
+			for j := i + 1; j < len(cases); j++ {
+				if cases[j].Value < cases[i].Value {
+					cases[i], cases[j] = cases[j], cases[i]
+				}
+			}
+		}
+		return &ir.Switch{
+			Tag:     &ir.Name{Raw: idV.Name, Var: idV},
+			Cases:   cases,
+			Default: &ir.Seq{Stmts: []ir.Stmt{fallback}},
+			Dense:   true,
+		}
+	}
+	var chain ir.Stmt = fallback
+	for i := len(ids) - 1; i >= 0; i-- {
+		id := ids[i]
+		chain = &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
+				&ir.Name{Raw: idV.Name, Var: idV},
+				&ir.Const{Op: ir.OpI32Const, I64: int64(id)},
+			}},
+			Then: &ir.Seq{Stmts: []ir.Stmt{thenFor(id)}},
+			Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
+		}
+	}
+	return chain
+}
+
+// makeSliceBasicChecks emits shared len<0 / cap<len / cap<0 panics used by
+// ReflectMakeSlice before per-type dispatch.
+func makeSliceBasicChecks(ln, cp *ir.Var) []ir.Stmt {
+	lenBad := &ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
+		&ir.Name{Raw: ln.Name, Var: ln},
+		&ir.Const{Op: ir.OpI32Const, I64: 0},
+	}}
+	capBad := &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
+		&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
+			&ir.Name{Raw: cp.Name, Var: cp},
+			&ir.Name{Raw: ln.Name, Var: ln},
+		}},
+		&ir.Instr{Op: ir.OpI32LtS, Args: []ir.Expr{
+			&ir.Name{Raw: cp.Name, Var: cp},
+			&ir.Const{Op: ir.OpI32Const, I64: 0},
+		}},
+	}}
+	return []ir.Stmt{
+		&ir.If{
+			Cond: lenBad,
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicmakeslicelen"}},
+				&ir.Unreachable{},
+			}},
+		},
+		&ir.If{
+			Cond: capBad,
+			Then: &ir.Seq{Stmts: []ir.Stmt{
+				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicmakeslicecap"}},
+				&ir.Unreachable{},
+			}},
+		},
+	}
 }
 
 func (g *gen) fillReflectUnboxI32() {
