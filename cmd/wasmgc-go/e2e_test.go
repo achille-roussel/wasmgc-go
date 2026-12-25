@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/achille-roussel/wasmgc-go/internal/pipeline"
@@ -248,25 +249,47 @@ func runEmptyMainM1(t *testing.T) {
 	}
 }
 
+var (
+	driverOnce sync.Once
+	driverExe  string
+	driverGlue string
+	driverErr  error
+)
+
 func buildDriver(t *testing.T) string {
 	t.Helper()
-	exe := filepath.Join(t.TempDir(), "wasmgc-go")
-	cmd := exec.Command("go", "build", "-o", exe, ".")
-	cmd.Dir = "."
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go build driver: %v\n%s", err, out)
+	driverOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "wasmgc-go-driver-*")
+		if err != nil {
+			driverErr = err
+			return
+		}
+		exe := filepath.Join(dir, "wasmgc-go")
+		cmd := exec.Command("go", "build", "-o", exe, ".")
+		cmd.Dir = "."
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			driverErr = fmt.Errorf("go build driver: %v\n%s", err, out)
+			return
+		}
+		// Point the driver at the repo glue; the test package lives in a temp module.
+		glue, err := filepath.Abs(filepath.Join("..", "..", "lib", "wasmgc.js"))
+		if err != nil {
+			driverErr = err
+			return
+		}
+		if _, err := os.Stat(glue); err != nil {
+			driverErr = fmt.Errorf("lib/wasmgc.js: %v", err)
+			return
+		}
+		driverExe = exe
+		driverGlue = glue
+	})
+	if driverErr != nil {
+		t.Fatal(driverErr)
 	}
-	// Point the driver at the repo glue; the test package lives in a temp module.
-	glue, err := filepath.Abs(filepath.Join("..", "..", "lib", "wasmgc.js"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(glue); err != nil {
-		t.Fatalf("lib/wasmgc.js: %v", err)
-	}
-	t.Setenv("WASMGC_JS", glue)
-	return exe
+	t.Setenv("WASMGC_JS", driverGlue)
+	return driverExe
 }
 
 func TestVersion(t *testing.T) {
@@ -1340,6 +1363,92 @@ func TestDeferNamedStructE2E(t *testing.T) {
 		t.Fatal("expected real lowerer")
 	}
 	runM2(t, "defer_named_struct", "1 ok\n", 16384)
+}
+
+// --- Round 9: Instantiated-type soundness (time / []byte keep paths alive) ---
+
+func TestR9TimeInstantiatedE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_time_instantiated")
+}
+
+func TestR9BytesInstantiatedE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_bytes_instantiated")
+}
+
+func TestR9SliceOfByteE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_sliceof_byte")
+}
+
+func TestR9PkgInitBytesE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_pkg_init_bytes")
+}
+
+func TestR9IfaceReturnE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_iface_return")
+}
+
+func TestR9MarshalerNewE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_marshaler_new")
+}
+
+func TestR9MarshalerIfaceE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_marshaler_iface")
+}
+
+func TestR9UnmarshalerNewE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_unmarshaler_new")
+}
+
+func TestR9TypeForStructOfE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_typefor_structof")
+}
+
+func TestR9TypeForHelperE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_typefor_helper")
+}
+
+func TestR9TypeForSliceE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_typefor_slice")
+}
+
+func TestR9TypeForPickE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8Host(t, "r9_typefor_pick")
 }
 
 // --- M9: encoding/json marshal/unmarshal (docs/design/06, 09) ---

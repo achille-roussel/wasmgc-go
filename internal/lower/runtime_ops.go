@@ -446,8 +446,7 @@ func (rt *runtimeLower) rewriteExpr(e ir.Expr, n *int) (ir.Expr, []ir.Stmt, erro
 	switch e := e.(type) {
 	case *ir.Const:
 		if e.Op == ir.OpStringLit {
-			t := &ir.Temp{Typ: &ir.Ref{Named: "$go.string"}}
-			t.Name = fmt.Sprintf("%%str_%p", t)
+			t := &ir.Temp{Name: rt.fresh("str"), Typ: &ir.Ref{Named: "$go.string"}}
 			*n++
 			assign := &ir.Assign{Lhs: []ir.Dest{{Temp: t, Name: t.Name}}, Rhs: e}
 			stmts, err := expandStringAssign(rt.mod, assign, e.Str, n)
@@ -459,8 +458,7 @@ func (rt *runtimeLower) rewriteExpr(e ir.Expr, n *int) (ir.Expr, []ir.Stmt, erro
 		return e, nil, nil
 	case *ir.Instr:
 		if e.Op == ir.OpStringLit {
-			t := &ir.Temp{Typ: &ir.Ref{Named: "$go.string"}}
-			t.Name = fmt.Sprintf("%%str_%p", t)
+			t := &ir.Temp{Name: rt.fresh("str"), Typ: &ir.Ref{Named: "$go.string"}}
 			*n++
 			assign := &ir.Assign{Lhs: []ir.Dest{{Temp: t, Name: t.Name}}, Rhs: e}
 			stmts, err := expandStringAssign(rt.mod, assign, e.Str, n)
@@ -3057,11 +3055,14 @@ func expandStringAssign(m *ir.Module, s *ir.Assign, str string, n *int) ([]ir.St
 	}
 	strT := lhs.Temp
 	if strT == nil {
-		strT = &ir.Temp{Typ: &ir.Ref{Named: "$go.string"}}
-		strT.Name = fmt.Sprintf("%%str_%p", strT)
+		// Deterministic name (not %p): codegen groups locals by name on
+		// use-count ties, so pointer-based temp names scrambled Wasm bytes.
+		name := "%str"
 		if n != nil {
 			*n++
+			name = fmt.Sprintf("%%str_%d", *n)
 		}
+		strT = &ir.Temp{Name: name, Typ: &ir.Ref{Named: "$go.string"}}
 	} else {
 		strT.Typ = &ir.Ref{Named: "$go.string"}
 	}

@@ -1,6 +1,7 @@
 package desc
 
 import (
+	"fmt"
 	"go/types"
 	"strings"
 
@@ -27,41 +28,75 @@ func typeDisplayName(tr *typeRec) string {
 		return d
 	}
 	if tr.goType != nil {
-		if n, ok := types.Unalias(tr.goType).(*types.Named); ok {
-			obj := n.Obj()
-			// Instantiated generics: include type args (issue49547 %T).
-			// go/types.String uses Pkg.Path(); soft-suite module path is
-			// "gotestcase" while //.out expects package name "main".
-			if targs := n.TypeArgs(); targs != nil && targs.Len() > 0 {
-				s := n.String()
-				if obj != nil && obj.Pkg() != nil && obj.Pkg().Name() == "main" {
-					if path := obj.Pkg().Path(); path != "" && path != "main" {
-						s = strings.ReplaceAll(s, path+".", "main.")
-					}
-				}
-				return s
-			}
-			if obj == nil {
-				return tr.goType.String()
-			}
-			if pkg := obj.Pkg(); pkg != nil {
-				if pkg.Name() == "main" {
-					return "main." + obj.Name()
-				}
-				if pkg.Name() != "" {
-					return pkg.Name() + "." + obj.Name()
-				}
-			}
-			return obj.Name()
-		}
-		// Func types: omit parameter names (issue48645a wants
-		// "func(func(int) bool)" not "func(fn func(int) bool)").
-		if sig, ok := tr.goType.Underlying().(*types.Signature); ok {
-			return signatureDisplay(sig)
-		}
-		return tr.goType.String()
+		return goTypeDisplayName(tr.goType)
 	}
 	return tr.name
+}
+
+// goTypeDisplayName formats t for ReflectTypeName / %#v without depending on
+// which go/types object was attached first. Signature parameter names vary
+// across Info.Types map iteration (func(dec *T) vs func(*T)); using
+// types.Type.String() for *func / []func made $descname.tab nondeterministic.
+func goTypeDisplayName(t types.Type) string {
+	if t == nil {
+		return ""
+	}
+	t = types.Unalias(t)
+	switch t := t.(type) {
+	case *types.Named:
+		obj := t.Obj()
+		// Instantiated generics: include type args (issue49547 %T).
+		// go/types.String uses Pkg.Path(); soft-suite module path is
+		// "gotestcase" while //.out expects package name "main".
+		if targs := t.TypeArgs(); targs != nil && targs.Len() > 0 {
+			s := t.String()
+			if obj != nil && obj.Pkg() != nil && obj.Pkg().Name() == "main" {
+				if path := obj.Pkg().Path(); path != "" && path != "main" {
+					s = strings.ReplaceAll(s, path+".", "main.")
+				}
+			}
+			return s
+		}
+		if obj == nil {
+			return t.String()
+		}
+		if pkg := obj.Pkg(); pkg != nil {
+			if pkg.Name() == "main" {
+				return "main." + obj.Name()
+			}
+			if pkg.Name() != "" {
+				return pkg.Name() + "." + obj.Name()
+			}
+		}
+		return obj.Name()
+	case *types.Signature:
+		// Omit parameter names (issue48645a wants "func(func(int) bool)"
+		// not "func(fn func(int) bool)").
+		return signatureDisplay(t)
+	case *types.Pointer:
+		return "*" + goTypeDisplayName(t.Elem())
+	case *types.Slice:
+		return "[]" + goTypeDisplayName(t.Elem())
+	case *types.Array:
+		return fmt.Sprintf("[%d]%s", t.Len(), goTypeDisplayName(t.Elem()))
+	case *types.Map:
+		return "map[" + goTypeDisplayName(t.Key()) + "]" + goTypeDisplayName(t.Elem())
+	case *types.Chan:
+		switch t.Dir() {
+		case types.SendRecv:
+			return "chan " + goTypeDisplayName(t.Elem())
+		case types.SendOnly:
+			return "chan<- " + goTypeDisplayName(t.Elem())
+		case types.RecvOnly:
+			return "<-chan " + goTypeDisplayName(t.Elem())
+		}
+	case *types.Interface:
+		if t.Empty() {
+			return "any"
+		}
+	}
+	// Basics and leftover shapes: String is stable (no param names).
+	return t.String()
 }
 
 // signatureDisplay formats a signature like reflect.Type.String / gc Type.String

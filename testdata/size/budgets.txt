@@ -43,9 +43,14 @@ println	2300
 # dispatch; identical-func Wasm dedup (reflect helpers + monomorphized generics).
 # json_roundtrip ~1342→1165 KiB; browser-app ~1420→1240 KiB; node-cli
 # ~1714→1628 KiB; hello/quote/map/float down a few hundred B.
-# Headroom ~1.5 KiB on fmt programs; ~16 KiB on json.
-m8_fmt_hello	64500
-m8_fmt_map	96500
-m8_fmt_float	178500
-m8_fmt_quote	88500
-json_roundtrip	1210000
+# Round 9: build determinism + closed-world Instantiated-type analysis
+# (fold makeTimeArshaler / makeBytes Uint8 when no matching values; scrub
+# TypeFor tokens; blank dead encoding/time inits). json_roundtrip
+# ~1193→1008 KiB (drops time + base64/base32/hex bodies; Error methods remain
+# for iface asserts). browser-app ~1256 KiB; node-cli ~1644 KiB.
+# Headroom ~2–3 KiB on fmt programs; ~25 KiB on json.
+m8_fmt_hello	64000
+m8_fmt_map	96000
+m8_fmt_float	178000
+m8_fmt_quote	88000
+json_roundtrip	1035000

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"sort"
 	"strconv"
 
 	"github.com/achille-roussel/wasmgc-go/internal/desc"
@@ -35,6 +36,12 @@ func (l *pkgLower) emitMonoInstances() error {
 		if len(pending) == 0 {
 			return nil
 		}
+		// Stable emission order: map iteration over ByName is nondeterministic
+		// and would otherwise scramble Funcs append order (Wasm indices / dedup
+		// canonical picks / LEB sizes).
+		sort.Slice(pending, func(i, j int) bool {
+			return pending[i].IRName < pending[j].IRName
+		})
 		for _, inst := range pending {
 			fn, err := l.lowerInstance(inst)
 			if err != nil {
@@ -65,6 +72,9 @@ func emitAllPendingMono(mod *ir.Module, md *meta, tab *mono.Table) error {
 		if len(pending) == 0 {
 			return nil
 		}
+		sort.Slice(pending, func(i, j int) bool {
+			return pending[i].IRName < pending[j].IRName
+		})
 		for _, inst := range pending {
 			originPkg := tab.PkgFor[inst.Origin]
 			info := tab.InfoFor[inst.Origin]

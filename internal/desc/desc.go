@@ -260,6 +260,7 @@ func (g *gen) scanModule() {
 	// so synthesizeAssertItabs and expandIfaceToIfaceAssert do not keep
 	// methods for types only boxed in dead code (time.NewTicker leak).
 	live := g.reachableFuncs()
+	escapedTypeFor := ir.TypeForEscapedKeys(g.mod, live, len(live) == 0)
 	for _, f := range g.mod.Funcs {
 		if f.Body == nil {
 			continue
@@ -269,6 +270,20 @@ func (g *gen) scanModule() {
 		// those itabs here; rewriteReflectInterfaceKinds keeps only kinds
 		// justified by other live boxes (see interface_prune.go).
 		skipIfaceSeed := isReflectValueInterface(f.Name)
+		// TypeFor[T] / TypeOf((*T)(nil)) build a typed-nil *T as a reflect.Type
+		// token only — that must not seed liveAnyConcretes / assert itabs for
+		// Marshaler×time.Time (Round 9 closed-world instantiated types).
+		// When T escapes into New/Zero/StructOf/return/composites, the
+		// allocated *T / T values need those itabs.
+		typeTokenOnly := isReflectTypeTokenFunc(f.Name)
+		if typeTokenOnly {
+			key := strings.TrimPrefix(f.Name, "reflect.TypeFor$")
+			if typeForKeyEscaped(escapedTypeFor, key) {
+				typeTokenOnly = false
+				g.liveAnyConcretes[key] = true
+				g.liveAnyConcretes["*"+strings.TrimPrefix(key, "*")] = true
+			}
+		}
 		walkRegion(f.Body, func(e ir.Expr) {
 			in, ok := e.(*ir.Instr)
 			if !ok {
@@ -278,7 +293,11 @@ func (g *gen) scanModule() {
 			case ir.OpIfaceMake:
 				if in.Global != "" && !skipIfaceSeed {
 					g.needItabFromName(in.Global)
-					if inLive {
+					// TypeFor$ tokens still need the itab/descriptor (needItab /
+					// needTypeKey) but must not enter assertItabs or
+					// liveAnyConcretes — assertItabs alone feeds liveMonoOrigins
+					// and would re-admit *time.Time into Marshaler assert itabs.
+					if inLive && !typeTokenOnly {
 						g.assertItabs[in.Global] = true
 						g.noteLiveAnyConcrete(in.Global)
 					}
@@ -292,7 +311,7 @@ func (g *gen) scanModule() {
 			case ir.OpGlobalGet:
 				if strings.HasPrefix(in.Global, "$go.itab.") && !skipIfaceSeed {
 					g.needItabFromName(in.Global)
-					if inLive {
+					if inLive && !typeTokenOnly {
 						g.assertItabs[in.Global] = true
 						g.noteLiveAnyConcrete(in.Global)
 					}
@@ -614,7 +633,13 @@ func (g *gen) attachMonoAppliedTypes() {
 	if tab == nil {
 		return
 	}
-	for _, inst := range tab.ByName {
+	names := make([]string, 0, len(tab.ByName))
+	for name := range tab.ByName {
+		names = append(names, name)
+	}
+	sortStrings(names)
+	for _, name := range names {
+		inst := tab.ByName[name]
 		if inst == nil || len(inst.Subst) == 0 || inst.Origin == nil {
 			continue
 		}
@@ -1250,8 +1275,13 @@ func (g *gen) emitAll() error {
 		}
 		ifaceMethods[ifaceKey] = g.filterIfaceMethods(ms)
 	}
-	for ifaceKey, ms := range ifaceMethods {
-		if err := g.emitItabType(ifaceKey, ms); err != nil {
+	ifaceKeys := make([]string, 0, len(ifaceMethods))
+	for ifaceKey := range ifaceMethods {
+		ifaceKeys = append(ifaceKeys, ifaceKey)
+	}
+	sortStrings(ifaceKeys)
+	for _, ifaceKey := range ifaceKeys {
+		if err := g.emitItabType(ifaceKey, ifaceMethods[ifaceKey]); err != nil {
 			return err
 		}
 	}
@@ -1350,7 +1380,12 @@ func (g *gen) emitMissingItabTypes() error {
 		}
 		return g.emitItabType(ifaceKey, g.filterIfaceMethods(ms))
 	}
+	neededKeys := make([]string, 0, len(needed))
 	for ifaceKey := range needed {
+		neededKeys = append(neededKeys, ifaceKey)
+	}
+	sortStrings(neededKeys)
+	for _, ifaceKey := range neededKeys {
 		iface := g.lookupIface(ifaceKey)
 		if iface == nil && ifaceKey == "error" {
 			iface = errorInterface()
@@ -1359,7 +1394,12 @@ func (g *gen) emitMissingItabTypes() error {
 			return err
 		}
 	}
+	sanKeys := make([]string, 0, len(neededSan))
 	for san := range neededSan {
+		sanKeys = append(sanKeys, san)
+	}
+	sortStrings(sanKeys)
+	for _, san := range sanKeys {
 		if g.mod.LookupType("$go.itabtype."+san) != nil {
 			continue
 		}

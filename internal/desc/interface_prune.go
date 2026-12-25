@@ -19,6 +19,25 @@ func isReflectValueInterface(name string) bool {
 	return false
 }
 
+// isReflectTypeTokenFunc reports monomorphized reflect.TypeFor[T] helpers.
+// Their bodies box (*T)(nil) solely to obtain a reflect.Type descriptor; that
+// must not seed liveAnyConcretes — otherwise encoding/json's
+// TypeFor[time.Time]() keeps Marshaler×time.Time assert itabs and ~120 KiB
+// of time in programs that never construct a time.Time value.
+//
+// reflect.TypeOf itself is not included: callers may pass real values.
+func isReflectTypeTokenFunc(name string) bool {
+	return strings.HasPrefix(name, "reflect.TypeFor$")
+}
+
+func typeForKeyEscaped(escaped map[string]bool, key string) bool {
+	if len(escaped) == 0 || key == "" {
+		return false
+	}
+	base := strings.TrimPrefix(key, "*")
+	return escaped[key] || escaped[base] || escaped["*"+base]
+}
+
 // rewriteReflectInterfaceKinds blanks Value.Interface kind-switch arms for
 // kinds that this program never otherwise boxes as any, then registers itabs
 // only for the arms that remain. Call after scanModule + closeLiveConcreteFields
