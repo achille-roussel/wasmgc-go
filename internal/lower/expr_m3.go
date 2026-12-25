@@ -1091,7 +1091,12 @@ func (fl *funcLower) compositeLit(e *ast.CompositeLit, want ir.Type) (ir.Expr, [
 					return nil, nil, err
 				}
 				stmts = append(stmts, st...)
-				args = append(args, ex)
+				cloned, cst, err := fl.cloneCompositeValue(ex, elemGo)
+				if err != nil {
+					return nil, nil, err
+				}
+				stmts = append(stmts, cst...)
+				args = append(args, cloned)
 			}
 			return &ir.Instr{Op: ir.OpLiteral, Type: irt, Args: args}, stmts, nil
 		}
@@ -1127,7 +1132,12 @@ func (fl *funcLower) compositeLit(e *ast.CompositeLit, want ir.Type) (ir.Expr, [
 				return nil, nil, err
 			}
 			stmts = append(stmts, st...)
-			args[idx] = ex
+			cloned, cst, err := fl.cloneCompositeValue(ex, elemGo)
+			if err != nil {
+				return nil, nil, err
+			}
+			stmts = append(stmts, cst...)
+			args[idx] = cloned
 		}
 		return &ir.Instr{Op: ir.OpLiteral, Type: irt, Args: args}, stmts, nil
 	case *types.Struct:
@@ -1203,7 +1213,12 @@ func (fl *funcLower) arrayLit(e *ast.CompositeLit, at *types.Array, irt ir.Type)
 			return nil, nil, err
 		}
 		stmts = append(stmts, st...)
-		args[idx] = ex
+		cloned, cst, err := fl.cloneCompositeValue(ex, at.Elem())
+		if err != nil {
+			return nil, nil, err
+		}
+		stmts = append(stmts, cst...)
+		args[idx] = cloned
 		next = idx + 1
 	}
 	return &ir.Instr{Op: ir.OpLiteral, Type: irt, Args: args}, stmts, nil
@@ -1233,7 +1248,15 @@ func (fl *funcLower) structLitField(val ast.Expr, fieldTy types.Type) (ir.Expr, 
 	}
 	// coerceExpr types untyped nil into iface/pointer/slice/map fields
 	// (errors.Is/As tables: {nil, nil, true}).
-	return fl.coerceExpr(val, fieldTy, ft)
+	ex, stmts, err := fl.coerceExpr(val, fieldTy, ft)
+	if err != nil {
+		return nil, nil, err
+	}
+	cloned, cst, err := fl.cloneCompositeValue(ex, fieldTy)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cloned, append(stmts, cst...), nil
 }
 
 func (fl *funcLower) structLit(e *ast.CompositeLit, st *types.Struct, irt ir.Type) (ir.Expr, []ir.Stmt, error) {

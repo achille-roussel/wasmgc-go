@@ -88,6 +88,30 @@ func main() {
 	runNode(t, b, "hello, world\n")
 }
 
+// Nested struct fields in a composite literal must copy. Assignment updates
+// the source in place; aliasing would rewrite every stored copy. The
+// self-host compiler hit this in emitGlobals / AddGlobal.
+func TestE2ENestedStructCompositeCopy(t *testing.T) {
+	b := lowerToWasm(t, `package main
+type Inner struct { N int }
+type Outer struct { Inner Inner }
+func add(gs []Outer, o Outer) []Outer { return append(gs, o) }
+func main() {
+	var gs []Outer
+	var in Inner
+	for i := 1; i <= 3; i++ {
+		in = Inner{N: i}
+		gs = add(gs, Outer{Inner: in})
+	}
+	in.N = 99
+	for i := 0; i < len(gs); i++ {
+		println(gs[i].Inner.N)
+	}
+}
+`)
+	runNode(t, b, "1\n2\n3\n")
+}
+
 func TestE2EFib(t *testing.T) {
 	b := lowerToWasm(t, `package main
 func fib(n int) int {

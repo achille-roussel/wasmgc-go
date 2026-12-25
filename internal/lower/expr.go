@@ -3810,7 +3810,12 @@ func (fl *funcLower) lowerArgsWithSig(e *ast.CallExpr, sig *types.Signature) ([]
 							if err != nil {
 								return nil, nil, err
 							}
-							elems = append(elems, ex)
+							cloned, cst, err := fl.cloneCompositeValue(ex, elemGo)
+							if err != nil {
+								return nil, nil, err
+							}
+							stmts = append(stmts, cst...)
+							elems = append(elems, cloned)
 						}
 						if len(elems) == 0 {
 							args = append(args, &ir.Instr{Op: ir.OpRefNull, Type: sliceIR})
@@ -3892,7 +3897,12 @@ func (fl *funcLower) lowerArgsWithSig(e *ast.CallExpr, sig *types.Signature) ([]
 					return nil, nil, err
 				}
 				stmts = append(stmts, st...)
-				elems = append(elems, ex)
+				cloned, cst, err := fl.cloneCompositeValue(ex, elemGo)
+				if err != nil {
+					return nil, nil, err
+				}
+				stmts = append(stmts, cst...)
+				elems = append(elems, cloned)
 			}
 			if len(elems) == 0 {
 				args = append(args, &ir.Instr{Op: ir.OpRefNull, Type: sliceIR})
