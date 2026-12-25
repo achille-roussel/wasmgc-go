@@ -1130,15 +1130,14 @@ func (fl *funcLower) prepareParallelDests(lhs []ast.Expr) ([]parallelDest, []ir.
 				out = append(out, mstmts...)
 				mT := fl.newTemp(mIR)
 				out = append(out, fl.assignTemp(mT, m))
-				emptyIface := types.NewInterfaceType(nil, nil)
-				key, kstmts, err := fl.convertToIface(lx.Index, fl.typeOf(lx.Index), emptyIface, typeIface)
+				keyT0, elemT := mapKeyElem(xt)
+				key, kstmts, err := fl.convertToIface(lx.Index, fl.typeOf(lx.Index), mapBoxType(keyT0), typeIface)
 				if err != nil {
 					return nil, nil, err
 				}
 				out = append(out, kstmts...)
 				keyT := fl.newTemp(typeIface)
 				out = append(out, fl.assignTemp(keyT, key))
-				keyT0, elemT := mapKeyElem(xt)
 				dp := parallelDest{kind: 3, lhs: e, mT: mT, keyT: keyT}
 				if keyT0 != nil {
 					dp.keyS = desc.TypeKey(keyT0)
@@ -1219,6 +1218,8 @@ func (fl *funcLower) commitParallelDest(p parallelDest, rhs ir.Expr) ([]ir.Stmt,
 					Op: ir.OpIfaceMake, Type: typeIface, Global: itab,
 					Str: "type:" + desc.TypeKey(elemT), Field: p.box, Args: []ir.Expr{rhs},
 				}
+			} else if elemT != nil {
+				val = fl.convertIfaceIR(rhs, elemT)
 			}
 		}
 		set := &ir.Instr{Op: ir.OpMapSet, Args: []ir.Expr{fl.useTemp(p.mT), fl.useTemp(p.keyT), val}}
@@ -1518,15 +1519,14 @@ func (fl *funcLower) opAssignAddrOnceGet(lhs ast.Expr, tok token.Token, want ir.
 			out = append(out, mstmts...)
 			mT := fl.newTemp(mIR)
 			out = append(out, fl.assignTemp(mT, m))
-			emptyIface := types.NewInterfaceType(nil, nil)
-			key, kstmts, err := fl.convertToIface(lhs.Index, fl.typeOf(lhs.Index), emptyIface, typeIface)
+			keyT0, elemT := mapKeyElem(xt)
+			key, kstmts, err := fl.convertToIface(lhs.Index, fl.typeOf(lhs.Index), mapBoxType(keyT0), typeIface)
 			if err != nil {
 				return nil, true, err
 			}
 			out = append(out, kstmts...)
 			keyT := fl.newTemp(typeIface)
 			out = append(out, fl.assignTemp(keyT, key))
-			keyT0, elemT := mapKeyElem(xt)
 			get := &ir.Instr{Op: ir.OpMapGet, Type: want, Args: []ir.Expr{fl.useTemp(mT), fl.useTemp(keyT)}}
 			if keyT0 != nil {
 				get.Str = desc.TypeKey(keyT0)
@@ -1551,11 +1551,13 @@ func (fl *funcLower) opAssignAddrOnceGet(lhs ast.Expr, tok token.Token, want ir.
 			var val ir.Expr = combined
 			if elemT != nil && !isIface(elemT) {
 				box := boxKind(elemT)
-				itab := desc.ItabGlobal(emptyIface, elemT)
+				itab := desc.ItabGlobal(emptyIfaceType(), elemT)
 				val = &ir.Instr{
 					Op: ir.OpIfaceMake, Type: typeIface, Global: itab,
 					Str: "type:" + desc.TypeKey(elemT), Field: box, Args: []ir.Expr{combined},
 				}
+			} else if elemT != nil {
+				val = fl.convertIfaceIR(combined, elemT)
 			}
 			set := &ir.Instr{Op: ir.OpMapSet, Args: []ir.Expr{fl.useTemp(mT), fl.useTemp(keyT), val}}
 			if keyT0 != nil {
