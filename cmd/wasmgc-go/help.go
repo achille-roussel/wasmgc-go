@@ -115,6 +115,7 @@ Flags:
   -goroot path         override the materialized GOROOT cache
   -skip-stdlib         do not materialize GOROOT (packages with no std imports)
   -pure                pure-Go package loader (no go list; auto on GOOS=js)
+  -moduleroot path     wasmgc-go module root for std/src runtime rewrites
 
 Examples:
   wasmgc-go build .
