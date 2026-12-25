@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/achille-roussel/wasmgc-go/internal/jsglue"
 	"github.com/achille-roussel/wasmgc-go/internal/pipeline"
 	"github.com/achille-roussel/wasmgc-go/internal/wasm"
 )
@@ -115,14 +116,14 @@ func writeRunner(jsPath, wasmPath, target string) error {
 		return err
 	}
 	if target == "browser" {
-		// Page-loadable module. Copy the shared glue next to the wasm so the
-		// browser does not resolve a Node path or a node: import.
-		glueBytes, err := os.ReadFile(absGlue)
+		// Page-loadable module. Emit the minified browser glue (no Node fs/CLI)
+		// as wasmgc.js next to the wasm so pages keep importing "./wasmgc.js".
+		minified, err := jsglue.BrowserMinified()
 		if err != nil {
 			return err
 		}
 		glueOut := filepath.Join(filepath.Dir(jsPath), "wasmgc.js")
-		if err := os.WriteFile(glueOut, glueBytes, 0o644); err != nil {
+		if err := os.WriteFile(glueOut, []byte(minified), 0o644); err != nil {
 			return err
 		}
 		wasmName := filepath.Base(absWasm)

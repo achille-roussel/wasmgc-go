@@ -19,11 +19,22 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/achille-roussel/wasmgc-go/internal/jsglue"
 )
 
+func browserGlueBytes() ([]byte, error) {
+	s, err := jsglue.BrowserMinified()
+	if err != nil {
+		return nil, err
+	}
+	return []byte(s), nil
+}
+
 // TestBrowserE2E runs compiled programs in headless Chrome with JSPI.
-// The glue is the same lib/wasmgc.js used by Node. Set WASMGC_BROWSER=1 to
-// require Chrome; otherwise the test runs when google-chrome is on PATH.
+// The glue is the minified browser runtime (lib/wasmgc-browser.js via
+// jsglue.BrowserMinified). Set WASMGC_BROWSER=1 to require Chrome; otherwise
+// the test runs when google-chrome is on PATH.
 func TestBrowserE2E(t *testing.T) {
 	chrome := chromePath()
 	if chrome == "" {
@@ -207,7 +218,7 @@ func runBrowserAppInteractive(t *testing.T, chrome, exe, goroot string) browserA
 		t.Fatal(err)
 	}
 	t.Logf("examples/browser-app.wasm size = %d (names off)", len(wasm))
-	glue, err := os.ReadFile(filepath.Join(root, "lib", "wasmgc.js"))
+	glue, err := browserGlueBytes()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +402,7 @@ func runBrowserProgram(t *testing.T, chrome, exe, goroot, name, tz string, args 
 	if err != nil {
 		t.Fatal(err)
 	}
-	glue, err := os.ReadFile(filepath.Join("..", "..", "lib", "wasmgc.js"))
+	glue, err := browserGlueBytes()
 	if err != nil {
 		t.Fatal(err)
 	}

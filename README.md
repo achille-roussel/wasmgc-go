@@ -65,7 +65,7 @@ wasmgc-go build -opt=z -o hello.opt.wasm .   # optional Binaryen post-pass
 ./hello.wasm.js
 cd -
 
-# Build for the browser (writes app.wasm, app.wasm.js, and wasmgc.js)
+# Build for the browser (writes app.wasm, app.wasm.js, and minified wasmgc.js)
 cd examples/browser-app
 wasmgc-go build -target=browser -o app.wasm .
 cd -
@@ -178,7 +178,8 @@ go test ./testdata/gotest/ -count=1 -short
 cmd/wasmgc-go/     driver (build, run, test, dump-ir, std, version)
 internal/          load, check, IR, lower, codegen, wasm, pipeline, …
 std/               rewritten packages, overlays, manifest
-lib/wasmgc.js      host glue (Node and browser)
+lib/wasmgc-browser.js  browser host glue (minified on -target=browser)
+lib/wasmgc.js          Node/CLI host glue (imports wasmgc-browser.js)
 examples/          node-cli and browser-app
 docs/design/       design docs
 docs/wasm3-study/  historical wasm3 study (unchanged)

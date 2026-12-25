@@ -111,7 +111,7 @@ Nothing here depends on a calendar. The order is the dependency order.
 | Stream | Directory | Starts after | Publishes |
 |---|---|---|---|
 | A Wasm encoder | `internal/wasm` | nothing | module bytes, the LEB test |
-| B JS glue | `lib/wasmgc.js` | nothing | the import names in `07` |
+| B JS glue | `lib/wasmgc-browser.js` + `lib/wasmgc.js` | nothing | the import names in `07` |
 | C IR | `internal/ir` | nothing | the text grammar and the verifier |
 | D Lowerer | `internal/lower`, `internal/mono`, `internal/escape` | C | IR text for each milestone's language subset |
 | A' Codegen | `internal/codegen` | A and C | WAT for that IR |

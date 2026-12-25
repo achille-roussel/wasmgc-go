@@ -100,7 +100,7 @@ Flags:
   -o path              output Wasm path (default: <package-base>.wasm)
   -target node|browser host target (default: node)
                          node:    executable Node runner next to the Wasm
-                         browser: page-loadable module + copied wasmgc.js
+                         browser: page-loadable module + minified browser wasmgc.js
   -tags list           comma-separated build tags
   -names               emit the Wasm name section (off by default for build)
   -size                print Wasm section sizes to stderr

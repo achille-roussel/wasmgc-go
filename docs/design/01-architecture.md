@@ -134,7 +134,7 @@ The module path is `github.com/achille-roussel/wasmgc-go`.
 | `internal/codegen` | IR to a Wasm module value | LEB128 details beyond what `internal/wasm` exports |
 | `internal/wasm` | binary encoding, validation-by-construction of sections; later, merge of hand-written WAT ([`12`](12-wasm-assembly.md)) | Go types |
 | `std/src/runtime` and the other rewrites | the Go runtime the generated code calls | the compiler |
-| `lib/wasmgc.js` | imports the module expects | anything about IR |
+| `lib/wasmgc-browser.js` / `lib/wasmgc.js` | imports the module expects (browser vs Node/CLI) | anything about IR |
 
 `internal/ir` imports nothing from `internal/lower` or `internal/codegen`. `internal/wasm` imports nothing from `internal/ir`. That split is what lets the encoder and the runtime be built before the lowerer exists (`09-bootstrap-plan.md`).
 
@@ -152,7 +152,7 @@ High IR (before `RuntimeOps`) remains available to unit tests via `lower.Compile
 
 ## Host output
 
-`build -target node` writes `prog.wasm` and `prog.wasm.js`. The JS file is based on `lib/wasmgc.js`, which installs the imports `WebAssembly.Module.imports` reports, always wraps suspending imports in `WebAssembly.Suspending`, and always calls exports under `WebAssembly.promising` (JSPI required, decision 13). Compiled modules always import `runtime.park` / `ready` / `spawn`.
+`build -target node` writes `prog.wasm` and `prog.wasm.js` (a thin runner around `lib/wasmgc.js`). `build -target browser` also emits a minified copy of `lib/wasmgc-browser.js` as `wasmgc.js`. The glue installs the imports `WebAssembly.Module.imports` reports, always wraps suspending imports in `WebAssembly.Suspending`, and always calls exports under `WebAssembly.promising` (JSPI required, decision 13). Compiled modules always import `runtime.park` / `ready` / `spawn`.
 
 After `lower.PackageHigh`, the pipeline runs `internal/rtlink.EnsurePrint` (stream F) to link `std/src/runtime` print symbols, then `lower.RuntimeOps`. `Options.SynthPrintRuntime` defaults off; codegen still fills a body-less `runtime.printstring` and can synthesize missing print funcs when tests set the flag.
 

@@ -24,8 +24,9 @@ python3 -m http.server 8080
 # open http://127.0.0.1:8080/
 ```
 
-`-target=browser` writes `app.wasm`, `app.wasm.js`, and a copy of `wasmgc.js`
-next to them. [`index.html`](index.html) loads `./wasmgc.js` and `./app.wasm`.
+`-target=browser` writes `app.wasm`, `app.wasm.js`, and a minified browser
+`wasmgc.js` (no Node fs/CLI) next to them. [`index.html`](index.html) loads
+`./wasmgc.js` and `./app.wasm`.
 
 Serve over HTTP(S); `file://` will not load ES modules correctly.
 

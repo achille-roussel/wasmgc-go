@@ -156,7 +156,8 @@ internal/escape/        escape analysis
 internal/codegen/       IR to Wasm
 internal/wasm/          Wasm binary writer
 std/                    rewritten packages, overlays, manifest
-lib/wasmgc.js           host glue
+lib/wasmgc-browser.js   browser host glue
+lib/wasmgc.js           Node/CLI host glue
 prototypes/             engine spikes (including `simd/`, `wasm-asm/`)
 docs/design/            this set (including 11-simd.md, 12-wasm-assembly.md)
 docs/wasm3-study/       the wasm3 study, verbatim
