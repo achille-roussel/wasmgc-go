@@ -391,14 +391,10 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 		seq.Stmts[i] = s
 	}
 
-	// Forward: single-assignment hashable iface locals + exclusive non-escaping
-	// fresh makemap / composite locals (see analyzeExclusiveFresh).
-	hashable := map[string]bool{}
-	itabOf := map[string]bool{} // locals holding a hashable itab ref
-	assignedOnce := map[string]bool{}
-	for _, s := range seq.Stmts {
-		noteHashableAssign(s, hashable, itabOf, assignedOnce)
-	}
+	// Forward: single-assignment hashable iface locals (whole init including
+	// nested if/for/switch/try) + exclusive non-escaping fresh makemap /
+	// composite locals (see analyzeExclusiveFresh).
+	hashable, _ := collectHashableLocals(seq)
 	freshMaps, freshComposites := analyzeExclusiveFresh(seq, read)
 
 	live := map[string]bool{}
@@ -955,40 +951,110 @@ func analyzeExclusiveFresh(seq *Seq, read map[string]bool) (freshMaps, freshComp
 	return freshMaps, freshComposites
 }
 
-// noteHashableAssign updates hashable/itabOf for one statement. Only
-// single-assignment locals keep the proof — a reassignment clears it so a
-// later unhashable key cannot ride a stale hashable bit.
-func noteHashableAssign(s Stmt, hashable, itabOf, assignedOnce map[string]bool) {
-	a, ok := s.(*Assign)
-	if !ok || len(a.Lhs) != 1 {
-		return
+// collectHashableLocals walks an entire init body (including nested If / Loop /
+// Block / Switch / Try / Dispatch) and returns locals that are assigned exactly
+// once to a statically hashable iface/itab. A reassignment anywhere — even
+// inside `if flag { k = []int{1} }` — disqualifies the name so mapAssign DCE
+// cannot drop a would-be "hash of unhashable type" panic.
+func collectHashableLocals(seq *Seq) (hashable, itabOf map[string]bool) {
+	hashable = map[string]bool{}
+	itabOf = map[string]bool{}
+	if seq == nil {
+		return hashable, itabOf
 	}
-	name := destKey(a.Lhs[0])
-	if name == "" {
-		return
+	type info struct {
+		assigns int
+		rhs     Expr // RHS of the sole assignment, if assigns==1
 	}
-	if assignedOnce[name] {
-		delete(hashable, name)
-		delete(itabOf, name)
-		return
-	}
-	assignedOnce[name] = true
-	if n, ok := a.Rhs.(*Name); ok {
-		src := nameKey(n)
-		if src != "" && itabOf[src] {
-			itabOf[name] = true
+	infos := map[string]*info{}
+	noteAssign := func(name string, rhs Expr) {
+		if name == "" {
+			return
 		}
-		if src != "" && hashable[src] {
-			hashable[name] = true
+		inf := infos[name]
+		if inf == nil {
+			inf = &info{}
+			infos[name] = inf
 		}
-		return
+		inf.assigns++
+		if inf.assigns == 1 {
+			inf.rhs = rhs
+		} else {
+			inf.rhs = nil
+		}
 	}
-	if exprHashableItab(a.Rhs, itabOf) {
-		itabOf[name] = true
+	var walkStmt func(Stmt)
+	var walkRegion func(Region)
+	walkStmt = func(s Stmt) {
+		switch s := s.(type) {
+		case *Assign:
+			if len(s.Lhs) == 1 {
+				noteAssign(destKey(s.Lhs[0]), s.Rhs)
+			} else {
+				for _, d := range s.Lhs {
+					// Multi-assign counts as a write; disqualify exclusivity.
+					noteAssign(destKey(d), nil)
+				}
+			}
+		case *Seq:
+			walkRegion(s)
+		case *Block:
+			walkRegion(s.Body)
+		case *Loop:
+			walkRegion(s.Body)
+		case *If:
+			walkRegion(s.Then)
+			walkRegion(s.Else)
+		case *Switch:
+			for _, c := range s.Cases {
+				walkRegion(c.Body)
+			}
+			walkRegion(s.Default)
+		case *Try:
+			walkRegion(s.Body)
+			walkRegion(s.Handler)
+		case *Dispatch:
+			for _, arm := range s.Arms {
+				walkRegion(arm)
+			}
+		case Region:
+			walkRegion(s)
+		}
 	}
-	if exprHashableKey(a.Rhs, hashable) || ifaceNewWithHashableItab(a.Rhs, itabOf) {
-		hashable[name] = true
+	walkRegion = func(r Region) {
+		if r == nil {
+			return
+		}
+		if seq, ok := r.(*Seq); ok {
+			for _, s := range seq.Stmts {
+				walkStmt(s)
+			}
+			return
+		}
+		walkStmt(r)
 	}
+	walkRegion(seq)
+
+	// Fixpoint: only sole assignments may gain hashable/itab proofs; copies of
+	// already-proven locals and iface/itab constructions propagate.
+	changed := true
+	for changed {
+		changed = false
+		for name, inf := range infos {
+			if inf.assigns != 1 || inf.rhs == nil {
+				continue
+			}
+			if !itabOf[name] && exprHashableItab(inf.rhs, itabOf) {
+				itabOf[name] = true
+				changed = true
+			}
+			if !hashable[name] && (exprHashableKey(inf.rhs, hashable) || ifaceNewWithHashableItab(inf.rhs, itabOf)) {
+				hashable[name] = true
+				changed = true
+			}
+		}
+	}
+	return hashable, itabOf
 }
 
 func ifaceNewWithHashableItab(e Expr, itabOf map[string]bool) bool {

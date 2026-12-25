@@ -642,6 +642,88 @@ func pkg.bump() i32 {
 	}
 }
 
+func TestScrubDeadGlobalStores_nestedReassignNotHashable(t *testing.T) {
+	// var k any = "ok"; if flag { k = []int{1} }; dead[k] = 2
+	// Reassignment inside If must clear hashable so mapAssign (and its panic)
+	// is preserved — top-level-only assignment scan missed this.
+	hmap := &Ref{Null: true, Named: "$go.hmap"}
+	iface := &Ref{Null: true, Named: "$go.iface"}
+	itabT := &Ref{Named: "$go.itab"}
+	mlit := &Var{Name: "mlit", Typ: hmap}
+	k := &Var{Name: "k", Typ: iface}
+	v := &Var{Name: "v", Typ: iface}
+	flag := &Var{Name: "flag", Typ: TypeI32}
+	mod := &Module{
+		Types: []*TypeDef{
+			{Name: "$go.hmap", Kind: TypeStruct},
+			{Name: "$go.iface", Kind: TypeStruct},
+			{Name: "$go.itab", Kind: TypeStruct},
+		},
+		Globals: []*Global{
+			{Name: "dead.m", Mut: true, Typ: hmap},
+			{Name: "live.flag", Mut: true, Typ: TypeI32},
+			{Name: "$go.itab.any.@.string", Typ: itabT},
+			{Name: "$go.itab.any.@.[]int", Typ: itabT},
+		},
+		Funcs: []*Func{
+			{Name: "main.run", Export: "run", Body: &Seq{Stmts: []Stmt{
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "pkg.init.0"}},
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "main.main"}},
+				&Return{},
+			}}},
+			{Name: "main.main", Body: &Seq{Stmts: []Stmt{
+				&Assign{Lhs: []Dest{{Name: "x"}}, Rhs: &Instr{Op: OpGlobalGet, Global: "live.flag"}},
+				&Return{},
+			}}},
+			{Name: "pkg.init.0", Locals: []*Var{mlit, k, v, flag}, Body: &Seq{Stmts: []Stmt{
+				&VarDef{Var: mlit}, &VarDef{Var: k}, &VarDef{Var: v}, &VarDef{Var: flag},
+				&Assign{Lhs: []Dest{{Var: flag, Name: "flag"}}, Rhs: &Const{Op: OpI32Const, I64: 1}},
+				&Assign{Lhs: []Dest{{Var: mlit, Name: "mlit"}}, Rhs: &Instr{
+					Op: OpCall, Func: "runtime.makemap", Args: []Expr{&Const{Op: OpI32Const, I64: 1}},
+				}},
+				&Assign{Lhs: []Dest{{Var: k, Name: "k"}}, Rhs: &Instr{
+					Op: OpStructNew, Type: &Ref{Named: "$go.iface"}, Args: []Expr{
+						&Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.string"},
+						&Instr{Op: OpRefNull, Type: &Ref{Null: true, Heap: HeapAny}},
+					},
+				}},
+				&If{
+					Cond: &Name{Raw: "flag", Var: flag},
+					Then: &Seq{Stmts: []Stmt{
+						&Assign{Lhs: []Dest{{Var: k, Name: "k"}}, Rhs: &Instr{
+							Op: OpStructNew, Type: &Ref{Named: "$go.iface"}, Args: []Expr{
+								&Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.[]int"},
+								&Instr{Op: OpRefNull, Type: &Ref{Null: true, Heap: HeapAny}},
+							},
+						}},
+					}},
+				},
+				&Assign{Lhs: []Dest{{Var: v, Name: "v"}}, Rhs: &Instr{
+					Op: OpStructNew, Type: &Ref{Named: "$go.iface"}, Args: []Expr{
+						&Instr{Op: OpGlobalGet, Global: "$go.itab.any.@.string"},
+						&Instr{Op: OpRefNull, Type: &Ref{Null: true, Heap: HeapAny}},
+					},
+				}},
+				&ExprStmt{X: &Instr{Op: OpCall, Func: "runtime.mapAssign", Args: []Expr{
+					&Name{Raw: "mlit", Var: mlit},
+					&Name{Raw: "k", Var: k},
+					&Name{Raw: "v", Var: v},
+				}}},
+				&ExprStmt{X: &Instr{Op: OpGlobalSet, Global: "dead.m", Args: []Expr{&Name{Raw: "mlit", Var: mlit}}}},
+				&ExprStmt{X: &Instr{Op: OpGlobalSet, Global: "live.flag", Args: []Expr{&Const{Op: OpI32Const, I64: 1}}}},
+				&Return{},
+			}}},
+			{Name: "runtime.makemap", Body: &Seq{Stmts: []Stmt{&Return{}}}},
+			{Name: "runtime.mapAssign", Body: &Seq{Stmts: []Stmt{&Return{}}}},
+		},
+	}
+	PruneDeadInits(mod)
+	text := Format(mod)
+	if !strings.Contains(text, "call runtime.mapAssign") {
+		t.Fatalf("mapAssign after nested if-reassignment of key must be kept:\n%s", text)
+	}
+}
+
 func TestScrubDeadGlobalStores_reassignedLocalNotHashable(t *testing.T) {
 	// A local first proven hashable then reassigned must not keep the bit
 	// (would drop a panicking unhashable mapAssign).
