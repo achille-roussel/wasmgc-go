@@ -119,7 +119,18 @@ func (fe *funcEmitter) emit() error {
 		pending[i].uses = uses[pending[i].name]
 	}
 
+	paramNames := make([]string, len(fe.fn.Params))
+	for i, p := range fe.fn.Params {
+		paramNames[i] = p.Name
+	}
+	var alias map[string]string
+	pending, alias = coalescePendingLocals(fe.fn.Body, pending, paramNames)
 	fe.assignGroupedLocals(pending)
+	for name, rep := range alias {
+		if name != rep {
+			fe.localOf[name] = fe.localOf[rep]
+		}
+	}
 	fe.configureTeeFuse()
 
 	if fe.fn.Body != nil {
