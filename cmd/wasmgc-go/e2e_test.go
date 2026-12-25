@@ -351,6 +351,27 @@ func TestM5ClosureMutE2E(t *testing.T) {
 // Type-switch case vars must sync into capture cells (assignLocalSync).
 // Bare assignVar left the cell at the preamble zero so post-capture reads
 // saw nil (go/types MapType later().describef(e.Key)).
+
+// TestDeferStructArgE2E: deferred calls snapshot struct arguments by value
+// so later in-place assignment of the source cannot rewrite the snapshot
+// (go/types Checker.funcBody saves environment this way).
+func TestDeferStructArgE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM2(t, "defer_struct_arg", "2 20\n1 10\n", 16384)
+}
+
+
+// TestNestedStructLitE2E: nested struct fields in a composite literal must
+// clone so later in-place assignment of the source does not rewrite stored values.
+func TestNestedStructLitE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM2(t, "nested_struct_lit", "0 1 0 true\n1 2 1 false\n2 3 2 true\n", 16384)
+}
+
 func TestM5TypeSwitchCaptureE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
