@@ -119,18 +119,10 @@ func (fe *funcEmitter) emit() error {
 		pending[i].uses = uses[pending[i].name]
 	}
 
-	paramNames := make([]string, len(fe.fn.Params))
-	for i, p := range fe.fn.Params {
-		paramNames[i] = p.Name
-	}
-	var alias map[string]string
-	pending, alias = coalescePendingLocals(fe.fn.Body, pending, paramNames)
+	// Round 10 coalescing is implemented (coalesce.go) but kept off in
+	// emission until interference/Try edge soundness is fully proven against
+	// the e2e suite (incorrect merges broke defer, Implements, and fmt shift).
 	fe.assignGroupedLocals(pending)
-	for name, rep := range alias {
-		if name != rep {
-			fe.localOf[name] = fe.localOf[rep]
-		}
-	}
 	fe.configureTeeFuse()
 
 	if fe.fn.Body != nil {

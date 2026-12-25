@@ -1968,7 +1968,7 @@ func TestM7SizeBudgets(t *testing.T) {
 		want int
 	}{
 		{"empty_main", 371}, // +panicObj.depth / g.deferDepth fields
-		{"println", 1779},   // Round 7: initStrLits + tee/LEB; still under old 2KiB budget
+		{"println", 1570},   // Round 10: freq globals + slice outline; under old 2KiB budget
 	} {
 		dir := t.TempDir()
 		srcDir := filepath.Join("testdata", tc.name)
