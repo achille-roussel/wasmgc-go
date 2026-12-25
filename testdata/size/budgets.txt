@@ -55,10 +55,14 @@
 # Compact Type/Element encoding: declarative elem flags=3 + code-only
 # ref.func declare set (Element 8430→224); func-type intern + unary Singleton
 # rec. json ~917→907 KiB (-opt=none); -opt=z ≈619 KiB (~32%).
+# Round 11: ReflectReachable / ValueReflectReachable any-flow type pruning.
+# Gate desc helpers + json Kind folds on types observable via any/reflect
+# (not every Instantiated value). json ~907→726 KiB; browser ~1099→878 KiB;
+# node ~1492→1398 KiB; float ~167→161 KiB; fmt hello/map/quote down ~1–2 KiB.
 empty_main	512
 println	2000
-m8_fmt_hello	59500
-m8_fmt_map	90500
-m8_fmt_float	169000
-m8_fmt_quote	82500
-json_roundtrip	920000
+m8_fmt_hello	58000
+m8_fmt_map	89000
+m8_fmt_float	167000
+m8_fmt_quote	81000
+json_roundtrip	760000

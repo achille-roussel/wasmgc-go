@@ -352,6 +352,14 @@ func collectTypeForKeysHeld(e Expr, local, globals typeForKeySet, out map[string
 		}
 		if (e.Op == OpRefCast || e.Op == OpRefAsNonNull) && len(e.Args) == 1 {
 			collectTypeForKeysHeld(e.Args[0], local, globals, out)
+			return
+		}
+		// StructField{Type: TypeFor[T]()} / slice literals feeding StructOf.
+		switch e.Op {
+		case OpStructNew, OpStructNewDefault, OpArrayNewFixed, OpArrayNew, OpArrayNewData:
+			for _, a := range e.Args {
+				collectTypeForKeysHeld(a, local, globals, out)
+			}
 		}
 	}
 }
@@ -379,4 +387,78 @@ func markEscapedTypeForKeys(inst map[string]bool, escaped map[string]bool) {
 	for key := range escaped {
 		instantiateTypeForKey(inst, key, "")
 	}
+}
+
+// TypeForValueConstructedKeys returns TypeFor[T] keys passed to APIs that
+// allocate or reify a reflected value (New, MakeSlice, MapOf, StructOf, …).
+// Distinct from TypeForEscapedKeys: arshaler table lookups "escape" a token
+// without constructing a value of that type.
+//
+// StructOf([]StructField{{Type: TypeFor[T]()}}) nests TypeFor inside the
+// field slice — typeForKeysHeld on the top-level arg misses it — so we also
+// deep-walk the call expression for TypeFor$ sites, and promote TypeFor keys
+// held in locals that feed a construct call.
+func TypeForValueConstructedKeys(m *Module, liveFn map[string]bool, scanAll bool) map[string]bool {
+	out := map[string]bool{}
+	if m == nil {
+		return out
+	}
+	globals := typeForGlobalHolders(m)
+	for _, f := range m.Funcs {
+		if f == nil || f.Body == nil {
+			continue
+		}
+		if strings.HasPrefix(f.Name, "reflect.TypeFor$") {
+			continue
+		}
+		if !scanAll && liveFn != nil && !liveFn[f.Name] {
+			continue
+		}
+		local := typeForLocalHolders(f.Body, globals)
+		walkRegionVals(f.Body, func(e Expr) {
+			in, ok := e.(*Instr)
+			if !ok || in.Op != OpCall || !isReflectValueConstructCall(in.Func) {
+				return
+			}
+			for _, a := range in.Args {
+				markEscapedTypeForHeld(out, typeForKeysHeld(a, local, globals))
+			}
+			// Deep-walk: StructOf/ArrayOf nest TypeFor inside composite args.
+			walkExprVals(in, func(e2 Expr) {
+				if key := typeForCallKey(e2); key != "" {
+					out[key] = true
+					out[strings.TrimPrefix(key, "*")] = true
+				}
+			})
+		})
+	}
+	return out
+}
+
+func isReflectValueConstructCall(name string) bool {
+	switch name {
+	case "reflect.New", "runtime.ReflectNew",
+		"reflect.Zero",
+		"reflect.MakeSlice", "runtime.ReflectMakeSlice",
+		"reflect.MakeMap", "runtime.ReflectMakeMap",
+		"reflect.MakeChan", "runtime.ReflectMakeChan",
+		"reflect.SliceOf", "runtime.ReflectSliceOf",
+		"reflect.ArrayOf", "runtime.ReflectArrayOf",
+		"reflect.MapOf", "runtime.ReflectMapOf", "runtime.ReflectMapOfEmpty",
+		"reflect.ChanOf", "reflect.StructOf", "reflect.FuncOf",
+		"reflect.PointerTo", "runtime.ReflectPointerTo":
+		return true
+	}
+	if strings.HasPrefix(name, "reflect.") {
+		for _, s := range []string{
+			".New", ".MakeSlice", ".MakeMap", ".MakeChan",
+			".SliceOf", ".ArrayOf", ".MapOf", ".ChanOf", ".StructOf", ".FuncOf",
+			".PointerTo",
+		} {
+			if strings.HasSuffix(name, s) {
+				return true
+			}
+		}
+	}
+	return false
 }
