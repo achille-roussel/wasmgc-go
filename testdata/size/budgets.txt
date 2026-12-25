@@ -61,10 +61,11 @@
 # node ~1492→1414 KiB; float ~167→163 KiB.
 # Soundness follow-up: json marshal closures seed ReflectReachable so
 # reflect.New / Field stay live for v1 nil-marshaler wrappers.
+# Nested composite copies: m8_fmt_map +4 B (two $go.vclone calls).
 empty_main	369
 println	1544
 m8_fmt_hello	57764
-m8_fmt_map	88694
+m8_fmt_map	88698
 m8_fmt_float	166500
 m8_fmt_quote	80738
 json_roundtrip	768913
