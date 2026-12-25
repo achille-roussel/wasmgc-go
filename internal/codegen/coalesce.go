@@ -172,9 +172,6 @@ func (a *localAnalyzer) walkExpr(e ir.Expr, fn func(string)) {
 }
 
 func (a *localAnalyzer) copyLive(src map[string]bool) map[string]bool {
-	if len(src) == 0 {
-		return nil
-	}
 	dst := make(map[string]bool, len(src))
 	for k, v := range src {
 		if v {
@@ -185,15 +182,11 @@ func (a *localAnalyzer) copyLive(src map[string]bool) map[string]bool {
 }
 
 func (a *localAnalyzer) unionLive(aSet, bSet map[string]bool) map[string]bool {
-	if len(aSet) == 0 {
-		return a.copyLive(bSet)
-	}
-	if len(bSet) == 0 {
-		return a.copyLive(aSet)
-	}
 	out := a.copyLive(aSet)
 	for k := range bSet {
-		out[k] = true
+		if bSet[k] {
+			out[k] = true
+		}
 	}
 	return out
 }
@@ -351,7 +344,7 @@ func (a *localAnalyzer) liveInLoop(r *ir.Loop, liveOut map[string]bool) map[stri
 
 func (a *localAnalyzer) liveInDispatch(r *ir.Dispatch, liveOut map[string]bool) map[string]bool {
 	bodyOut := a.copyLive(liveOut)
-	var in map[string]bool
+	in := a.copyLive(liveOut)
 	for i := 0; i < 16; i++ {
 		in = a.liveInDispatchArms(r, bodyOut)
 		if r.State != nil && a.tracked[r.State.Name] {
