@@ -1646,6 +1646,15 @@ func TestGoTypesBasicE2E(t *testing.T) {
 	runM8(t, "go_types_basic", "ok\n", 0)
 }
 
+// TestGoTypesCheckE2E: Config.Check must survive Checker.objDecl (map[Object]
+// range + unexported order(); keys previously kept any itabs and illegal-cast).
+func TestGoTypesCheckE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "go_types_check", "ok\n", 0)
+}
+
 // TestSha256SumE2E: crypto/sha256.Sum256 must not trap on fips140.getIndicator
 // (wasmgc overlays indicator.go; upstream go:linkname is not wired).
 func TestSha256SumE2E(t *testing.T) {
