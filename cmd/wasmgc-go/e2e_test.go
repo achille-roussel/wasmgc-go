@@ -362,7 +362,6 @@ func TestDeferStructArgE2E(t *testing.T) {
 	runM2(t, "defer_struct_arg", "2 20\n1 10\n", 16384)
 }
 
-
 // TestNestedStructLitE2E: nested struct fields in a composite literal must
 // clone so later in-place assignment of the source does not rewrite stored values.
 func TestNestedStructLitE2E(t *testing.T) {
@@ -377,6 +376,67 @@ func TestM5TypeSwitchCaptureE2E(t *testing.T) {
 		t.Fatal("expected real lowerer")
 	}
 	runM2(t, "typeswitch_capture", "ok\n", 8192)
+}
+
+// TestLoopAddrE2E: &x of a loop-body or range local is distinct each trip.
+func TestLoopAddrE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "loop_addr", "1 2 3\n1 2 3\n0 1 2\n1 2 false\n", 32768)
+}
+
+// TestLoopStructAddrE2E: address-taken struct copies in a loop must be distinct
+// (go/types.replaceRecvType newsig := *sig; &newsig).
+func TestLoopStructAddrE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "loop_struct_addr", "multi 1 99 2 88 same false\nloop0 1 10 same01 false\nloop1 2 20\nloop2 3 30\n", 32768)
+}
+
+// TestSplitSeqLenE2E: range-over-func `for len(s) > 0` must unwrap capture cells.
+func TestSplitSeqLenE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM8(t, "splitseq_len", "3\n3\n", 256*1024)
+}
+
+// TestClosAppendE2E: `for len(q) > 0` must see appends performed by a closure.
+func TestClosAppendE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "clos_append", "2 true\n", 16384)
+}
+
+// TestClosParamE2E: a Go param or capture named "clos" must not collide with
+// the implicit closure receiver (stage1 defer lowering trapped on this).
+func TestClosParamE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "clos_param", "10\n10\n4\n", 16384)
+}
+
+// TestAddrSliceE2E: append to a slice whose address is taken later in the
+// function must still be visible. Lazy cells missed the store when &s was
+// lowered after the append (stage1 deferClosure dropped builtin defer args).
+func TestAddrSliceE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "addr_slice", "1 1\n", 16384)
+}
+
+// TestValueRecvAddrE2E: a value receiver that is cloned and then addressed
+// must not mutate the caller's object (base64 StdEncoding vs RawStdEncoding).
+func TestValueRecvAddrE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "value_recv_addr", "1 -1\n", 16384)
 }
 
 func TestM5StrConcatE2E(t *testing.T) {
