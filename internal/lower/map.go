@@ -2,6 +2,7 @@ package lower
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 
 	"github.com/achille-roussel/wasmgc-go/internal/desc"
@@ -567,11 +568,13 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 	}
 	fl.markForBodyIterVars(s.Body)
 	fl.clearNonNullProofs()
-	renew, rerr := fl.renewLoopAddrCells(keyObj, valObj)
-	if rerr != nil {
-		return nil, rerr
+	if s.Tok == token.DEFINE {
+		renew, rerr := fl.renewLoopAddrCells(keyObj, valObj)
+		if rerr != nil {
+			return nil, rerr
+		}
+		bodySeq.Stmts = append(bodySeq.Stmts, renew...)
 	}
-	bodySeq.Stmts = append(bodySeq.Stmts, renew...)
 	inner, err := fl.stmtLoopBody(s.Body)
 	fl.clearNonNullProofs()
 	if err != nil {

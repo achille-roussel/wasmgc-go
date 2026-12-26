@@ -595,11 +595,13 @@ func (fl *funcLower) emitRangeYieldBody(name string, s *ast.RangeStmt, yieldSig 
 			rangeObjs = append(rangeObjs, obj)
 		}
 	}
-	renew, rerr := child.renewLoopAddrCells(rangeObjs...)
-	if rerr != nil {
-		return rerr
+	if s.Tok == token.DEFINE {
+		renew, rerr := child.renewLoopAddrCells(rangeObjs...)
+		if rerr != nil {
+			return rerr
+		}
+		entry = append(entry, renew...)
 	}
-	entry = append(entry, renew...)
 	entry = append(entry, assignPreamble...)
 	inner, err := child.stmtLoopBody(s.Body)
 	if err != nil {

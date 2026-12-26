@@ -238,6 +238,96 @@ func main() {
 	runNode(t, b, "1 2 3\n0 1 2\n")
 }
 
+// Assign-form range reuses the same binding, so stored &v pointers alias
+// (escape.go range_escapes2). DEFINE-form range still gets a fresh cell.
+func TestE2ERangeAssignAddrAlias(t *testing.T) {
+	b := lowerToWasm(t, `package main
+func main() {
+	var a [2]int
+	a[0] = 101
+	a[1] = 102
+	var p [2]*int
+	var k, v int
+	for k, v = range a {
+		p[k] = &v
+	}
+	same := 0
+	if p[0] == p[1] {
+		same = 1
+	}
+	println(*p[0], *p[1], same)
+	var q [2]*int
+	for i, x := range a {
+		q[i] = &x
+	}
+	diff := 0
+	if q[0] != q[1] {
+		diff = 1
+	}
+	println(*q[0], *q[1], diff)
+}
+`)
+	runNode(t, b, "102 102 1\n101 102 1\n")
+}
+
+// A captured slice assigned before range-over-func must keep later writes.
+// issue69507 shrinks `all = all[:k]` then continues, and only later ranges
+// Keys(bestM) which captures all.
+func TestE2ERangeFuncCapturedSliceShrink(t *testing.T) {
+	b := lowerToWasm(t, `package main
+func seq(yield func(int) bool) {
+	yield(1)
+}
+func main() {
+	all := []int{2, 1}
+	steps := 0
+	for len(all) > 0 {
+		cur := all[0]
+		next := []int{}
+		for i := 1; i < len(all); i++ {
+			next = append(next, all[i])
+		}
+		all = next
+		if cur == 1 {
+			steps++
+			continue
+		}
+		for c := range seq {
+			all = append(all, c)
+		}
+		steps++
+		if steps > 8 {
+			println("loop")
+			return
+		}
+	}
+	println("ok", steps)
+}
+`)
+	runNode(t, b, "ok 3\n")
+}
+
+// Captured 3-clause indexes must not restore a stale cell over i++
+// (gcgort chanT: for i := 0; i < mods; i++ { go func() { a <- i }() }).
+func TestE2ECapturedForIndexProgress(t *testing.T) {
+	b := lowerToWasm(t, `package main
+func main() {
+	var fs []func() int
+	n := 0
+	for i := 0; i < 5; i++ {
+		fs = append(fs, func() int { return i })
+		n++
+		if n > 8 {
+			println("loop")
+			return
+		}
+	}
+	println(n, fs[0](), fs[4]())
+}
+`)
+	runNode(t, b, "5 0 4\n")
+}
+
 func TestE2EFib(t *testing.T) {
 	b := lowerToWasm(t, `package main
 func fib(n int) int {

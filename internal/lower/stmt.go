@@ -2440,13 +2440,63 @@ func (fl *funcLower) renewLoopAddrCell(obj types.Object) ([]ir.Stmt, error) {
 func (fl *funcLower) renewLoopAddrCells(objs ...types.Object) ([]ir.Stmt, error) {
 	var out []ir.Stmt
 	for _, obj := range objs {
-		st, err := fl.renewAddrTakenLocal(obj)
+		st, err := fl.renewLoopIterCell(obj)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, st...)
 	}
 	return out, nil
+}
+
+// renewLoopIterCell snapshots a fresh cell for a loop variable. Address-taken
+// locals need a new cell so &x does not alias across trips. Captured 3-clause
+// indexes also need a snapshot from the plain counter: loopCtrlPlain makes
+// i++ write only the plain local, and a loop-end cell→plain sync would
+// otherwise restore the stale capture (gcgort chanT: `go func() { a <- i }()`).
+func (fl *funcLower) renewLoopIterCell(obj types.Object) ([]ir.Stmt, error) {
+	if obj == nil {
+		return nil, nil
+	}
+	if fl.proofAddrTaken != nil && fl.proofAddrTaken[obj] {
+		return fl.renewAddrTakenLocal(obj)
+	}
+	if fl.cells == nil {
+		return nil, nil
+	}
+	cv := fl.cells[obj]
+	v := fl.vars[obj]
+	if cv == nil || v == nil || v == cv {
+		return nil, nil
+	}
+	return fl.snapshotLoopIterCell(obj)
+}
+
+// snapshotLoopIterCell allocates a new cell holding the current plain value.
+func (fl *funcLower) snapshotLoopIterCell(obj types.Object) ([]ir.Stmt, error) {
+	v := fl.vars[obj]
+	if v == nil {
+		return nil, nil
+	}
+	elem := v.Typ
+	cellTy, err := fl.pkg.ensureCellType(elem)
+	if err != nil {
+		return nil, err
+	}
+	if err := fl.ensureLocalCell(obj, cellTy, elem); err != nil {
+		return nil, err
+	}
+	cv := fl.cells[obj]
+	if cv == nil {
+		return nil, nil
+	}
+	fl.markAssigned(obj)
+	delete(fl.plainDirty, obj)
+	return []ir.Stmt{fl.assignVar(cv, &ir.Instr{
+		Op:   ir.OpStructNew,
+		Type: &ir.Ref{Named: cellTy},
+		Args: []ir.Expr{fl.useVar(v)},
+	})}, nil
 }
 
 // renewAddrTakenLocal allocates a fresh cell and, for struct/array values,
@@ -3154,14 +3204,18 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 	}
 
 	// Fresh cells before writing this iteration's key/value so a stored &x
-	// from the previous trip keeps that trip's value.
+	// from the previous trip keeps that trip's value. Assign-form range
+	// (`for k, v = range`) reuses the same binding, so &v must alias
+	// (escape.go range_escapes2).
 	fl.clearNonNullProofs() // loop join: drop straight-line nil proofs
-	renew, rerr := fl.renewLoopAddrCells(keyObj, valObj)
-	if rerr != nil {
-		return nil, rerr
-	}
-	bodySeq.Stmts = append(bodySeq.Stmts, renew...)
 	assignForm := s.Tok != token.DEFINE
+	if !assignForm {
+		renew, rerr := fl.renewLoopAddrCells(keyObj, valObj)
+		if rerr != nil {
+			return nil, rerr
+		}
+		bodySeq.Stmts = append(bodySeq.Stmts, renew...)
+	}
 	if assignForm && (needKey || needVal) {
 		var kx ir.Expr = keyEx
 		if keyVar != nil {
@@ -3359,11 +3413,13 @@ func (fl *funcLower) rangeStringStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stm
 
 	fl.markForBodyIterVars(s.Body)
 	fl.clearNonNullProofs()
-	renew, rerr := fl.renewLoopAddrCells(keyObj, valObj)
-	if rerr != nil {
-		return nil, rerr
+	if !assignForm {
+		renew, rerr := fl.renewLoopAddrCells(keyObj, valObj)
+		if rerr != nil {
+			return nil, rerr
+		}
+		bodySeq.Stmts = append(bodySeq.Stmts, renew...)
 	}
-	bodySeq.Stmts = append(bodySeq.Stmts, renew...)
 	// Assign-form: copy iteration key/value into LHS (with parallel IndexExpr prep).
 	if assignForm {
 		needKey := s.Key != nil && !isBlankIdent(s.Key)
@@ -3594,11 +3650,13 @@ func (fl *funcLower) rangeIntStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 			}
 		}
 	}
-	renew, rerr := fl.renewLoopAddrCells(keyObj)
-	if rerr != nil {
-		return nil, rerr
+	if s.Tok == token.DEFINE {
+		renew, rerr := fl.renewLoopAddrCells(keyObj)
+		if rerr != nil {
+			return nil, rerr
+		}
+		bodySeq.Stmts = append(bodySeq.Stmts, renew...)
 	}
-	bodySeq.Stmts = append(bodySeq.Stmts, renew...)
 	inner, err := fl.stmtLoopBody(s.Body)
 	fl.clearNonNullProofs()
 	if err != nil {
@@ -3729,11 +3787,13 @@ func (fl *funcLower) rangeChanStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt,
 			}
 		}
 	}
-	renew, rerr := fl.renewLoopAddrCells(valObj)
-	if rerr != nil {
-		return nil, rerr
+	if s.Tok == token.DEFINE {
+		renew, rerr := fl.renewLoopAddrCells(valObj)
+		if rerr != nil {
+			return nil, rerr
+		}
+		bodySeq.Stmts = append(bodySeq.Stmts, renew...)
 	}
-	bodySeq.Stmts = append(bodySeq.Stmts, renew...)
 	inner, err := fl.stmtLoopBody(s.Body)
 	fl.clearNonNullProofs()
 	if err != nil {

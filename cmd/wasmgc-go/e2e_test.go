@@ -386,6 +386,32 @@ func TestLoopAddrE2E(t *testing.T) {
 	runM2(t, "loop_addr", "1 2 3\n1 2 3\n0 1 2\n1 2 false\n", 32768)
 }
 
+// TestRangeFuncSliceShrinkE2E: slice writes before a range-over-func capture
+// must survive continue (issue69507 all = all[:k]).
+func TestRangeFuncSliceShrinkE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "rangefunc_slice_shrink", "ok 3\n", 32768)
+}
+
+// TestCapturedForIndexE2E: captured 3-clause i must advance; a stale cell
+// restored after i++ livelocks gcgort's `go func() { a <- i }()`.
+func TestCapturedForIndexE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "captured_for_index", "5 0 1 2 3 4\n", 32768)
+}
+
+// TestRangeAssignAddrE2E: assign-form range reuses v so &v aliases; DEFINE-form
+// range vars stay per-iteration (escape.go range_escapes2 vs Go 1.22).
+func TestRangeAssignAddrE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "range_assign_addr", "assign 102 102 same true\ndefine 101 102 same false\n", 32768)
+}
 
 // TestLoopStructAddrE2E: address-taken struct copies in a loop must be distinct
 // (go/types.replaceRecvType newsig := *sig; &newsig).

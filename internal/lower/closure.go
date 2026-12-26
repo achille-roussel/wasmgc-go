@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -1745,11 +1746,12 @@ func (fl *funcLower) markRangeIterVar(obj types.Object) {
 }
 
 // preinstallClosureCells boxes this function's locals that are captured by-ref
-// by any nested func lit, before statement lowering. Assignments like
-// `xe := export.Encoder(out)` then update the cell via writeVar. Without this,
-// a capture discovered only while lowering a conditional `defer` leaves the
-// cell at its preamble zero while later reads (after the if) go through the
-// cell — encoding/json/v2.MarshalEncode nil-dereferences when opts is empty.
+// by any nested func lit or range-over-func yield body, before statement
+// lowering. Assignments like `xe := export.Encoder(out)` then update the cell
+// via writeVar. Without this, a capture discovered only while lowering a
+// later closure/range leaves earlier stores on the plain local; a loop-end
+// cell→plain sync then restores the stale cell (issue69507: `all = all[:k]`
+// then `continue` before `for c := range Keys(bestM)`).
 func (fl *funcLower) preinstallClosureCells(body *ast.BlockStmt) error {
 	if body == nil {
 		return nil
@@ -1757,25 +1759,69 @@ func (fl *funcLower) preinstallClosureCells(body *ast.BlockStmt) error {
 	fl.premarkIterVarsForCapture(body)
 	bodyDefs := defsOutsideFuncLits(body, fl.info)
 	var first error
-	ast.Inspect(body, func(n ast.Node) bool {
-		lit, ok := n.(*ast.FuncLit)
-		if !ok || lit.Body == nil {
-			return true
+	box := func(obj types.Object) {
+		// Only box locals of this function (params already in fl.vars, or
+		// defs in this body outside nested FuncLits). Nested-lit locals are
+		// handled when emitClosBody preinstalls on the child.
+		if obj == nil || (fl.vars[obj] == nil && !bodyDefs[obj]) {
+			return
 		}
-		for _, obj := range freeVarsLoose(lit.Body, fl.info) {
-			// Only box locals of this function (params already in fl.vars, or
-			// defs in this body outside nested FuncLits). Nested-lit locals are
-			// handled when emitClosBody preinstalls on the child.
-			if fl.vars[obj] == nil && !bodyDefs[obj] {
-				continue
+		if err := fl.ensureCaptureCellEarly(obj); err != nil && first == nil {
+			first = err
+		}
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			if n.Body == nil {
+				return true
 			}
-			if err := fl.ensureCaptureCellEarly(obj); err != nil && first == nil {
-				first = err
+			for _, obj := range freeVarsLoose(n.Body, fl.info) {
+				box(obj)
+			}
+		case *ast.RangeStmt:
+			// Range-over-func bodies compile to yield closures, which are not
+			// ast.FuncLits, so the walk above never sees their captures.
+			if n.Body == nil || !fl.rangeOverFunc(n) {
+				return true
+			}
+			for _, obj := range freeVarsLoose(n.Body, fl.info) {
+				box(obj)
+			}
+			if n.Tok != token.DEFINE {
+				box(rangeIdentObj(fl.info, n.Key))
+				box(rangeIdentObj(fl.info, n.Value))
 			}
 		}
 		return true
 	})
 	return first
+}
+
+func (fl *funcLower) rangeOverFunc(s *ast.RangeStmt) bool {
+	if fl == nil || s == nil || s.X == nil {
+		return false
+	}
+	t := fl.typeOf(s.X)
+	if t == nil {
+		return false
+	}
+	sig, ok := t.Underlying().(*types.Signature)
+	return ok && sig.Params().Len() == 1
+}
+
+func rangeIdentObj(info *types.Info, e ast.Expr) types.Object {
+	if info == nil || e == nil {
+		return nil
+	}
+	id, ok := e.(*ast.Ident)
+	if !ok || id.Name == "_" {
+		return nil
+	}
+	if obj := info.Defs[id]; obj != nil {
+		return obj
+	}
+	return info.Uses[id]
 }
 
 // preinstallAddrTakenCells boxes locals whose address is taken (&x) or that
@@ -2190,7 +2236,8 @@ func (fl *funcLower) syncCellsToPlain() []ir.Stmt {
 		return nil
 	}
 	var out []ir.Stmt
-	for obj, cv := range fl.cells {
+	for _, obj := range fl.sortedCellObjs() {
+		cv := fl.cells[obj]
 		v := fl.vars[obj]
 		if v == nil || v == cv {
 			continue
@@ -2232,7 +2279,8 @@ func (fl *funcLower) syncPlainToCells() []ir.Stmt {
 		return nil
 	}
 	var out []ir.Stmt
-	for obj, cv := range fl.cells {
+	for _, obj := range fl.sortedCellObjs() {
+		cv := fl.cells[obj]
 		v := fl.vars[obj]
 		if v == nil || v == cv {
 			continue
@@ -2253,6 +2301,51 @@ func (fl *funcLower) syncPlainToCells() []ir.Stmt {
 		delete(fl.plainDirty, obj)
 	}
 	return out
+}
+
+// sortedCellObjs returns capture-cell keys in a stable order so cell↔plain
+// syncs emit identical Wasm across compiles (json_roundtrip determinism).
+func (fl *funcLower) sortedCellObjs() []types.Object {
+	if fl == nil || len(fl.cells) == 0 {
+		return nil
+	}
+	objs := make([]types.Object, 0, len(fl.cells))
+	for obj := range fl.cells {
+		objs = append(objs, obj)
+	}
+	sort.Slice(objs, func(i, j int) bool {
+		ki, kj := cellObjSortKey(fl, objs[i]), cellObjSortKey(fl, objs[j])
+		if ki != kj {
+			return ki < kj
+		}
+		return objSortLess(objs[i], objs[j])
+	})
+	return objs
+}
+
+func cellObjSortKey(fl *funcLower, obj types.Object) string {
+	if fl != nil {
+		if cv := fl.cells[obj]; cv != nil && cv.Name != "" {
+			return cv.Name
+		}
+		if v := fl.vars[obj]; v != nil && v.Name != "" {
+			return v.Name
+		}
+	}
+	if obj != nil {
+		return obj.Name()
+	}
+	return ""
+}
+
+func objSortLess(a, b types.Object) bool {
+	if a == nil || b == nil {
+		return a == nil && b != nil
+	}
+	if a.Name() != b.Name() {
+		return a.Name() < b.Name()
+	}
+	return a.Pos() < b.Pos()
 }
 
 func (fl *funcLower) ensureRangeAssignCell(obj types.Object) {
