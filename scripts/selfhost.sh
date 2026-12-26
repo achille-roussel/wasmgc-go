@@ -98,7 +98,7 @@ fi
 
 echo "==> Stage 2 (Browser): stage1-browser.wasm compiles ./cmd/wasmgc-go → stage2-browser.wasm"
 t4=$(date +%s)
-OUT="$OUT" GOROOT="$GOROOT" WASMGC_SELFHOST_BROWSER_STAGE2=1 \
+OUT="$OUT" WASMGC_GOROOT="$GOROOT" WASMGC_SELFHOST_BROWSER_STAGE2=1 \
   go test ./cmd/wasmgc-go -run TestSelfhostBrowserStage2 -count=1 -timeout 180m -v
 t5=$(date +%s)
 STAGE2B_SIZE=$(wc -c < "$OUT/stage2-browser.wasm")

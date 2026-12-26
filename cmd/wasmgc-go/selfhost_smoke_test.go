@@ -175,7 +175,8 @@ func TestSelfhostBrowserStage2(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := repoRoot(t)
-	goroot := os.Getenv("GOROOT")
+	// WASMGC_GOROOT, not GOROOT: the host `go test` needs its own toolchain GOROOT.
+	goroot := os.Getenv("WASMGC_GOROOT")
 	if goroot == "" {
 		goroot = filepath.Join(os.Getenv("HOME"), ".cache", "wasmgc-go", "goroot-go1.27.4")
 	}
