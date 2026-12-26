@@ -464,6 +464,7 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 	}))
 
 	var keyVar, valVar *ir.Var
+	var keyObj, valObj types.Object
 	if s.Key != nil {
 		if id, ok := s.Key.(*ast.Ident); ok && id.Name != "_" {
 			v, defs, err := fl.defineLocal(id)
@@ -472,6 +473,10 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 			}
 			out = append(out, defs...)
 			keyVar = v
+			keyObj = fl.info.Defs[id]
+			if keyObj == nil {
+				keyObj = fl.info.Uses[id]
+			}
 			_ = keyIR
 		}
 	}
@@ -483,6 +488,10 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 			}
 			out = append(out, defs...)
 			valVar = v
+			valObj = fl.info.Defs[id]
+			if valObj == nil {
+				valObj = fl.info.Uses[id]
+			}
 			_ = valIR
 		}
 	}
@@ -558,7 +567,12 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 	}
 	fl.markForBodyIterVars(s.Body)
 	fl.clearNonNullProofs()
-	inner, err := fl.stmtBlock(s.Body)
+	renew, rerr := fl.renewLoopAddrCells(keyObj, valObj)
+	if rerr != nil {
+		return nil, rerr
+	}
+	bodySeq.Stmts = append(bodySeq.Stmts, renew...)
+	inner, err := fl.stmtLoopBody(s.Body)
 	fl.clearNonNullProofs()
 	if err != nil {
 		return nil, err
