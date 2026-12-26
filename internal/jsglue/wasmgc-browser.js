@@ -36,8 +36,10 @@ function isNode() {
 }
 
 // Host filesystem and environment for os.* (syscall/js). Methods never throw:
-// a JS exception traps Wasm. Browsers get hasFS=false and ENOSYS on file ops.
-// Node replaces the installer via setHostInstaller (lib/wasmgc.js).
+// a JS exception traps Wasm. Browsers default to hasFS=false and ENOSYS.
+// installMemFS mounts an in-memory tree so a browser-hosted compiler can read
+// sources and GOROOT and write the compiled Wasm back. Node replaces the
+// installer via setHostInstaller (lib/wasmgc.js).
 let hostRuntimeOpts = null;
 let hostInstaller = installBrowserHost;
 
@@ -59,6 +61,384 @@ function errnoResult(err) {
 
 function noFS(op) {
   return { ok: false, code: "ENOSYS", message: op + ": filesystem not available" };
+}
+
+// In-memory filesystem for browser self-hosting. Paths are cleaned Unix paths.
+// The live host stays reachable so the page can read compiled output bytes.
+let activeMemFS = null;
+
+const memO_WRONLY = 1;
+const memO_RDWR = 2;
+const memO_CREATE = 1 << 6;
+const memO_EXCL = 1 << 7;
+const memO_TRUNC = 1 << 9;
+const memO_APPEND = 1 << 10;
+
+function memErr(code, message) {
+  return { ok: false, code, message: message || code };
+}
+
+function memClean(pathName, cwd) {
+  let p = String(pathName || "");
+  if (!p.startsWith("/")) {
+    const base = cwd && cwd !== "/" ? cwd : "";
+    p = base + "/" + p;
+  }
+  const parts = [];
+  for (const seg of p.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length) parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  return "/" + parts.join("/");
+}
+
+function memParent(pathName) {
+  if (pathName === "/") return "/";
+  const i = pathName.lastIndexOf("/");
+  return i <= 0 ? "/" : pathName.slice(0, i);
+}
+
+function memBase(pathName) {
+  if (pathName === "/") return "/";
+  const i = pathName.lastIndexOf("/");
+  return pathName.slice(i + 1);
+}
+
+function createMemFSHost(files, opts) {
+  const nodes = new Map();
+  const children = new Map();
+  const fds = new Map();
+  let nextFD = 3;
+  let cwd = memClean((opts && opts.cwd) || "/", "/");
+  const tmpdir = memClean((opts && opts.tmpdir) || "/tmp", "/");
+
+  function ensureDir(pathName) {
+    if (nodes.has(pathName)) return nodes.get(pathName).dir;
+    nodes.set(pathName, { dir: true, mode: 0o755, mtimeMs: 0, data: null });
+    if (!children.has(pathName)) children.set(pathName, new Set());
+    if (pathName !== "/") {
+      const parent = memParent(pathName);
+      ensureDir(parent);
+      children.get(parent).add(memBase(pathName));
+    }
+    return true;
+  }
+
+  function putFile(pathName, data) {
+    const parent = memParent(pathName);
+    ensureDir(parent);
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data || []);
+    const copy = new Uint8Array(bytes.length);
+    copy.set(bytes);
+    const existed = nodes.has(pathName);
+    nodes.set(pathName, { dir: false, mode: 0o644, mtimeMs: 0, data: copy });
+    if (!existed) children.get(parent).add(memBase(pathName));
+  }
+
+  ensureDir("/");
+  ensureDir(tmpdir);
+  if (files) {
+    const entries = files instanceof Map ? files.entries() : Object.entries(files);
+    for (const [name, data] of entries) {
+      putFile(memClean(name, "/"), data);
+    }
+  }
+  if (!nodes.has(cwd) || !nodes.get(cwd).dir) cwd = "/";
+
+  function statOf(pathName) {
+    const node = nodes.get(pathName);
+    if (!node) return null;
+    return {
+      name: "",
+      size: node.dir ? 0 : node.data.length,
+      mode: node.mode >>> 0,
+      mtimeMs: node.mtimeMs || 0,
+      isDir: !!node.dir,
+      isSymlink: false,
+    };
+  }
+
+  function openFlags(flags) {
+    const f = flags | 0;
+    return {
+      write: (f & 3) === memO_WRONLY || (f & 3) === memO_RDWR,
+      read: (f & 3) === 0 || (f & 3) === memO_RDWR,
+      create: (f & memO_CREATE) !== 0,
+      excl: (f & memO_EXCL) !== 0,
+      trunc: (f & memO_TRUNC) !== 0,
+      append: (f & memO_APPEND) !== 0,
+    };
+  }
+
+  const host = {
+    hasFS: true,
+    envList() {
+      const env = hostEnvObject();
+      const out = [];
+      for (const k of Object.keys(env)) {
+        if (!Object.prototype.hasOwnProperty.call(env, k)) continue;
+        const v = env[k];
+        if (v === undefined) continue;
+        out.push(String(k) + "=" + String(v));
+      }
+      return out;
+    },
+    open(pathName, flags, perm) {
+      const path = memClean(pathName, cwd);
+      const fl = openFlags(flags);
+      let node = nodes.get(path);
+      if (!node) {
+        if (!fl.create) return memErr("ENOENT", "open " + path);
+        const parent = nodes.get(memParent(path));
+        if (!parent || !parent.dir) return memErr("ENOENT", "open " + path);
+        putFile(path, new Uint8Array());
+        node = nodes.get(path);
+        if (perm) node.mode = perm & 0o777;
+      } else if (fl.create && fl.excl) {
+        return memErr("EEXIST", "open " + path);
+      }
+      if (node.dir && fl.write) return memErr("EISDIR", "open " + path);
+      if (fl.trunc && fl.write && !node.dir) node.data = new Uint8Array();
+      const fd = nextFD++;
+      fds.set(fd, { path, pos: 0, append: fl.append, write: fl.write, read: fl.read || !fl.write });
+      return { ok: true, value: fd };
+    },
+    close(fd) {
+      if (!fds.has(fd | 0)) return memErr("EBADF", "close");
+      fds.delete(fd | 0);
+      return { ok: true };
+    },
+    read(fd, n, pos) {
+      const h = fds.get(fd | 0);
+      if (!h) return memErr("EBADF", "read");
+      const node = nodes.get(h.path);
+      if (!node || node.dir) return memErr("EISDIR", "read");
+      const start = pos < 0 ? h.pos : pos | 0;
+      if (start >= node.data.length) return { ok: true, n: 0, bytes: new Uint8Array() };
+      const end = Math.min(node.data.length, start + (n | 0));
+      const bytes = node.data.subarray(start, end);
+      if (pos < 0) h.pos = end;
+      return { ok: true, n: bytes.length, bytes };
+    },
+    write(fd, bytes, pos) {
+      const h = fds.get(fd | 0);
+      if (!h) return memErr("EBADF", "write");
+      if (!h.write) return memErr("EBADF", "write");
+      const node = nodes.get(h.path);
+      if (!node || node.dir) return memErr("EISDIR", "write");
+      const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+      let start = h.append || pos < 0 ? node.data.length : pos | 0;
+      if (h.append) start = node.data.length;
+      const end = start + src.length;
+      if (end > node.data.length) {
+        const next = new Uint8Array(end);
+        next.set(node.data);
+        node.data = next;
+      }
+      node.data.set(src, start);
+      if (pos < 0 || h.append) h.pos = end;
+      return { ok: true, n: src.length };
+    },
+    fstat(fd) {
+      const h = fds.get(fd | 0);
+      if (!h) return memErr("EBADF", "fstat");
+      const st = statOf(h.path);
+      if (!st) return memErr("ENOENT", "fstat");
+      return { ok: true, value: st };
+    },
+    stat(pathName) {
+      const path = memClean(pathName, cwd);
+      const st = statOf(path);
+      if (!st) return memErr("ENOENT", "stat " + path);
+      return { ok: true, value: st };
+    },
+    readdir(pathName) {
+      const path = memClean(pathName, cwd);
+      const node = nodes.get(path);
+      if (!node) return memErr("ENOENT", "readdir " + path);
+      if (!node.dir) return memErr("ENOTDIR", "readdir " + path);
+      const names = Array.from(children.get(path) || []).sort();
+      const out = [];
+      for (const name of names) {
+        const child = path === "/" ? "/" + name : path + "/" + name;
+        const st = statOf(child);
+        if (!st) continue;
+        st.name = name;
+        out.push(st);
+      }
+      return { ok: true, value: out };
+    },
+    mkdir(pathName) {
+      const path = memClean(pathName, cwd);
+      if (nodes.has(path)) return memErr("EEXIST", "mkdir " + path);
+      const parent = nodes.get(memParent(path));
+      if (!parent || !parent.dir) return memErr("ENOENT", "mkdir " + path);
+      ensureDir(path);
+      return { ok: true };
+    },
+    mkdirAll(pathName) {
+      const path = memClean(pathName, cwd);
+      const existing = nodes.get(path);
+      if (existing && !existing.dir) return memErr("ENOTDIR", "mkdir " + path);
+      ensureDir(path);
+      return { ok: true };
+    },
+    remove(pathName) {
+      const path = memClean(pathName, cwd);
+      const node = nodes.get(path);
+      if (!node) return memErr("ENOENT", "remove " + path);
+      if (node.dir && (children.get(path) || new Set()).size > 0) {
+        return memErr("EPERM", "remove " + path);
+      }
+      nodes.delete(path);
+      children.delete(path);
+      const parent = memParent(path);
+      if (children.has(parent)) children.get(parent).delete(memBase(path));
+      return { ok: true };
+    },
+    removeAll(pathName) {
+      const path = memClean(pathName, cwd);
+      if (path === "/") return memErr("EPERM", "removeAll /");
+      const drop = [];
+      for (const key of nodes.keys()) {
+        if (key === path || key.startsWith(path + "/")) drop.push(key);
+      }
+      for (const key of drop) {
+        nodes.delete(key);
+        children.delete(key);
+      }
+      const parent = memParent(path);
+      if (children.has(parent)) children.get(parent).delete(memBase(path));
+      return { ok: true };
+    },
+    rename(from, to) {
+      const src = memClean(from, cwd);
+      const dst = memClean(to, cwd);
+      const node = nodes.get(src);
+      if (!node) return memErr("ENOENT", "rename " + src);
+      const parent = nodes.get(memParent(dst));
+      if (!parent || !parent.dir) return memErr("ENOENT", "rename " + dst);
+      if (nodes.has(dst)) host.removeAll(dst);
+      const moved = [];
+      for (const key of nodes.keys()) {
+        if (key === src || key.startsWith(src + "/")) moved.push(key);
+      }
+      moved.sort();
+      for (const key of moved) {
+        const next = key === src ? dst : dst + key.slice(src.length);
+        nodes.set(next, nodes.get(key));
+        if (children.has(key)) children.set(next, children.get(key));
+        nodes.delete(key);
+        children.delete(key);
+      }
+      if (children.has(memParent(src))) children.get(memParent(src)).delete(memBase(src));
+      children.get(memParent(dst)).add(memBase(dst));
+      if (node.dir) {
+        // Child name sets still hold old relative names; rebuild from keys.
+        for (const key of nodes.keys()) {
+          if (!nodes.get(key).dir) continue;
+          const set = new Set();
+          const prefix = key === "/" ? "/" : key + "/";
+          for (const other of nodes.keys()) {
+            if (other === key || !other.startsWith(prefix)) continue;
+            const rest = other.slice(prefix.length);
+            if (!rest.includes("/")) set.add(rest);
+          }
+          children.set(key, set);
+        }
+      }
+      for (const h of fds.values()) {
+        if (h.path === src || h.path.startsWith(src + "/")) {
+          h.path = h.path === src ? dst : dst + h.path.slice(src.length);
+        }
+      }
+      return { ok: true };
+    },
+    getcwd() {
+      return { ok: true, value: cwd };
+    },
+    chdir(pathName) {
+      const path = memClean(pathName, cwd);
+      const node = nodes.get(path);
+      if (!node) return memErr("ENOENT", "chdir " + path);
+      if (!node.dir) return memErr("ENOTDIR", "chdir " + path);
+      cwd = path;
+      return { ok: true };
+    },
+    tmpdir() {
+      return { ok: true, value: tmpdir };
+    },
+    mkdtemp(dir, pattern) {
+      const baseDir = memClean(dir || tmpdir, cwd);
+      if (!nodes.has(baseDir) || !nodes.get(baseDir).dir) return memErr("ENOENT", "mkdtemp");
+      let prefix = String(pattern || "tmp");
+      let suffix = "";
+      const star = prefix.lastIndexOf("*");
+      if (star >= 0) {
+        suffix = prefix.slice(star + 1);
+        prefix = prefix.slice(0, star);
+      }
+      for (let i = 0; i < 10000; i++) {
+        const rand = Math.random().toString(16).slice(2) + Date.now().toString(16);
+        const path = (baseDir === "/" ? "" : baseDir) + "/" + prefix + rand + suffix;
+        if (nodes.has(path)) continue;
+        ensureDir(path);
+        return { ok: true, value: path };
+      }
+      return memErr("EEXIST", "mkdtemp exhausted");
+    },
+    mktemp(dir, pattern) {
+      const made = host.mkdtemp(dir, pattern);
+      if (!made.ok) return made;
+      // mkdtemp created a directory; replace it with an exclusive file.
+      host.remove(made.value);
+      putFile(made.value, new Uint8Array());
+      const opened = host.open(made.value, memO_RDWR, 0o600);
+      if (!opened.ok) return opened;
+      return { ok: true, path: made.value, fd: opened.value };
+    },
+    readlink(pathName) {
+      const path = memClean(pathName, cwd);
+      if (!nodes.has(path)) return memErr("ENOENT", "readlink " + path);
+      return memErr("EINVAL", "readlink " + path);
+    },
+    stdinRead() {
+      return Promise.resolve(memErr("ENOSYS", "stdinRead"));
+    },
+    readFileBytes(pathName, limit) {
+      const path = memClean(pathName, cwd);
+      const node = nodes.get(path);
+      if (!node || node.dir) return null;
+      const cap = limit > 0 && node.data.length > limit ? limit : node.data.length;
+      return node.data.subarray(0, cap);
+    },
+  };
+  return host;
+}
+
+// installMemFS mounts files (path → bytes) and routes os.* through that tree.
+// cwd defaults to "/". Call before runWasm; runWasm reinstalls the host.
+function installMemFS(files, opts) {
+  const mount = () => {
+    activeMemFS = createMemFSHost(files, opts || {});
+    globalThis.__wasmgcHost = activeMemFS;
+  };
+  setHostInstaller(mount);
+  mount();
+}
+
+// memFSRead returns the bytes of a path in the filesystem installed by installMemFS.
+function memFSRead(pathName) {
+  if (!activeMemFS || typeof activeMemFS.readFileBytes !== "function") return null;
+  const buf = activeMemFS.readFileBytes(pathName, 0);
+  if (!buf) return null;
+  const copy = new Uint8Array(buf.length);
+  copy.set(buf);
+  return copy;
 }
 
 function installBrowserHost() {
@@ -1164,4 +1544,6 @@ export {
   errnoResult,
   noFS,
   isNode,
+  installMemFS,
+  memFSRead,
 };

@@ -46,6 +46,8 @@ var BrowserKeepNames = map[string]bool{
 	"errnoResult":        true,
 	"noFS":               true,
 	"isNode":             true,
+	"installMemFS":       true,
+	"memFSRead":          true,
 }
 
 // BrowserMinified returns the deterministic minified browser glue.

@@ -12,7 +12,8 @@ import (
 // rebuilds println or the whole driver), so CI leaves it gated.
 //
 //	WASMGC_SELFHOST=1     scripts/selfhost.sh --quick  (stage1 compiles println)
-//	WASMGC_SELFHOST=full  scripts/selfhost.sh          (SHA-256 stage1 == stage2)
+//	WASMGC_SELFHOST=full  scripts/selfhost.sh          (SHA-256 stage1 == stage2 Node == stage2 Browser)
+//	WASMGC_SELFHOST_SMOKE=1  stage1 compiles go/types and println in Node and Chrome
 func TestSelfhostStage2(t *testing.T) {
 	mode := os.Getenv("WASMGC_SELFHOST")
 	if mode == "" {
