@@ -3,7 +3,7 @@ package main
 import "reflect"
 
 func main() {
-	// Zero-sized element slices may use len/cap beyond 1<<28 (host Go allocates
+	// Zero-sized element slices may use len/cap beyond 1<<26 (host Go allocates
 	// no backing store). Round 10 must not reject these in shared MakeSlice checks.
 	st := reflect.TypeOf([]struct{}(nil))
 	const n = 1 << 29

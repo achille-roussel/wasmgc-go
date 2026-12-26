@@ -386,6 +386,7 @@ func TestLoopAddrE2E(t *testing.T) {
 	runM2(t, "loop_addr", "1 2 3\n1 2 3\n0 1 2\n1 2 false\n", 32768)
 }
 
+
 // TestLoopStructAddrE2E: address-taken struct copies in a loop must be distinct
 // (go/types.replaceRecvType newsig := *sig; &newsig).
 func TestLoopStructAddrE2E(t *testing.T) {
@@ -1393,12 +1394,21 @@ func TestM9ReflectMakeE2E(t *testing.T) {
 }
 
 // TestR10MakeSliceZeroSizeE2E: reflect.MakeSlice on []struct{} may use
-// len/cap > 1<<28 (no backing store); non-zero elem types still panic.
+// len/cap > 1<<26 (no backing store); non-zero elem types still panic.
 func TestR10MakeSliceZeroSizeE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
 	}
 	runM8(t, "r10_makeslice_zerosize", "ok\n", 0)
+}
+
+// TestMakeSliceEngineLimitE2E: make([]T, n) with n above the Wasm engine
+// array.new limit must panicmakeslice* (recoverable), not RuntimeError.
+func TestMakeSliceEngineLimitE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "makeslice_engine_limit", "ok\n", 0)
 }
 
 func TestM9ReflectNestedArrayE2E(t *testing.T) {

@@ -1071,6 +1071,23 @@ func (g *gen) bodyConcatStrings() wasm.Code {
 	enc.StructGet(strTy, 2)
 	enc.I32Add()
 	enc.LocalSet(2)
+	// Overflow or over-limit sum → panicmakeslicelen (recoverable) instead of
+	// V8's RuntimeError from array.new. Local 2 holds len(a)+len(b).
+	panicLen, hasPanicLen := g.funcs["runtime.panicmakeslicelen"]
+	enc.LocalGet(2)
+	enc.LocalGet(0)
+	enc.StructGet(strTy, 2)
+	enc.I32LtU() // wrapped below len(a)
+	enc.LocalGet(2)
+	enc.I32Const(1 << 26)
+	enc.I32GtU() // above engine-safe make limit
+	enc.I32Or()
+	enc.If(wasm.BlockEmpty())
+	if hasPanicLen {
+		enc.Call(panicLen)
+	}
+	enc.Unreachable()
+	enc.End()
 	enc.LocalGet(2)
 	enc.I32Eqz()
 	enc.If(wasm.BlockVal(wasm.Ref(wasm.TypeIndexHeap(strTy))))
