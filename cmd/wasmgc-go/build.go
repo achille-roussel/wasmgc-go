@@ -20,6 +20,8 @@ func cmdBuild(args []string) int {
 	vetFail := fs.Bool("vet-fail", false, "treat int64→int conversion warnings as errors")
 	goroot := fs.String("goroot", "", "override materialized GOROOT")
 	skipStd := fs.Bool("skip-stdlib", false, "do not materialize GOROOT (programs with no std imports)")
+	pure := fs.Bool("pure", false, "use pure-Go package loader (no go list; required for Wasm self-host)")
+	moduleroot := fs.String("moduleroot", "", "wasmgc-go module root (std/src rewrites); default: discover via Caller")
 	optFlag := fs.String("opt", "none", "wasm-opt post-pass: none|auto|s|z (default none)")
 	wasmOptBin := fs.String("wasm-opt", "", "path to wasm-opt (default: WASM_OPT or PATH)")
 	if code := parseFlags(fs, args); code >= 0 {
@@ -44,6 +46,8 @@ func cmdBuild(args []string) int {
 		VetFail:           *vetFail,
 		GOROOT:            *goroot,
 		SkipStdlib:        *skipStd,
+		Pure:              *pure,
+		ModuleRoot:        *moduleroot,
 		SynthPrintRuntime: false, // std/src/runtime linked via rtlink
 	})
 	if err != nil {

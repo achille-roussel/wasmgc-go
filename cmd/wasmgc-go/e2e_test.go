@@ -348,6 +348,124 @@ func TestM5ClosureMutE2E(t *testing.T) {
 	runM2(t, "closure_mut", "2\n", 8192)
 }
 
+// Type-switch case vars must sync into capture cells (assignLocalSync).
+// Bare assignVar left the cell at the preamble zero so post-capture reads
+// saw nil (go/types MapType later().describef(e.Key)).
+
+// TestDeferStructArgE2E: deferred calls snapshot struct arguments by value
+// so later in-place assignment of the source cannot rewrite the snapshot
+// (go/types Checker.funcBody saves environment this way).
+func TestDeferStructArgE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM2(t, "defer_struct_arg", "2 20\n1 10\n", 16384)
+}
+
+// TestNestedStructLitE2E: nested struct fields in a composite literal must
+// clone so later in-place assignment of the source does not rewrite stored values.
+func TestNestedStructLitE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM2(t, "nested_struct_lit", "0 1 0 true\n1 2 1 false\n2 3 2 true\n", 16384)
+}
+
+func TestM5TypeSwitchCaptureE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM2(t, "typeswitch_capture", "ok\n", 8192)
+}
+
+// TestLoopAddrE2E: &x of a loop-body or range local is distinct each trip.
+func TestLoopAddrE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "loop_addr", "1 2 3\n1 2 3\n0 1 2\n1 2 false\n", 32768)
+}
+
+// TestRangeFuncSliceShrinkE2E: slice writes before a range-over-func capture
+// must survive continue (issue69507 all = all[:k]).
+func TestRangeFuncSliceShrinkE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "rangefunc_slice_shrink", "ok 3\n", 32768)
+}
+
+// TestCapturedForIndexE2E: captured 3-clause i must advance; a stale cell
+// restored after i++ livelocks gcgort's `go func() { a <- i }()`.
+func TestCapturedForIndexE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "captured_for_index", "5 0 1 2 3 4\n", 32768)
+}
+
+// TestRangeAssignAddrE2E: assign-form range reuses v so &v aliases; DEFINE-form
+// range vars stay per-iteration (escape.go range_escapes2 vs Go 1.22).
+func TestRangeAssignAddrE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "range_assign_addr", "assign 102 102 same true\ndefine 101 102 same false\n", 32768)
+}
+
+// TestLoopStructAddrE2E: address-taken struct copies in a loop must be distinct
+// (go/types.replaceRecvType newsig := *sig; &newsig).
+func TestLoopStructAddrE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "loop_struct_addr", "multi 1 99 2 88 same false\nloop0 1 10 same01 false\nloop1 2 20\nloop2 3 30\n", 32768)
+}
+
+// TestSplitSeqLenE2E: range-over-func `for len(s) > 0` must unwrap capture cells.
+func TestSplitSeqLenE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM8(t, "splitseq_len", "3\n3\n", 256*1024)
+}
+
+// TestClosAppendE2E: `for len(q) > 0` must see appends performed by a closure.
+func TestClosAppendE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "clos_append", "2 true\n", 16384)
+}
+
+// TestClosParamE2E: a Go param or capture named "clos" must not collide with
+// the implicit closure receiver (stage1 defer lowering trapped on this).
+func TestClosParamE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "clos_param", "10\n10\n4\n", 16384)
+}
+
+// TestAddrSliceE2E: append to a slice whose address is taken later in the
+// function must still be visible. Lazy cells missed the store when &s was
+// lowered after the append (stage1 deferClosure dropped builtin defer args).
+func TestAddrSliceE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "addr_slice", "1 1\n", 16384)
+}
+
+// TestValueRecvAddrE2E: a value receiver that is cloned and then addressed
+// must not mutate the caller's object (base64 StdEncoding vs RawStdEncoding).
+func TestValueRecvAddrE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer wired in pipeline.Default")
+	}
+	runM2(t, "value_recv_addr", "1 -1\n", 16384)
+}
+
 func TestM5StrConcatE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
@@ -1302,12 +1420,21 @@ func TestM9ReflectMakeE2E(t *testing.T) {
 }
 
 // TestR10MakeSliceZeroSizeE2E: reflect.MakeSlice on []struct{} may use
-// len/cap > 1<<28 (no backing store); non-zero elem types still panic.
+// len/cap > 1<<26 (no backing store); non-zero elem types still panic.
 func TestR10MakeSliceZeroSizeE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
 	}
 	runM8(t, "r10_makeslice_zerosize", "ok\n", 0)
+}
+
+// TestMakeSliceEngineLimitE2E: make([]T, n) with n above the Wasm engine
+// array.new limit must panicmakeslice* (recoverable), not RuntimeError.
+func TestMakeSliceEngineLimitE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "makeslice_engine_limit", "ok\n", 0)
 }
 
 func TestM9ReflectNestedArrayE2E(t *testing.T) {
@@ -1644,6 +1771,24 @@ func TestGoTypesBasicE2E(t *testing.T) {
 		t.Fatal("expected real lowerer")
 	}
 	runM8(t, "go_types_basic", "ok\n", 0)
+}
+
+// TestGoTypesCheckE2E: Config.Check must survive Checker.objDecl (map[Object]
+// range + unexported order(); keys previously kept any itabs and illegal-cast).
+func TestGoTypesCheckE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "go_types_check", "ok\n", 0)
+}
+
+// TestSha256SumE2E: crypto/sha256.Sum256 must not trap on fips140.getIndicator
+// (wasmgc overlays indicator.go; upstream go:linkname is not wired).
+func TestSha256SumE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM8(t, "sha256_sum", "ok\n", 0)
 }
 
 // TestPkgStringBytesE2E: package-level string([]byte{…}) must validate under

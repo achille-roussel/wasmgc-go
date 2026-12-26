@@ -22,6 +22,9 @@ type listPackage struct {
 	Standard       bool
 	DepOnly        bool
 	Error          *listError
+	// preFiltered is set by the pure-Go loader: GoFiles already passed the
+	// wasmgc build-constraint filter, so loadOne must not refilter or re-list.
+	preFiltered bool
 }
 
 type listError struct {

@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -150,8 +151,8 @@ type captureInfo struct {
 	obj    types.Object
 	name   string // field name on the clos struct
 	typ    ir.Type
-	cell   bool   // captured by reference via a cell
-	cellTy string // $go.cell.* when cell
+	cell   bool    // captured by reference via a cell
+	cellTy string  // $go.cell.* when cell
 	irTyp  ir.Type // type stored in the clos field (cell ref or value)
 }
 
@@ -315,6 +316,47 @@ type cellInit struct {
 	cellTy string
 }
 
+// syncCellInitsFromOrig copies each cell's plain local into the cell.
+// By-value param clones reseat the plain local after cellInit captured the
+// caller's object (encoding/base64.Encoding.WithPadding: clone then &enc).
+func (fl *funcLower) syncCellInitsFromOrig() []ir.Stmt {
+	var out []ir.Stmt
+	for _, ci := range fl.cellInits {
+		if ci.orig == nil || ci.cell == nil || ci.orig == ci.cell {
+			continue
+		}
+		out = append(out, &ir.ExprStmt{X: &ir.Instr{
+			Op:    ir.OpStructSet,
+			Type:  &ir.Ref{Named: ci.cellTy},
+			Field: "v",
+			Args:  []ir.Expr{fl.useVar(ci.cell), fl.useVar(ci.orig)},
+		}})
+	}
+	return out
+}
+
+// uniqueParamName returns name unless a wrapper/closure param already uses it.
+func uniqueParamName(params []*ir.Var, name string) string {
+	taken := func(n string) bool {
+		for _, p := range params {
+			if p != nil && p.Name == n {
+				return true
+			}
+		}
+		return false
+	}
+	if name == "" || !taken(name) {
+		return name
+	}
+	base := name
+	for i := 1; ; i++ {
+		cand := base + strconv.Itoa(i)
+		if !taken(cand) {
+			return cand
+		}
+	}
+}
+
 // freeVars returns objects used in body that are defined outside it and are
 // locals/params of an enclosing function (not package-level).
 func freeVars(body *ast.BlockStmt, info *types.Info, outer map[types.Object]*ir.Var) []types.Object {
@@ -436,14 +478,14 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 			Args:  []ir.Expr{closTyped},
 		}
 		if c.cell {
-			v := &ir.Var{Name: c.obj.Name(), Typ: c.irTyp}
+			v := &ir.Var{Name: child.uniqueLocalName(c.obj.Name()), Typ: c.irTyp}
 			child.vars[c.obj] = v
 			child.cells[c.obj] = v
 			child.extraLocals = append(child.extraLocals, v)
 			captureBound[v] = true
 			preamble = append(preamble, &ir.VarDef{Var: v}, child.assignVar(v, fieldGet))
 		} else {
-			v := &ir.Var{Name: c.obj.Name(), Typ: c.typ}
+			v := &ir.Var{Name: child.uniqueLocalName(c.obj.Name()), Typ: c.typ}
 			child.vars[c.obj] = v
 			child.extraLocals = append(child.extraLocals, v)
 			captureBound[v] = true
@@ -469,6 +511,7 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		if name == "" {
 			name = "_" + strconv.Itoa(i)
 		}
+		name = child.uniqueLocalName(name)
 		v := &ir.Var{Name: name, Typ: ty}
 		child.params = append(child.params, v)
 		key := p
@@ -489,6 +532,7 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 			name = "_" + strconv.Itoa(i)
 		}
 		if name != "" {
+			name = child.uniqueLocalName(name)
 			v := &ir.Var{Name: name, Typ: ty}
 			child.namedResults = append(child.namedResults, v)
 			key := r
@@ -502,7 +546,9 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 	if err := child.preinstallClosureCells(lit.Body); err != nil {
 		return err
 	}
-	// Skip preinstallAddrTakenCells — see pkg.go.
+	if err := child.preinstallAddrTakenCells(lit.Body); err != nil {
+		return err
+	}
 	// DA body + proofAddrTaken before lowering (see pkg.go).
 	child.setDABody(lit.Body)
 	body, err := child.stmtBlock(lit.Body)
@@ -810,6 +856,7 @@ func (l *pkgLower) emitNamedClosWrapper(wrapper, target string, sig *types.Signa
 		if name == "" {
 			name = "a" + strconv.Itoa(i)
 		}
+		name = uniqueParamName(params, name)
 		v := &ir.Var{Name: name, Typ: ty}
 		params = append(params, v)
 		args = append(args, &ir.Name{Raw: v.Name, Var: v})
@@ -963,6 +1010,7 @@ func (l *pkgLower) emitMonoMethodValueWrapper(wrapper string, inst *mono.Instanc
 		if name == "" {
 			name = "a" + strconv.Itoa(i)
 		}
+		name = uniqueParamName(params, name)
 		v := &ir.Var{Name: name, Typ: ty}
 		params = append(params, v)
 		callArgs = append(callArgs, &ir.Name{Raw: v.Name, Var: v})
@@ -1136,6 +1184,7 @@ func (l *pkgLower) emitMethodValueWrapper(wrapper string, fn *types.Func, closNa
 		if name == "" {
 			name = "a" + strconv.Itoa(i)
 		}
+		name = uniqueParamName(params, name)
 		v := &ir.Var{Name: name, Typ: ty}
 		params = append(params, v)
 		callArgs = append(callArgs, &ir.Name{Raw: v.Name, Var: v})
@@ -1468,6 +1517,7 @@ func (l *pkgLower) emitMethodExprAdaptedWrapper(wrapper string, fn *types.Func, 
 		if name == "" {
 			name = "a" + strconv.Itoa(i)
 		}
+		name = uniqueParamName(params, name)
 		v := &ir.Var{Name: name, Typ: ty}
 		params = append(params, v)
 		callArgs = append(callArgs, &ir.Name{Raw: v.Name, Var: v})
@@ -1586,6 +1636,7 @@ func (l *pkgLower) emitIfaceMethodClosWrapper(wrapper string, fn *types.Func, if
 		if name == "" {
 			name = "a" + strconv.Itoa(i)
 		}
+		name = uniqueParamName(params, name)
 		v := &ir.Var{Name: name, Typ: ty}
 		params = append(params, v)
 		args = append(args, &ir.Name{Raw: v.Name, Var: v})
@@ -1695,11 +1746,12 @@ func (fl *funcLower) markRangeIterVar(obj types.Object) {
 }
 
 // preinstallClosureCells boxes this function's locals that are captured by-ref
-// by any nested func lit, before statement lowering. Assignments like
-// `xe := export.Encoder(out)` then update the cell via writeVar. Without this,
-// a capture discovered only while lowering a conditional `defer` leaves the
-// cell at its preamble zero while later reads (after the if) go through the
-// cell — encoding/json/v2.MarshalEncode nil-dereferences when opts is empty.
+// by any nested func lit or range-over-func yield body, before statement
+// lowering. Assignments like `xe := export.Encoder(out)` then update the cell
+// via writeVar. Without this, a capture discovered only while lowering a
+// later closure/range leaves earlier stores on the plain local; a loop-end
+// cell→plain sync then restores the stale cell (issue69507: `all = all[:k]`
+// then `continue` before `for c := range Keys(bestM)`).
 func (fl *funcLower) preinstallClosureCells(body *ast.BlockStmt) error {
 	if body == nil {
 		return nil
@@ -1707,25 +1759,69 @@ func (fl *funcLower) preinstallClosureCells(body *ast.BlockStmt) error {
 	fl.premarkIterVarsForCapture(body)
 	bodyDefs := defsOutsideFuncLits(body, fl.info)
 	var first error
-	ast.Inspect(body, func(n ast.Node) bool {
-		lit, ok := n.(*ast.FuncLit)
-		if !ok || lit.Body == nil {
-			return true
+	box := func(obj types.Object) {
+		// Only box locals of this function (params already in fl.vars, or
+		// defs in this body outside nested FuncLits). Nested-lit locals are
+		// handled when emitClosBody preinstalls on the child.
+		if obj == nil || (fl.vars[obj] == nil && !bodyDefs[obj]) {
+			return
 		}
-		for _, obj := range freeVarsLoose(lit.Body, fl.info) {
-			// Only box locals of this function (params already in fl.vars, or
-			// defs in this body outside nested FuncLits). Nested-lit locals are
-			// handled when emitClosBody preinstalls on the child.
-			if fl.vars[obj] == nil && !bodyDefs[obj] {
-				continue
+		if err := fl.ensureCaptureCellEarly(obj); err != nil && first == nil {
+			first = err
+		}
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			if n.Body == nil {
+				return true
 			}
-			if err := fl.ensureCaptureCellEarly(obj); err != nil && first == nil {
-				first = err
+			for _, obj := range freeVarsLoose(n.Body, fl.info) {
+				box(obj)
+			}
+		case *ast.RangeStmt:
+			// Range-over-func bodies compile to yield closures, which are not
+			// ast.FuncLits, so the walk above never sees their captures.
+			if n.Body == nil || !fl.rangeOverFunc(n) {
+				return true
+			}
+			for _, obj := range freeVarsLoose(n.Body, fl.info) {
+				box(obj)
+			}
+			if n.Tok != token.DEFINE {
+				box(rangeIdentObj(fl.info, n.Key))
+				box(rangeIdentObj(fl.info, n.Value))
 			}
 		}
 		return true
 	})
 	return first
+}
+
+func (fl *funcLower) rangeOverFunc(s *ast.RangeStmt) bool {
+	if fl == nil || s == nil || s.X == nil {
+		return false
+	}
+	t := fl.typeOf(s.X)
+	if t == nil {
+		return false
+	}
+	sig, ok := t.Underlying().(*types.Signature)
+	return ok && sig.Params().Len() == 1
+}
+
+func rangeIdentObj(info *types.Info, e ast.Expr) types.Object {
+	if info == nil || e == nil {
+		return nil
+	}
+	id, ok := e.(*ast.Ident)
+	if !ok || id.Name == "_" {
+		return nil
+	}
+	if obj := info.Defs[id]; obj != nil {
+		return obj
+	}
+	return info.Uses[id]
 }
 
 // preinstallAddrTakenCells boxes locals whose address is taken (&x) or that
@@ -1854,6 +1950,13 @@ func defsOutsideFuncLits(body *ast.BlockStmt, info *types.Info) map[types.Object
 						out[obj] = true
 					}
 				}
+			}
+		case *ast.CaseClause:
+			// Type-switch binds live in Implicits, not Defs. Without this,
+			// preinstall skips them and a capturing closure sees a zero cell
+			// (go/types MapType: e becomes nil after later()).
+			if obj := info.Implicits[n]; obj != nil {
+				out[obj] = true
 			}
 		}
 		for _, c := range childrenOf(n) {
@@ -2121,15 +2224,9 @@ func (fl *funcLower) markForBodyIterVars(body *ast.BlockStmt) {
 	}
 }
 
-
-
-
-
 // ensureRangeAssignCell boxes an assign-form range key/value before the loop
 // body is lowered, so iteration writes go through the cell from the first
 // assignLocalSync (not only after a nested closure calls ensureLocalCell).
-
-
 
 // syncCellsToPlain copies each cell's value into its plain local. Used after
 // evaluating expressions that may run closures which write through cells
@@ -2139,7 +2236,8 @@ func (fl *funcLower) syncCellsToPlain() []ir.Stmt {
 		return nil
 	}
 	var out []ir.Stmt
-	for obj, cv := range fl.cells {
+	for _, obj := range fl.sortedCellObjs() {
+		cv := fl.cells[obj]
 		v := fl.vars[obj]
 		if v == nil || v == cv {
 			continue
@@ -2181,7 +2279,8 @@ func (fl *funcLower) syncPlainToCells() []ir.Stmt {
 		return nil
 	}
 	var out []ir.Stmt
-	for obj, cv := range fl.cells {
+	for _, obj := range fl.sortedCellObjs() {
+		cv := fl.cells[obj]
 		v := fl.vars[obj]
 		if v == nil || v == cv {
 			continue
@@ -2202,6 +2301,51 @@ func (fl *funcLower) syncPlainToCells() []ir.Stmt {
 		delete(fl.plainDirty, obj)
 	}
 	return out
+}
+
+// sortedCellObjs returns capture-cell keys in a stable order so cell↔plain
+// syncs emit identical Wasm across compiles (json_roundtrip determinism).
+func (fl *funcLower) sortedCellObjs() []types.Object {
+	if fl == nil || len(fl.cells) == 0 {
+		return nil
+	}
+	objs := make([]types.Object, 0, len(fl.cells))
+	for obj := range fl.cells {
+		objs = append(objs, obj)
+	}
+	sort.Slice(objs, func(i, j int) bool {
+		ki, kj := cellObjSortKey(fl, objs[i]), cellObjSortKey(fl, objs[j])
+		if ki != kj {
+			return ki < kj
+		}
+		return objSortLess(objs[i], objs[j])
+	})
+	return objs
+}
+
+func cellObjSortKey(fl *funcLower, obj types.Object) string {
+	if fl != nil {
+		if cv := fl.cells[obj]; cv != nil && cv.Name != "" {
+			return cv.Name
+		}
+		if v := fl.vars[obj]; v != nil && v.Name != "" {
+			return v.Name
+		}
+	}
+	if obj != nil {
+		return obj.Name()
+	}
+	return ""
+}
+
+func objSortLess(a, b types.Object) bool {
+	if a == nil || b == nil {
+		return a == nil && b != nil
+	}
+	if a.Name() != b.Name() {
+		return a.Name() < b.Name()
+	}
+	return a.Pos() < b.Pos()
 }
 
 func (fl *funcLower) ensureRangeAssignCell(obj types.Object) {
@@ -2230,28 +2374,45 @@ func (fl *funcLower) markPlainDirty(obj types.Object) {
 	fl.plainDirty[obj] = true
 }
 
+// boxedCell reports whether reads/writes of obj should go through its capture
+// cell. 3-clause cond/post skip the cell only when a distinct plain local holds
+// the loop counter; captured vars store the cell itself in vars[obj].
+func (fl *funcLower) boxedCell(obj types.Object) (*ir.Var, bool) {
+	if fl.cells == nil || obj == nil {
+		return nil, false
+	}
+	cv, ok := fl.cells[obj]
+	if !ok || cv == nil {
+		return nil, false
+	}
+	if fl.loopCtrlPlain[obj] {
+		if v := fl.vars[obj]; v != nil && v != cv {
+			return nil, false
+		}
+	}
+	return cv, true
+}
+
 // readVar returns the IR expr for reading a local, going through a cell if boxed.
 func (fl *funcLower) readVar(obj types.Object) (ir.Expr, error) {
-	if fl.cells != nil {
-		if cv, ok := fl.cells[obj]; ok {
-			cellTy := cv.Typ.(*ir.Ref).Named
-			get := &ir.Instr{
-				Op:    ir.OpStructGet,
-				Type:  &ir.Ref{Named: cellTy},
-				Field: "v",
-				Args:  []ir.Expr{fl.useVar(cv)},
-			}
-			// Stamp Go interface TypeKey so ReflectReachable can track
-			// iface→any through closure capture cell loads (main.Box, …).
-			if obj != nil {
-				if _, ok := obj.Type().Underlying().(*types.Interface); ok {
-					if key := desc.TypeKey(obj.Type()); key != "" {
-						get.Global = key
-					}
+	if cv, ok := fl.boxedCell(obj); ok {
+		cellTy := cv.Typ.(*ir.Ref).Named
+		get := &ir.Instr{
+			Op:    ir.OpStructGet,
+			Type:  &ir.Ref{Named: cellTy},
+			Field: "v",
+			Args:  []ir.Expr{fl.useVar(cv)},
+		}
+		// Stamp Go interface TypeKey so ReflectReachable can track
+		// iface→any through closure capture cell loads (main.Box, …).
+		if obj != nil {
+			if _, ok := obj.Type().Underlying().(*types.Interface); ok {
+				if key := desc.TypeKey(obj.Type()); key != "" {
+					get.Global = key
 				}
 			}
-			return get, nil
 		}
+		return get, nil
 	}
 	v, ok := fl.vars[obj]
 	if !ok {
@@ -2261,37 +2422,35 @@ func (fl *funcLower) readVar(obj types.Object) (ir.Expr, error) {
 }
 
 func (fl *funcLower) writeVar(obj types.Object, rhs ir.Expr) ([]ir.Stmt, error) {
-	if fl.cells != nil {
-		if cv, ok := fl.cells[obj]; ok {
-			cellTy := cv.Typ.(*ir.Ref).Named
-			delete(fl.plainDirty, obj)
-			// Keep the plain local in sync so bare returns / useVar see the
-			// same value as the cell (bug293; avoids stale-local loops in sort).
-			// Stage rhs into a temp first — the IR value is single-use; dual
-			// emission of the same expr caused illegal casts (json / typeparam).
-			v := fl.vars[obj]
-			if v == nil || v == cv || v.Typ == nil {
-				return []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
-					Op:    ir.OpStructSet,
-					Type:  &ir.Ref{Named: cellTy},
-					Field: "v",
-					Args:  []ir.Expr{fl.useVar(cv), rhs},
-				}}}, nil
-			}
-			// Stage in a function-local var (not a region-scoped temp) so the
-			// dual write stays valid across block/loop boundaries.
-			stg := fl.newVar("", v.Typ)
-			return []ir.Stmt{
-				fl.assignVar(stg, rhs),
-				&ir.ExprStmt{X: &ir.Instr{
-					Op:    ir.OpStructSet,
-					Type:  &ir.Ref{Named: cellTy},
-					Field: "v",
-					Args:  []ir.Expr{fl.useVar(cv), fl.useVar(stg)},
-				}},
-				fl.assignVar(v, fl.useVar(stg)),
-			}, nil
+	if cv, ok := fl.boxedCell(obj); ok {
+		cellTy := cv.Typ.(*ir.Ref).Named
+		delete(fl.plainDirty, obj)
+		// Keep the plain local in sync so bare returns / useVar see the
+		// same value as the cell (bug293; avoids stale-local loops in sort).
+		// Stage rhs into a temp first — the IR value is single-use; dual
+		// emission of the same expr caused illegal casts (json / typeparam).
+		v := fl.vars[obj]
+		if v == nil || v == cv || v.Typ == nil {
+			return []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
+				Op:    ir.OpStructSet,
+				Type:  &ir.Ref{Named: cellTy},
+				Field: "v",
+				Args:  []ir.Expr{fl.useVar(cv), rhs},
+			}}}, nil
 		}
+		// Stage in a function-local var (not a region-scoped temp) so the
+		// dual write stays valid across block/loop boundaries.
+		stg := fl.newVar("", v.Typ)
+		return []ir.Stmt{
+			fl.assignVar(stg, rhs),
+			&ir.ExprStmt{X: &ir.Instr{
+				Op:    ir.OpStructSet,
+				Type:  &ir.Ref{Named: cellTy},
+				Field: "v",
+				Args:  []ir.Expr{fl.useVar(cv), fl.useVar(stg)},
+			}},
+			fl.assignVar(v, fl.useVar(stg)),
+		}, nil
 	}
 	v, ok := fl.vars[obj]
 	if !ok {
@@ -2303,11 +2462,9 @@ func (fl *funcLower) writeVar(obj types.Object, rhs ir.Expr) ([]ir.Stmt, error) 
 // assignLocalSync writes rhs into a range/loop local, updating the capture cell
 // when one exists (so assign-form `for i = range` closures see later iterations).
 func (fl *funcLower) assignLocalSync(obj types.Object, v *ir.Var, rhs ir.Expr) []ir.Stmt {
-	if obj != nil && fl.cells != nil {
-		if _, ok := fl.cells[obj]; ok {
-			if stmts, err := fl.writeVar(obj, rhs); err == nil {
-				return stmts
-			}
+	if _, ok := fl.boxedCell(obj); ok {
+		if stmts, err := fl.writeVar(obj, rhs); err == nil {
+			return stmts
 		}
 	}
 	if obj != nil {
@@ -2315,4 +2472,3 @@ func (fl *funcLower) assignLocalSync(obj types.Object, v *ir.Var, rhs ir.Expr) [
 	}
 	return []ir.Stmt{fl.assignVar(v, rhs)}
 }
-

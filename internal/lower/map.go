@@ -2,6 +2,7 @@ package lower
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 
 	"github.com/achille-roussel/wasmgc-go/internal/desc"
@@ -25,6 +26,44 @@ func mapKeyElem(t types.Type) (key, elem types.Type) {
 		return nil, nil
 	}
 	return m.Key(), m.Elem()
+}
+
+func emptyIfaceType() types.Type {
+	return types.NewInterfaceType(nil, nil)
+}
+
+func isEmptyIface(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	iface, ok := types.Unalias(t).Underlying().(*types.Interface)
+	return ok && iface.Empty()
+}
+
+// mapBoxType is the interface a map key or element is boxed as. Runtime maps
+// store []any, but a non-empty interface key/elem must keep that interface's
+// itab: ranging into Object and calling order() casts the itab to
+// $go.itabtype.go_types_Object, which traps if the slot still holds an any itab
+// (go/types.Checker.objDecl / sortObjects).
+func mapBoxType(t types.Type) types.Type {
+	if t != nil && isIface(t) && !isEmptyIface(t) && !isTypeParam(t) {
+		return t
+	}
+	return emptyIfaceType()
+}
+
+// convertIfaceIR rebuilds dst's itab on an already-boxed iface (map range).
+func (fl *funcLower) convertIfaceIR(x ir.Expr, dst types.Type) ir.Expr {
+	if dst == nil || !isIface(dst) || isEmptyIface(dst) || isTypeParam(dst) {
+		return x
+	}
+	return &ir.Instr{
+		Op:     ir.OpIfaceAssert,
+		Type:   typeIface,
+		Global: desc.TypeKey(dst),
+		Str:    "iface.conv",
+		Args:   []ir.Expr{x},
+	}
 }
 
 func (fl *funcLower) markNeedsMaps() {
@@ -58,8 +97,7 @@ func (fl *funcLower) mapIndexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir
 		return nil, nil, err
 	}
 	keyT, elemT := mapKeyElem(mTy)
-	emptyIface := types.NewInterfaceType(nil, nil)
-	key, kstmts, err := fl.convertToIface(e.Index, fl.typeOf(e.Index), emptyIface, typeIface)
+	key, kstmts, err := fl.convertToIface(e.Index, fl.typeOf(e.Index), mapBoxType(keyT), typeIface)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -82,6 +120,9 @@ func (fl *funcLower) mapIndexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir
 	}
 	if keyT != nil {
 		in.Str = desc.TypeKey(keyT)
+	}
+	if elemT != nil && isIface(elemT) {
+		return fl.convertIfaceIR(in, elemT), stmts, nil
 	}
 	return in, stmts, nil
 }
@@ -109,8 +150,7 @@ func (fl *funcLower) mapIndexCommaOk(s *ast.AssignStmt, e *ast.IndexExpr, out []
 	}
 	out = append(out, stmts...)
 	keyT, elemT := mapKeyElem(mTy)
-	emptyIface := types.NewInterfaceType(nil, nil)
-	key, kstmts, err := fl.convertToIface(e.Index, fl.typeOf(e.Index), emptyIface, typeIface)
+	key, kstmts, err := fl.convertToIface(e.Index, fl.typeOf(e.Index), mapBoxType(keyT), typeIface)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +195,11 @@ func (fl *funcLower) mapIndexCommaOk(s *ast.AssignStmt, e *ast.IndexExpr, out []
 		Rhs: in,
 	})
 	// Box when LHS is interface{} (issue16870: ok interface{}; _, ok = m[k]).
-	v0, err := fl.maybeBoxExpr(fl.useTemp(vt), elemT, s.Lhs[0])
+	v0src := ir.Expr(fl.useTemp(vt))
+	if elemT != nil && isIface(elemT) {
+		v0src = fl.convertIfaceIR(v0src, elemT)
+	}
+	v0, err := fl.maybeBoxExpr(v0src, elemT, s.Lhs[0])
 	if err != nil {
 		return nil, err
 	}
@@ -189,8 +233,7 @@ func (fl *funcLower) mapIndexAssign(lhs *ast.IndexExpr, rhs ir.Expr, rhsGo types
 		return nil, err
 	}
 	keyT, elemT := mapKeyElem(mTy)
-	emptyIface := types.NewInterfaceType(nil, nil)
-	key, kstmts, err := fl.convertToIface(lhs.Index, fl.typeOf(lhs.Index), emptyIface, typeIface)
+	key, kstmts, err := fl.convertToIface(lhs.Index, fl.typeOf(lhs.Index), mapBoxType(keyT), typeIface)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +250,7 @@ func (fl *funcLower) mapIndexAssign(lhs *ast.IndexExpr, rhs ir.Expr, rhsGo types
 			rhs = cloned
 		}
 		box := boxKind(elemT)
-		itab := desc.ItabGlobal(emptyIface, elemT)
+		itab := desc.ItabGlobal(emptyIfaceType(), elemT)
 		val = &ir.Instr{
 			Op:     ir.OpIfaceMake,
 			Type:   typeIface,
@@ -217,7 +260,7 @@ func (fl *funcLower) mapIndexAssign(lhs *ast.IndexExpr, rhs ir.Expr, rhsGo types
 			Args:   []ir.Expr{rhs},
 		}
 	} else {
-		val = rhs
+		val = fl.convertIfaceIR(rhs, elemT)
 	}
 	in := &ir.Instr{
 		Op:   ir.OpMapSet,
@@ -259,15 +302,21 @@ func (fl *funcLower) builtinDelete(e *ast.CallExpr) ([]ir.Stmt, error) {
 		tup := fl.callResultTuple(ce)
 		mTy := tup.At(0).Type()
 		keyGo := tup.At(1).Type()
-		emptyIface := types.NewInterfaceType(nil, nil)
+		keyDst := mapBoxType(keyGo)
+		if keyT, _ := mapKeyElem(mTy); keyT != nil {
+			keyDst = mapBoxType(keyT)
+		}
 		key := ir.Expr(&ir.Instr{
 			Op:     ir.OpIfaceMake,
 			Type:   typeIface,
-			Global: desc.ItabGlobal(emptyIface, keyGo),
+			Global: desc.ItabGlobal(keyDst, keyGo),
 			Str:    "type:" + desc.TypeKey(keyGo),
 			Field:  boxKind(keyGo),
 			Args:   []ir.Expr{fl.useTemp(temps[1])},
 		})
+		if isIface(keyGo) {
+			key = fl.convertIfaceIR(fl.useTemp(temps[1]), keyDst)
+		}
 		in := &ir.Instr{Op: ir.OpMapDelete, Args: []ir.Expr{fl.useTemp(temps[0]), key}}
 		if keyT, _ := mapKeyElem(mTy); keyT != nil {
 			in.Str = desc.TypeKey(keyT)
@@ -292,8 +341,7 @@ func (fl *funcLower) builtinDelete(e *ast.CallExpr) ([]ir.Stmt, error) {
 	}
 	stmts = append(stmts, st...)
 	keyT, _ := mapKeyElem(mTy)
-	emptyIface := types.NewInterfaceType(nil, nil)
-	key, kstmts, err := fl.convertToIface(keyArg, fl.typeOf(keyArg), emptyIface, typeIface)
+	key, kstmts, err := fl.convertToIface(keyArg, fl.typeOf(keyArg), mapBoxType(keyT), typeIface)
 	if err != nil {
 		return nil, err
 	}
@@ -417,6 +465,7 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 	}))
 
 	var keyVar, valVar *ir.Var
+	var keyObj, valObj types.Object
 	if s.Key != nil {
 		if id, ok := s.Key.(*ast.Ident); ok && id.Name != "_" {
 			v, defs, err := fl.defineLocal(id)
@@ -425,6 +474,10 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 			}
 			out = append(out, defs...)
 			keyVar = v
+			keyObj = fl.info.Defs[id]
+			if keyObj == nil {
+				keyObj = fl.info.Uses[id]
+			}
 			_ = keyIR
 		}
 	}
@@ -436,6 +489,10 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 			}
 			out = append(out, defs...)
 			valVar = v
+			valObj = fl.info.Defs[id]
+			if valObj == nil {
+				valObj = fl.info.Uses[id]
+			}
 			_ = valIR
 		}
 	}
@@ -492,8 +549,9 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 	if keyVar != nil {
 		keyGo := fl.goTypeOfLocal(keyVar)
 		if keyGo != nil && isIface(keyGo) && !isTypeParam(keyGo) {
-			// MapNext already yields iface; keep it when ranging into any/iface.
-			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(keyVar, fl.useTemp(kTmp)))
+			// MapNext yields the stored iface. Non-empty keys must carry that
+			// interface's itab (not any) before a method call.
+			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(keyVar, fl.convertIfaceIR(fl.useTemp(kTmp), keyGo)))
 		} else {
 			ub := fl.mapUnbox(fl.useTemp(kTmp), keyIR, keyT)
 			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(keyVar, ub))
@@ -502,7 +560,7 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 	if valVar != nil {
 		valGo := fl.goTypeOfLocal(valVar)
 		if valGo != nil && isIface(valGo) && !isTypeParam(valGo) {
-			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(valVar, fl.useTemp(vTmp)))
+			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(valVar, fl.convertIfaceIR(fl.useTemp(vTmp), valGo)))
 		} else {
 			ub := fl.mapUnbox(fl.useTemp(vTmp), valIR, elemT)
 			bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(valVar, ub))
@@ -510,7 +568,14 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 	}
 	fl.markForBodyIterVars(s.Body)
 	fl.clearNonNullProofs()
-	inner, err := fl.stmtBlock(s.Body)
+	if s.Tok == token.DEFINE {
+		renew, rerr := fl.renewLoopAddrCells(keyObj, valObj)
+		if rerr != nil {
+			return nil, rerr
+		}
+		bodySeq.Stmts = append(bodySeq.Stmts, renew...)
+	}
+	inner, err := fl.stmtLoopBody(s.Body)
 	fl.clearNonNullProofs()
 	if err != nil {
 		return nil, err
@@ -530,7 +595,7 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 
 func (fl *funcLower) mapUnbox(iface ir.Expr, dstTy ir.Type, goTy types.Type) ir.Expr {
 	if goTy != nil && isIface(goTy) {
-		return iface
+		return fl.convertIfaceIR(iface, goTy)
 	}
 	if goTy == nil {
 		return iface
@@ -566,13 +631,12 @@ func (fl *funcLower) mapLiteral(e *ast.CompositeLit, irt ir.Type) (ir.Expr, []ir
 		Str:  desc.TypeKey(m.Key()),
 	}
 	stmts = append(stmts, fl.assignVar(tmp, makeIn))
-	emptyIface := types.NewInterfaceType(nil, nil)
 	for _, el := range e.Elts {
 		kv, ok := el.(*ast.KeyValueExpr)
 		if !ok {
 			return nil, nil, fl.errorf(el, "map literal element must be key:value")
 		}
-		key, kstmts, err := fl.convertToIface(kv.Key, fl.typeOf(kv.Key), emptyIface, typeIface)
+		key, kstmts, err := fl.convertToIface(kv.Key, fl.typeOf(kv.Key), mapBoxType(m.Key()), typeIface)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -585,7 +649,7 @@ func (fl *funcLower) mapLiteral(e *ast.CompositeLit, irt ir.Type) (ir.Expr, []ir
 			keyRoot, noteSt = fl.emitNoteRootTemp(key)
 			stmts = append(stmts, noteSt...)
 		}
-		val, vstmts, err := fl.convertToIface(kv.Value, fl.typeOf(kv.Value), emptyIface, typeIface)
+		val, vstmts, err := fl.convertToIface(kv.Value, fl.typeOf(kv.Value), mapBoxType(m.Elem()), typeIface)
 		if err != nil {
 			return nil, nil, err
 		}

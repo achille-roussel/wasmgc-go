@@ -116,6 +116,18 @@ type funcLower struct {
 	// the iteration that created it, not a shared cell updated later.
 	rangeIterVars map[types.Object]bool
 
+	// loopDepth is >0 while lowering a for/range body. Address-taken locals
+	// declared there (and Go 1.22 per-iteration loop vars) need a fresh cell
+	// each iteration so &x does not alias across trips (go/types newUnifier
+	// stores &t from `for _, x := range tparams { var t Type; h[x] = &t }`).
+	loopDepth int
+	// loopCtrlPlain holds 3-clause for init vars while lowering that loop's
+	// condition or post statement. Those operate on the loop counter local,
+	// not the per-iteration cell snapshotted for the body (stored &i must
+	// keep the body value). Other captured locals still load through cells
+	// (`for len(q) > 0` after a closure appended to q).
+	loopCtrlPlain map[types.Object]bool
+
 	// rootSlot maps pointer-ish locals/params to compile-time fin root indices
 	// when pkg.needFinRoots (fake GC stack roots).
 	rootSlot map[types.Object]int
@@ -186,18 +198,24 @@ func (fl *funcLower) goTypeOfLocal(v *ir.Var) types.Type {
 	return nil
 }
 
-func (fl *funcLower) newVar(name string, typ ir.Type) *ir.Var {
+// uniqueLocalName returns name, or a suffixed variant, that is not already
+// used by a param, extra local, or named result. Closure bodies reserve
+// "clos" for the implicit receiver; a Go param or capture with that name
+// must not steal the slot (codegen indexes locals by name).
+func (fl *funcLower) uniqueLocalName(name string) string {
 	if name == "" || name == "_" {
 		name = "v" + strconv.Itoa(fl.varSeq)
 		fl.varSeq++
 	}
 	base := name
-	for i := 0; ; i++ {
-		if !fl.nameTaken(name) {
-			break
-		}
+	for i := 0; fl.nameTaken(name); i++ {
 		name = base + strconv.Itoa(i+1)
 	}
+	return name
+}
+
+func (fl *funcLower) newVar(name string, typ ir.Type) *ir.Var {
+	name = fl.uniqueLocalName(name)
 	v := &ir.Var{Name: name, Typ: typ}
 	fl.extraLocals = append(fl.extraLocals, v)
 	return v
