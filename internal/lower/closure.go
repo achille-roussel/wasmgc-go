@@ -654,6 +654,19 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 			return err
 		}
 	}
+	if fl.pkg != nil && fl.pkg.traceCaller {
+		// Push was inserted before applyDeferPass. Pop on every normal
+		// return, matching wrapCallerTrace for named functions. Without
+		// this, a traced closure leaks one caller frame per call.
+		pop := []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.popFrame"}}}
+		seq = child.rewriteReturns(seq, pop)
+		if !endsWithReturn(seq) && !endsWithUnreachable(seq) {
+			seq.Stmts = append(seq.Stmts, pop...)
+			if len(child.results) == 0 {
+				seq.Stmts = append(seq.Stmts, &ir.Return{})
+			}
+		}
+	}
 	fn := &ir.Func{
 		Name:    name,
 		Params:  child.params,
