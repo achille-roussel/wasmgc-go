@@ -670,9 +670,12 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	if err := fl.preinstallClosureCells(fd.Body); err != nil {
 		return nil, err
 	}
-	// Skip preinstallAddrTakenCells: boxing every &x before lowering breaks
-	// encoding/base64 padding and encoding/xml Unmarshal. Lazy cells in
-	// addrOf + plainDirty/writeVar cover sieve2/escape.go.
+	// Box &x before lowering so assignments write the cell from the start.
+	// Lazy cells miss stores that are lowered before the first &x in AST
+	// order (deferClosure: stmts = append(...) then later &stmts).
+	if err := fl.preinstallAddrTakenCells(fd.Body); err != nil {
+		return nil, err
+	}
 
 	// DA body + proofAddrTaken must be ready before stmtBlock so non-null /
 	// BCE eligibility sees &p / closure escapes during lowering.
@@ -756,6 +759,9 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 		}))
 	}
 	preamble = append(preamble, clones...)
+	if len(clones) > 0 {
+		preamble = append(preamble, fl.syncCellInitsFromOrig()...)
+	}
 	if fl.needsRecoverPrologue && !fl.hasDefer {
 		preamble = append(preamble, fl.recoverPrologue()...)
 	} else if !fl.needsRecoverPrologue && !isCallerFrameHelper(irName) {

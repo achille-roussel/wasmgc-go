@@ -523,6 +523,11 @@ func (fl *funcLower) declStmt(s *ast.DeclStmt) ([]ir.Stmt, error) {
 				continue
 			}
 			obj := fl.info.Defs[name]
+			renew, rerr := fl.renewLoopAddrCell(obj)
+			if rerr != nil {
+				return nil, rerr
+			}
+			out = append(out, renew...)
 			if vs.Values != nil && i < len(vs.Values) {
 				ex, stmts, err := fl.coerceExpr(vs.Values[i], obj.Type(), v.Typ)
 				if err != nil {
@@ -567,6 +572,11 @@ func (fl *funcLower) valueSpecMultiInit(vs *ast.ValueSpec) ([]ir.Stmt, error) {
 			return nil, err
 		}
 		out = append(out, defs...)
+		renew, rerr := fl.renewLoopAddrCell(fl.info.Defs[name])
+		if rerr != nil {
+			return nil, rerr
+		}
+		out = append(out, renew...)
 	}
 	fake := &ast.AssignStmt{Tok: token.ASSIGN, Lhs: lhs, Rhs: vs.Values}
 	return fl.multiAssignAppend(fake, out)
@@ -727,6 +737,11 @@ func (fl *funcLower) assignStmt(s *ast.AssignStmt) ([]ir.Stmt, error) {
 				return nil, err
 			}
 			out = append(out, defs...)
+			renew, rerr := fl.renewLoopAddrCell(fl.info.Defs[id])
+			if rerr != nil {
+				return nil, rerr
+			}
+			out = append(out, renew...)
 		}
 	}
 	// Parallel assignment (a, b = b, a): evaluate LHS destinations, then every
@@ -1670,6 +1685,11 @@ func (fl *funcLower) multiAssign(s *ast.AssignStmt) ([]ir.Stmt, error) {
 				return nil, err
 			}
 			out = append(out, defs...)
+			renew, rerr := fl.renewLoopAddrCell(fl.info.Defs[id])
+			if rerr != nil {
+				return nil, rerr
+			}
+			out = append(out, renew...)
 		}
 	}
 	return fl.multiAssignAppend(s, out)
@@ -2396,6 +2416,194 @@ func (fl *funcLower) ifStmt(s *ast.IfStmt) ([]ir.Stmt, error) {
 	return out, nil
 }
 
+// stmtLoopBody lowers a for/range body with loopDepth set so address-taken
+// declarations allocate a fresh cell each iteration.
+func (fl *funcLower) stmtLoopBody(body *ast.BlockStmt) (ir.Region, error) {
+	fl.loopDepth++
+	inner, err := fl.stmtBlock(body)
+	fl.loopDepth--
+	return inner, err
+}
+
+// renewLoopAddrCell refreshes an address-taken local declared inside a loop
+// body (DEFINE / var). Wasm locals are function-scoped; without a fresh
+// cell/object every iteration's &x would alias the same storage.
+func (fl *funcLower) renewLoopAddrCell(obj types.Object) ([]ir.Stmt, error) {
+	if fl.loopDepth <= 0 || obj == nil {
+		return nil, nil
+	}
+	return fl.renewAddrTakenLocal(obj)
+}
+
+// renewLoopAddrCells refreshes for/range iteration variables at the start of
+// each trip. Called from the loop header before stmtLoopBody bumps loopDepth.
+func (fl *funcLower) renewLoopAddrCells(objs ...types.Object) ([]ir.Stmt, error) {
+	var out []ir.Stmt
+	for _, obj := range objs {
+		st, err := fl.renewAddrTakenLocal(obj)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st...)
+	}
+	return out, nil
+}
+
+// renewAddrTakenLocal allocates a fresh cell and, for struct/array values,
+// drops the previous object so the next assignment reseats a distinct one.
+//
+// Struct/array *T and T share one object ref (docs/design/03), so &x is that
+// object — not a cell field. Renewing only the cell still leaves every
+// iteration's &x pointing at the same heap object when assignment copies in
+// place. Null the value first. Without that, go/types.replaceRecvType's
+//
+//	newsig := *sig; out[i] = cloneFunc(method, &newsig)
+//
+// makes every interface method share one Signature (Equal gets Hash's params).
+func (fl *funcLower) renewAddrTakenLocal(obj types.Object) ([]ir.Stmt, error) {
+	if obj == nil {
+		return nil, nil
+	}
+	var out []ir.Stmt
+	st, err := fl.invalidateLoopValueLocal(obj)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, st...)
+	st, err = fl.renewAddrCell(obj)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, st...), nil
+}
+
+// invalidateLoopValueLocal nulls an address-taken struct/array local so the
+// next assignment allocates a distinct object. No-op for scalars (cells) and
+// pointers.
+func (fl *funcLower) invalidateLoopValueLocal(obj types.Object) ([]ir.Stmt, error) {
+	if obj == nil || fl.proofAddrTaken == nil || !fl.proofAddrTaken[obj] {
+		return nil, nil
+	}
+	goTy := obj.Type()
+	if goTy == nil {
+		return nil, nil
+	}
+	if fl.pkg != nil && len(fl.pkg.subst) > 0 {
+		goTy = fl.pkg.subst.Apply(goTy)
+	}
+	if isPointer(goTy) || !needsValueClone(goTy) {
+		return nil, nil
+	}
+	v := fl.vars[obj]
+	if v == nil {
+		return nil, nil
+	}
+	nullTy := v.Typ
+	if r, ok := nullTy.(*ir.Ref); ok {
+		nullTy = &ir.Ref{Null: true, Named: r.Named}
+	}
+	null := ir.Expr(&ir.Instr{Op: ir.OpRefNull, Type: nullTy})
+	fl.markAssigned(obj)
+	if fl.cells != nil {
+		if _, ok := fl.cells[obj]; ok {
+			return fl.writeVar(obj, null)
+		}
+	}
+	fl.markPlainDirty(obj)
+	return []ir.Stmt{fl.assignVar(v, null)}, nil
+}
+
+func (fl *funcLower) renewAddrCell(obj types.Object) ([]ir.Stmt, error) {
+	if obj == nil || fl.proofAddrTaken == nil || !fl.proofAddrTaken[obj] {
+		return nil, nil
+	}
+	v := fl.vars[obj]
+	if v == nil {
+		return nil, nil
+	}
+	elem := v.Typ
+	src := ir.Expr(fl.useVar(v))
+	if cv := fl.cells[obj]; cv != nil && v == cv {
+		// Captured local: vars[obj] is the cell. Snapshot the payload.
+		if r, ok := cv.Typ.(*ir.Ref); ok {
+			src = &ir.Instr{
+				Op:    ir.OpStructGet,
+				Type:  &ir.Ref{Named: r.Named},
+				Field: "v",
+				Args:  []ir.Expr{fl.useVar(cv)},
+			}
+			if td := fl.mod.LookupType(r.Named); td != nil {
+				for _, f := range td.Fields {
+					if f.Name == "v" {
+						elem = f.Type
+						break
+					}
+				}
+			}
+		}
+	}
+	cellTy, err := fl.pkg.ensureCellType(elem)
+	if err != nil {
+		return nil, err
+	}
+	if err := fl.ensureLocalCell(obj, cellTy, elem); err != nil {
+		return nil, err
+	}
+	cv := fl.cells[obj]
+	if cv == nil {
+		return nil, nil
+	}
+	fl.markAssigned(obj)
+	delete(fl.plainDirty, obj)
+	return []ir.Stmt{fl.assignVar(cv, &ir.Instr{
+		Op:   ir.OpStructNew,
+		Type: &ir.Ref{Named: cellTy},
+		Args: []ir.Expr{src},
+	})}, nil
+}
+
+// forClauseIterObjs returns the variables declared by a 3-clause for init.
+// Go 1.22 gives each iteration its own copy; &i must not alias across trips.
+func (fl *funcLower) forClauseIterObjs(s *ast.ForStmt) []types.Object {
+	if s == nil || s.Init == nil || fl.info == nil {
+		return nil
+	}
+	var objs []types.Object
+	add := func(id *ast.Ident) {
+		if id == nil || id.Name == "_" {
+			return
+		}
+		if obj := fl.info.Defs[id]; obj != nil {
+			objs = append(objs, obj)
+		}
+	}
+	switch init := s.Init.(type) {
+	case *ast.AssignStmt:
+		if init.Tok == token.DEFINE {
+			for _, lhs := range init.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok {
+					add(id)
+				}
+			}
+		}
+	case *ast.DeclStmt:
+		gd, ok := init.Decl.(*ast.GenDecl)
+		if !ok {
+			return nil
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for _, name := range vs.Names {
+				add(name)
+			}
+		}
+	}
+	return objs
+}
+
 func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) {
 	var out []ir.Stmt
 	if s.Init != nil {
@@ -2448,8 +2656,15 @@ func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) 
 	}()
 
 	bodySeq := &ir.Seq{}
+	ctrlObjs := map[types.Object]bool{}
+	for _, obj := range fl.forClauseIterObjs(s) {
+		ctrlObjs[obj] = true
+	}
 	if s.Cond != nil {
+		prevCtrl := fl.loopCtrlPlain
+		fl.loopCtrlPlain = ctrlObjs
 		cond, cstmts, err := fl.boolExpr(s.Cond)
+		fl.loopCtrlPlain = prevCtrl
 		if err != nil {
 			return nil, err
 		}
@@ -2466,7 +2681,12 @@ func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) 
 		defer fl.popBCE()
 	}
 	fl.clearNonNullProofs() // loop body must not inherit pre-loop proofs
-	inner, err := fl.stmtBlock(s.Body)
+	renew, err := fl.renewLoopAddrCells(fl.forClauseIterObjs(s)...)
+	if err != nil {
+		return nil, err
+	}
+	bodySeq.Stmts = append(bodySeq.Stmts, renew...)
+	inner, err := fl.stmtLoopBody(s.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -2475,9 +2695,13 @@ func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) 
 	// re-proves p). Drop all proofs after the loop.
 	fl.clearNonNullProofs()
 	bodySeq.Stmts = append(bodySeq.Stmts, &ir.Block{Name: contL, Body: inner})
+	bodySeq.Stmts = append(bodySeq.Stmts, fl.syncCellsToPlain()...)
 
 	if s.Post != nil {
+		prevCtrl := fl.loopCtrlPlain
+		fl.loopCtrlPlain = ctrlObjs
 		post, err := fl.stmt(s.Post)
+		fl.loopCtrlPlain = prevCtrl
 		if err != nil {
 			return nil, err
 		}
@@ -2929,6 +3153,14 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 		}
 	}
 
+	// Fresh cells before writing this iteration's key/value so a stored &x
+	// from the previous trip keeps that trip's value.
+	fl.clearNonNullProofs() // loop join: drop straight-line nil proofs
+	renew, rerr := fl.renewLoopAddrCells(keyObj, valObj)
+	if rerr != nil {
+		return nil, rerr
+	}
+	bodySeq.Stmts = append(bodySeq.Stmts, renew...)
 	assignForm := s.Tok != token.DEFINE
 	if assignForm && (needKey || needVal) {
 		var kx ir.Expr = keyEx
@@ -2969,8 +3201,7 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 		fl.scanBCEMutations(s.Body, sliceObj, keyObj)
 		defer fl.popBCE()
 	}
-	fl.clearNonNullProofs() // loop join: drop straight-line nil proofs
-	inner, err := fl.stmtBlock(s.Body)
+	inner, err := fl.stmtLoopBody(s.Body)
 	fl.clearNonNullProofs() // break may exit with a different non-null set
 	if err != nil {
 		return nil, err
@@ -3126,6 +3357,13 @@ func (fl *funcLower) rangeStringStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stm
 		}}},
 	})
 
+	fl.markForBodyIterVars(s.Body)
+	fl.clearNonNullProofs()
+	renew, rerr := fl.renewLoopAddrCells(keyObj, valObj)
+	if rerr != nil {
+		return nil, rerr
+	}
+	bodySeq.Stmts = append(bodySeq.Stmts, renew...)
 	// Assign-form: copy iteration key/value into LHS (with parallel IndexExpr prep).
 	if assignForm {
 		needKey := s.Key != nil && !isBlankIdent(s.Key)
@@ -3141,10 +3379,7 @@ func (fl *funcLower) rangeStringStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stm
 		}
 		bodySeq.Stmts = append(bodySeq.Stmts, as...)
 	}
-
-	fl.markForBodyIterVars(s.Body)
-	fl.clearNonNullProofs()
-	inner, err := fl.stmtBlock(s.Body)
+	inner, err := fl.stmtLoopBody(s.Body)
 	fl.clearNonNullProofs()
 	if err != nil {
 		return nil, err
@@ -3350,7 +3585,21 @@ func (fl *funcLower) rangeIntStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 	})
 	fl.markForBodyIterVars(s.Body)
 	fl.clearNonNullProofs()
-	inner, err := fl.stmtBlock(s.Body)
+	var keyObj types.Object
+	if s.Key != nil {
+		if id, ok := s.Key.(*ast.Ident); ok && id.Name != "_" {
+			keyObj = fl.info.Defs[id]
+			if keyObj == nil {
+				keyObj = fl.info.Uses[id]
+			}
+		}
+	}
+	renew, rerr := fl.renewLoopAddrCells(keyObj)
+	if rerr != nil {
+		return nil, rerr
+	}
+	bodySeq.Stmts = append(bodySeq.Stmts, renew...)
+	inner, err := fl.stmtLoopBody(s.Body)
 	fl.clearNonNullProofs()
 	if err != nil {
 		return nil, err
@@ -3464,7 +3713,28 @@ func (fl *funcLower) rangeChanStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt,
 	}
 	fl.markForBodyIterVars(s.Body)
 	fl.clearNonNullProofs()
-	inner, err := fl.stmtBlock(s.Body)
+	var valObj types.Object
+	if s.Key != nil {
+		if id, ok := s.Key.(*ast.Ident); ok && id.Name != "_" {
+			valObj = fl.info.Defs[id]
+			if valObj == nil {
+				valObj = fl.info.Uses[id]
+			}
+		}
+	} else if s.Value != nil {
+		if id, ok := s.Value.(*ast.Ident); ok && id.Name != "_" {
+			valObj = fl.info.Defs[id]
+			if valObj == nil {
+				valObj = fl.info.Uses[id]
+			}
+		}
+	}
+	renew, rerr := fl.renewLoopAddrCells(valObj)
+	if rerr != nil {
+		return nil, rerr
+	}
+	bodySeq.Stmts = append(bodySeq.Stmts, renew...)
+	inner, err := fl.stmtLoopBody(s.Body)
 	fl.clearNonNullProofs()
 	if err != nil {
 		return nil, err
@@ -4221,20 +4491,26 @@ func (fl *funcLower) typeSwitchStmt(s *ast.TypeSwitchStmt) ([]ir.Stmt, error) {
 				if err != nil {
 					return nil, err
 				}
-				v := &ir.Var{Name: bind.Name, Typ: irTy}
-				// Shadow per-case — unique across all type switches in the
-				// function (convert5 has many switch v := x.(type) in main).
-				fl.varSeq++
-				v.Name = bind.Name + "_" + itoa(fl.varSeq)
-				fl.extraLocals = append(fl.extraLocals, v)
 				// Per-case type-switch vars live in Implicits[CaseClause], not Defs[bind].
 				obj := fl.info.Implicits[cc]
 				if obj == nil {
 					obj = fl.info.Defs[bind]
 				}
-				if obj != nil {
-					fl.vars[obj] = v
+				// Reuse a local preinstallClosureCells already boxed; replacing
+				// it would leave the capture cell pointing at a stale slot.
+				v := fl.vars[obj]
+				if v == nil {
+					v = &ir.Var{Name: bind.Name, Typ: irTy}
+					// Shadow per-case — unique across all type switches in the
+					// function (convert5 has many switch v := x.(type) in main).
+					fl.varSeq++
+					v.Name = bind.Name + "_" + itoa(fl.varSeq)
+					fl.extraLocals = append(fl.extraLocals, v)
+					if obj != nil {
+						fl.vars[obj] = v
+					}
 				}
+				var bindRHS ir.Expr
 				if len(cc.List) == 1 && !nilCase {
 					assertStr := "concrete,ok"
 					if isIface(caseTy) {
@@ -4257,13 +4533,14 @@ func (fl *funcLower) typeSwitchStmt(s *ast.TypeSwitchStmt) ([]ir.Stmt, error) {
 						Lhs: []ir.Dest{{Temp: vt, Name: vt.Name}, {Temp: ot, Name: ot.Name}},
 						Rhs: assert,
 					})
-					// assignLocalSync (not bare assignVar): case vars captured by
-					// a later func lit must mark plainDirty / update the cell so
-					// post-capture reads do not see the preamble zero (go/types
-					// typ() MapType later().describef(e.Key) saw e==nil).
-					bodySeq.Stmts = append(bodySeq.Stmts, fl.assignLocalSync(obj, v, fl.useTemp(vt))...)
+					bindRHS = fl.useTemp(vt)
 				} else {
-					bodySeq.Stmts = append(bodySeq.Stmts, fl.assignLocalSync(obj, v, fl.useVar(ifaceV))...)
+					bindRHS = fl.useVar(ifaceV)
+				}
+				if obj != nil {
+					bodySeq.Stmts = append(bodySeq.Stmts, fl.assignDeclValue(obj, v, bindRHS)...)
+				} else {
+					bodySeq.Stmts = append(bodySeq.Stmts, fl.assignVar(v, bindRHS))
 				}
 			}
 		}

@@ -465,13 +465,13 @@ func (fl *funcLower) emitRangeYieldBody(name string, s *ast.RangeStmt, yieldSig 
 			Args:  []ir.Expr{closTyped},
 		}
 		if c.cell {
-			v := &ir.Var{Name: c.obj.Name(), Typ: c.irTyp}
+			v := &ir.Var{Name: child.uniqueLocalName(c.obj.Name()), Typ: c.irTyp}
 			child.vars[c.obj] = v
 			child.cells[c.obj] = v
 			child.extraLocals = append(child.extraLocals, v)
 			preamble = append(preamble, &ir.VarDef{Var: v}, child.assignVar(v, fieldGet))
 		} else {
-			v := &ir.Var{Name: c.obj.Name(), Typ: c.typ}
+			v := &ir.Var{Name: child.uniqueLocalName(c.obj.Name()), Typ: c.typ}
 			child.vars[c.obj] = v
 			child.extraLocals = append(child.extraLocals, v)
 			preamble = append(preamble, &ir.VarDef{Var: v}, child.assignVar(v, fieldGet))
@@ -490,6 +490,7 @@ func (fl *funcLower) emitRangeYieldBody(name string, s *ast.RangeStmt, yieldSig 
 		if pname == "" || pname == "_" {
 			pname = "yp" + strconv.Itoa(i)
 		}
+		pname = child.uniqueLocalName(pname)
 		v := &ir.Var{Name: pname, Typ: ty}
 		child.params = append(child.params, v)
 		paramVars = append(paramVars, v)
@@ -563,8 +564,6 @@ func (fl *funcLower) emitRangeYieldBody(name string, s *ast.RangeStmt, yieldSig 
 			&ir.Unreachable{},
 		}},
 	})
-	entry = append(entry, assignPreamble...)
-
 	child.breakStack = append(child.breakStack, rf.breakL)
 	child.continueStack = append(child.continueStack, rf.contL)
 	// Only this range's labeled break/continue — outer loop labels live in the
@@ -576,7 +575,33 @@ func (fl *funcLower) emitRangeYieldBody(name string, s *ast.RangeStmt, yieldSig 
 	}
 
 	child.markForBodyIterVars(s.Body)
-	inner, err := child.stmtBlock(s.Body)
+	child.setDABody(s.Body)
+	var rangeObjs []types.Object
+	if s.Key != nil {
+		if id, ok := s.Key.(*ast.Ident); ok && id.Name != "_" {
+			obj := fl.info.Defs[id]
+			if obj == nil {
+				obj = fl.info.Uses[id]
+			}
+			rangeObjs = append(rangeObjs, obj)
+		}
+	}
+	if s.Value != nil {
+		if id, ok := s.Value.(*ast.Ident); ok && id.Name != "_" {
+			obj := fl.info.Defs[id]
+			if obj == nil {
+				obj = fl.info.Uses[id]
+			}
+			rangeObjs = append(rangeObjs, obj)
+		}
+	}
+	renew, rerr := child.renewLoopAddrCells(rangeObjs...)
+	if rerr != nil {
+		return rerr
+	}
+	entry = append(entry, renew...)
+	entry = append(entry, assignPreamble...)
+	inner, err := child.stmtLoopBody(s.Body)
 	if err != nil {
 		return err
 	}

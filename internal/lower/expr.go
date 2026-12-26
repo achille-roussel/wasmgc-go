@@ -106,11 +106,9 @@ func (fl *funcLower) ident(e *ast.Ident, want ir.Type) (ir.Expr, []ir.Stmt, erro
 		// reuse param names like m1/m2 that tests also declare as package vars;
 		// lookupGlobal's name fallback must not win over the IR local.
 		if _, ok := obj.(*types.Var); ok {
-			if fl.cells != nil {
-				if _, boxed := fl.cells[obj]; boxed {
-					ex, err := fl.readVar(obj)
-					return ex, nil, err
-				}
+			if _, boxed := fl.boxedCell(obj); boxed {
+				ex, err := fl.readVar(obj)
+				return ex, nil, err
 			}
 			if fl.vars != nil {
 				if v, ok := fl.vars[obj]; ok {
@@ -151,11 +149,9 @@ func (fl *funcLower) ident(e *ast.Ident, want ir.Type) (ir.Expr, []ir.Stmt, erro
 	if obj == nil {
 		obj = fl.info.Defs[e]
 	}
-	if obj != nil && fl.cells != nil {
-		if _, boxed := fl.cells[obj]; boxed {
-			ex, err := fl.readVar(obj)
-			return ex, nil, err
-		}
+	if _, boxed := fl.boxedCell(obj); boxed {
+		ex, err := fl.readVar(obj)
+		return ex, nil, err
 	}
 	ex := ir.Expr(fl.useVar(v))
 	// Widen i32 locals when the context wants i64 (e.g. shift counts into uint64).
