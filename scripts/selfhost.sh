@@ -16,8 +16,9 @@ export PATH="${HOME}/.nvm/versions/node/v26.13.1/bin:${PATH:-}"
 NODE="${NODE:-$(command -v node)}"
 GOROOT="${GOROOT:-${HOME}/.cache/wasmgc-go/goroot-go1.27.4}"
 OUT="${OUT:-/tmp/wasmgc-selfhost}"
-# Stage 2 under Wasm needs a large JS heap (default ~2GiB OOMs).
-export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=8192}"
+# Stage 2 under Wasm needs a large JS heap (fmt alone peaks ~5–6 GiB RSS;
+# full cmd/wasmgc-go needs ~20+ GiB). Default 2 GiB OOMs; override via NODE_OPTIONS.
+export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=24576}"
 QUICK=0
 if [[ "${1:-}" == "--quick" ]]; then
   QUICK=1
@@ -35,7 +36,8 @@ if [[ ! -d "$GOROOT/src/runtime" ]]; then
   GOROOT="${HOME}/.cache/wasmgc-go/goroot-go1.27.4"
 fi
 
-FLAGS=(-pure -goroot "$GOROOT" -opt=none -names=false)
+# Same flags for Stage 1 and Stage 2 so the fixed-point compares equal paths.
+FLAGS=(-pure -goroot "$GOROOT" -moduleroot "$ROOT" -opt=none -names=false)
 
 echo "==> Stage 1: native compile ./cmd/wasmgc-go → stage1.wasm"
 t0=$(date +%s)
@@ -56,7 +58,7 @@ if [[ "$QUICK" -eq 1 ]]; then
   cp -a cmd/wasmgc-go/testdata/println/. "$TMP/"
   (
     cd "$TMP"
-    run_stage1 build -goroot "$GOROOT" -moduleroot "$ROOT" -opt=none -names=false -o "$OUT/hello-stage1.wasm" .
+    run_stage1 build "${FLAGS[@]}" -o "$OUT/hello-stage1.wasm" .
   )
   echo "==> running hello-stage1.wasm"
   "$NODE" --experimental-wasm-growable-stacks --stack-size=65536 \
@@ -67,8 +69,7 @@ fi
 
 echo "==> Stage 2 (Node): stage1.wasm compiles ./cmd/wasmgc-go → stage2-node.wasm"
 t2=$(date +%s)
-run_stage1 build -goroot "$GOROOT" -moduleroot "$ROOT" -opt=none -names=false -pure \
-  -o "$OUT/stage2-node.wasm" ./cmd/wasmgc-go
+run_stage1 build "${FLAGS[@]}" -o "$OUT/stage2-node.wasm" ./cmd/wasmgc-go
 t3=$(date +%s)
 STAGE2_SIZE=$(wc -c < "$OUT/stage2-node.wasm")
 STAGE2_SHA=$(sha256sum "$OUT/stage2-node.wasm" | awk '{print $1}')
