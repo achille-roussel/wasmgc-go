@@ -251,9 +251,9 @@ func scanPackageDir(pkgDir string, filter FilterConfig, fsys fs.FS) (goFiles []s
 				return nil, "", nil, err
 			}
 			if !importSet[imp] {
-			importSet[imp] = true
-			imports = append(imports, imp)
-		}
+				importSet[imp] = true
+				imports = append(imports, imp)
+			}
 		}
 	}
 	return goFiles, pkgName, imports, nil

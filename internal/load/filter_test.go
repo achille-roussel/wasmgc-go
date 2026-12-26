@@ -113,26 +113,35 @@ func TestMatchGoFileSuffixes(t *testing.T) {
 }
 
 func TestMatchGoFileAgreesOnExperimentFiles(t *testing.T) {
-	goroot := os.Getenv("WASMGC_GOROOT")
-	if goroot == "" {
-		goroot = filepath.Join(os.Getenv("HOME"), ".cache", "wasmgc-go", "goroot-go1.27.4")
+	dir := t.TempDir()
+	files := map[string]string{
+		"exp_regabiargs_on.go":      "//go:build goexperiment.regabiargs\n\npackage goexperiment\n",
+		"exp_regabiargs_off.go":     "//go:build !goexperiment.regabiargs\n\npackage goexperiment\n",
+		"exp_regabiwrappers_on.go":  "//go:build goexperiment.regabiwrappers\n\npackage goexperiment\n",
+		"exp_regabiwrappers_off.go": "//go:build !goexperiment.regabiwrappers\n\npackage goexperiment\n",
+		"exp_dwarf5_on.go":          "//go:build goexperiment.dwarf5\n\npackage goexperiment\n",
+		"exp_dwarf5_off.go":         "//go:build !goexperiment.dwarf5\n\npackage goexperiment\n",
+		"exp_jsonv2_on.go":          "//go:build goexperiment.jsonv2\n\npackage goexperiment\n",
+		"exp_jsonv2_off.go":         "//go:build !goexperiment.jsonv2\n\npackage goexperiment\n",
 	}
-	dir := filepath.Join(goroot, "src", "internal", "goexperiment")
-	if _, err := os.Stat(dir); err != nil {
-		t.Skip("wasmgc GOROOT is not materialized")
+	wantKeep := map[string]bool{
+		"exp_regabiargs_on.go":      false,
+		"exp_regabiargs_off.go":     true,
+		"exp_regabiwrappers_on.go":  false,
+		"exp_regabiwrappers_off.go": true,
+		"exp_dwarf5_on.go":          true,
+		"exp_dwarf5_off.go":         false,
+		"exp_jsonv2_on.go":          true,
+		"exp_jsonv2_off.go":         false,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	c := DefaultFilter()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	fsys := os.DirFS(dir)
-	sawRegabi, sawDwarf := false, false
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || filepath.Ext(name) != ".go" {
-			continue
-		}
+	for name, keep := range wantKeep {
 		osOK, err := c.MatchGoFile(dir, name)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -144,20 +153,8 @@ func TestMatchGoFileAgreesOnExperimentFiles(t *testing.T) {
 		if osOK != fsOK {
 			t.Errorf("%s: MatchGoFile=%v fs=%v", name, osOK, fsOK)
 		}
-		switch name {
-		case "exp_regabiargs_on.go", "exp_regabiwrappers_on.go":
-			sawRegabi = true
-			if osOK {
-				t.Errorf("%s selected; register ABI is off for wasmgc", name)
-			}
-		case "exp_dwarf5_on.go":
-			sawDwarf = true
-			if !osOK {
-				t.Errorf("%s dropped; dwarf5 is a wasmgc baseline experiment", name)
-			}
+		if osOK != keep {
+			t.Errorf("%s: got %v want %v", name, osOK, keep)
 		}
-	}
-	if !sawRegabi || !sawDwarf {
-		t.Fatalf("expected regabi and dwarf5 experiment files in %s", dir)
 	}
 }
