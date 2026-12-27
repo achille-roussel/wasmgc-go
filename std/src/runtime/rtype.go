@@ -193,7 +193,7 @@ func ReflectStructNumField(extra unsafe.Pointer) int
 // ReflectStructFieldType calls extra.fieldType(i).
 func ReflectStructFieldType(extra unsafe.Pointer, i int) *Rtype
 
-// ReflectStructFieldName calls extra.fieldName(i).
+// ReflectStructFieldName calls extra.fieldName(i) (thin stub → shared walker).
 func ReflectStructFieldName(extra unsafe.Pointer, i int) string
 
 // ReflectStructFieldTag calls extra.fieldTag(i) → (*types.Struct).Tag(i).

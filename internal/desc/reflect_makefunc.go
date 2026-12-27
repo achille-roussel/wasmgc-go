@@ -7,19 +7,19 @@ import (
 )
 
 const (
-	makeFuncClosVoid = "$go.clos.makefunc.void"
-	makeFuncWrapVoid = "$go.makefunc.void"
-	makeFuncClosUF0  = "$go.clos.makefunc.ufunc0"
-	makeFuncWrapUF0  = "$go.makefunc.ufunc0"
-	makeFuncClosBool0 = "$go.clos.makefunc.bool0"
-	makeFuncWrapBool0 = "$go.makefunc.bool0"
-	makeFuncClosIIB   = "$go.clos.makefunc.iintbool"
-	makeFuncWrapIIB   = "$go.makefunc.iintbool"
-	makeFuncClosPtrI  = "$go.clos.makefunc.ptrint"
-	makeFuncWrapPtrI  = "$go.makefunc.ptrint"
-	makeFuncClosAny0  = "$go.clos.makefunc.any0"
-	makeFuncWrapAny0  = "$go.makefunc.any0"
-	makeFuncImplTy   = "$go.struct.reflect.makeFuncImpl"
+	makeFuncClosVoid   = "$go.clos.makefunc.void"
+	makeFuncWrapVoid   = "$go.makefunc.void"
+	makeFuncClosUF0    = "$go.clos.makefunc.ufunc0"
+	makeFuncWrapUF0    = "$go.makefunc.ufunc0"
+	makeFuncClosBool0  = "$go.clos.makefunc.bool0"
+	makeFuncWrapBool0  = "$go.makefunc.bool0"
+	makeFuncClosIIB    = "$go.clos.makefunc.iintbool"
+	makeFuncWrapIIB    = "$go.makefunc.iintbool"
+	makeFuncClosPtrI   = "$go.clos.makefunc.ptrint"
+	makeFuncWrapPtrI   = "$go.makefunc.ptrint"
+	makeFuncClosAny0   = "$go.clos.makefunc.any0"
+	makeFuncWrapAny0   = "$go.makefunc.any0"
+	makeFuncImplTy     = "$go.struct.reflect.makeFuncImpl"
 	makeFuncValueSlice = "$go.slice.go.struct.reflect.Value"
 	makeFuncValueArr   = "$go.array.go.struct.reflect.Value"
 	makeFuncValueTy    = "$go.struct.reflect.Value"
@@ -734,8 +734,8 @@ func (g *gen) nilValueSlice() ir.Expr {
 	}
 	if g.mod.LookupType(makeFuncValueSlice) == nil {
 		g.mod.InternType(&ir.TypeDef{
-			Name: makeFuncValueSlice,
-			Kind: ir.TypeStruct,
+			Name:  makeFuncValueSlice,
+			Kind:  ir.TypeStruct,
 			Super: "$go.object",
 			Fields: []ir.Field{
 				{Name: "data", Type: &ir.Ref{Named: makeFuncValueArr}, Mut: true},

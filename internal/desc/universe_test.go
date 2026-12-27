@@ -143,15 +143,13 @@ func TestFieldTagEmission(t *testing.T) {
 		g.types["string"].goType = types.Typ[types.String]
 	}
 
-	fn := g.emitFieldTagFunc(tr, st, fields)
-	f := mod.LookupFunc(fn)
-	if f == nil {
-		t.Fatalf("missing fieldTag func %s", fn)
+	fn := g.emitFieldTagStub(tr, st, fields)
+	if mod.LookupFunc(fn) == nil {
+		t.Fatalf("missing fieldTag stub %s", fn)
 	}
-	// Body must mention the tag bytes somehow via data segment.
 	found := false
 	for _, d := range mod.Data {
-		if string(d.Bytes) == `json:"name"` {
+		if d != nil && strings.Contains(string(d.Bytes), `json:"name"`) {
 			found = true
 			break
 		}

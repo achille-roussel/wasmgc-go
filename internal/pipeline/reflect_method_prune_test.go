@@ -102,7 +102,8 @@ func TestHelloDropsFieldNamesAndReflectlite(t *testing.T) {
 		if f == nil {
 			continue
 		}
-		if strings.HasPrefix(f.Name, "$go.fieldName.") && f.Name != "$go.fieldName.empty" {
+		if strings.HasPrefix(f.Name, "$go.fieldName.") && f.Name != "$go.fieldName.empty" &&
+			f.Name != "$go.fieldName.shared" {
 			t.Fatalf("per-type fieldName %s should be stubbed/pruned", f.Name)
 		}
 		if strings.HasPrefix(f.Name, "internal/reflectlite.") &&
@@ -111,6 +112,11 @@ func TestHelloDropsFieldNamesAndReflectlite(t *testing.T) {
 			if strings.Contains(f.Name, "TypeOf") || strings.Contains(f.Name, "Field") {
 				t.Fatalf("unexpected live reflectlite func %s", f.Name)
 			}
+		}
+	}
+	for _, d := range m.Data {
+		if d != nil && strings.HasPrefix(d.Name, "$go.fieldNameData.") {
+			t.Fatalf("field name blob %s should be pruned when Field is unused", d.Name)
 		}
 	}
 }

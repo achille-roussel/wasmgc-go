@@ -622,18 +622,20 @@ func collectRefsExpr(e Expr, markFn, markGl func(string)) {
 }
 
 // IsReflectCallAPI reports reflect.Value.Call / CallSlice and itab wrappers
-// for those methods ($go.wrap.…reflect_Value….Call). RefFunc into these must
-// not keep Call live: its closed-universe type-switch interns $go.func.*
-// signatures even when fmt never calls Call (stdlib14 size recovery).
+// for those methods. Shared wrap names are $go.wrap.<conc>.<methodIR> (no
+// iface key), e.g. $go.wrap.reflect_Value.reflect_Value_Call. RefFunc into
+// these must not keep Call live: its closed-universe type-switch interns
+// $go.func.* signatures even when fmt never calls Call (stdlib14 size recovery).
 func IsReflectCallAPI(name string) bool {
 	switch name {
 	case "reflect.Value.Call", "reflect.Value.CallSlice":
 		return true
 	}
-	if !strings.Contains(name, "reflect_Value") && !strings.Contains(name, "reflect.Value") {
+	if !strings.HasSuffix(name, ".Call") && !strings.HasSuffix(name, ".CallSlice") &&
+		!strings.HasSuffix(name, "_Call") && !strings.HasSuffix(name, "_CallSlice") {
 		return false
 	}
-	return strings.HasSuffix(name, ".Call") || strings.HasSuffix(name, ".CallSlice")
+	return strings.Contains(name, "reflect_Value") || strings.Contains(name, "reflect.Value")
 }
 
 // Legacy helpers kept for any external callers / tests that used the old names.

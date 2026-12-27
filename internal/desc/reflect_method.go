@@ -38,10 +38,14 @@ func isReflectMethodAPI(name string) bool {
 		"reflect.(*rtype).Method", "reflect.(*rtype).MethodByName", "reflect.(*rtype).NumMethod":
 		return true
 	}
-	// itab wrappers: $go.wrap.reflect_Type.… .Method / .MethodByName / .NumMethod
+	// itab wrappers: shared $go.wrap.<conc>.<methodIR> (e.g.
+	// $go.wrap.ptr_reflect_rtype.reflect__ptr_rtype__Method) or legacy
+	// $go.wrap.reflect_Type.… .Method forms.
 	if strings.Contains(name, "reflect") {
 		if strings.HasSuffix(name, ".Method") || strings.HasSuffix(name, ".MethodByName") ||
-			strings.HasSuffix(name, ".NumMethod") {
+			strings.HasSuffix(name, ".NumMethod") ||
+			strings.HasSuffix(name, "_Method") || strings.HasSuffix(name, "_MethodByName") ||
+			strings.HasSuffix(name, "_NumMethod") {
 			return true
 		}
 	}

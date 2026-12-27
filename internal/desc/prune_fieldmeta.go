@@ -11,7 +11,7 @@ import (
 // runtime.ReflectStructFieldName / ReflectStructFieldTag are no longer in
 // the module. Call after PruneUnreachable so Field/FieldByName DCE has
 // removed those helpers; follow with another PruneUnreachable so the
-// per-type name funcs and $go.fieldNameData.* segments die.
+// per-type name stubs and $go.fieldNameData.* segments die.
 //
 // fmt %v struct printing uses getField only; %+v/%#v and encoding/json keep
 // ReflectStructFieldName alive. Comparable no longer calls Field().

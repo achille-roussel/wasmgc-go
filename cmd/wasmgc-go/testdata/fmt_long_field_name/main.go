@@ -6,8 +6,8 @@ import (
 	"strings"
 )
 
-// Four fields so emitFieldNameFunc would prefer the packed u8-len blob;
-// one name exceeds 255 bytes and must not be truncated.
+// Four fields with one name exceeding 255 bytes; fieldNames blobs use
+// u32-len encoding so the name must not be truncated.
 type S struct {
 	A                                                                                                                                                                                                                                                                    int
 	B                                                                                                                                                                                                                                                                    int

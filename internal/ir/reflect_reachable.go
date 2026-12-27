@@ -271,7 +271,6 @@ func refFuncsInRegion(r Region) []string {
 	return out
 }
 
-
 // nonEmptyIfaceKeysFromItabs collects interface TypeKeys from $go.itab.I.@.C
 // globals (excluding any / interface{}).
 func nonEmptyIfaceKeysFromItabs(m *Module) map[string]bool {

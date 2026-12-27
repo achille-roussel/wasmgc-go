@@ -1631,7 +1631,7 @@ func (g *gen) fillReflectStructFieldName() {
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	i := &ir.Var{Name: "i", Typ: ir.TypeI32}
-	if g.mod.LookupType("$go.extra.struct") == nil {
+	if g.mod.LookupType("$go.extra.struct") == nil || g.mod.LookupType("$go.fn.fieldName") == nil {
 		g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{&ir.Ref{Named: "$go.string"}}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}},
 		}})

@@ -2516,18 +2516,20 @@ func (g *gen) emitItab(it *itabRec) error {
 }
 
 func (g *gen) ensureWrapper(it *itabRec, m *types.Func, idx int) (string, error) {
-	name := "$go.wrap." + sanitize(it.ifaceKey) + "." + sanitize(it.concKey) + "." + m.Name()
-	if g.wrappers[name] || g.mod.LookupFunc(name) != nil {
-		return name, nil
-	}
-	g.wrappers[name] = true
-
 	concrete := it.concrete
 	if concrete == nil {
 		// rtlink-appended types (e.g. runtime.makeSliceError) are not in
 		// prog.Packages, so concrete is unset. If PackageHigh/AppendFiles
 		// already lowered the method, emit a thin cast+call wrapper.
+		// Share across ifaces: key by concrete + method name (body is iface-free).
+		name := wrapThunkName(it.concKey, it.concKey+"."+m.Name())
+		if g.wrappers[name] || g.mod.LookupFunc(name) != nil {
+			sigName := "$go.ifacefn." + sanitize(it.ifaceKey) + "." + m.Name()
+			g.ensureIfaceFnType(sigName, m)
+			return name, nil
+		}
 		if w, ok := g.ensureWrapperFromIR(it, m, name); ok {
+			g.wrappers[name] = true
 			return w, nil
 		}
 		return "", fmt.Errorf("desc: no concrete type for %s", it.concKey)
@@ -2544,9 +2546,18 @@ func (g *gen) ensureWrapper(it *itabRec, m *types.Func, idx int) (string, error)
 		return "", fmt.Errorf("desc: %s does not implement %s.%s", it.concKey, it.ifaceKey, m.Name())
 	}
 	fn := sel.Obj().(*types.Func)
-	recvPath := sel.Index() // embedding indices
+	// Share wrapper thunks across interfaces whenever the concrete method,
+	// receiver unbox path, and Wasm signature match. Name by concrete + method
+	// IR symbol (not iface) so output is deterministic and Dedup sees one copy.
+	name := wrapThunkName(it.concKey, methodIRName(fn))
 	sigName := "$go.ifacefn." + sanitize(it.ifaceKey) + "." + m.Name()
 	g.ensureIfaceFnType(sigName, m)
+	if g.wrappers[name] || g.mod.LookupFunc(name) != nil {
+		g.wrappers[name] = true
+		return name, nil
+	}
+	g.wrappers[name] = true
+	recvPath := sel.Index() // embedding indices
 
 	data := &ir.Var{Name: "data", Typ: &ir.Ref{Null: true, Heap: ir.HeapAny}}
 	msig := m.Type().(*types.Signature)
@@ -3044,6 +3055,13 @@ func pkgIRPrefix(pkg *types.Package) string {
 		return pkg.Name()
 	}
 	return strings.ReplaceAll(path, "/", ".")
+}
+
+// wrapThunkName is the canonical $go.wrap.* symbol for an itab method thunk.
+// It deliberately omits the interface key so identical concrete-method wrappers
+// are shared across every interface that lists that method.
+func wrapThunkName(concKey, methodKey string) string {
+	return "$go.wrap." + sanitize(concKey) + "." + sanitize(methodKey)
 }
 
 func methodIRName(fn *types.Func) string {
