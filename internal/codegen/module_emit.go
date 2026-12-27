@@ -310,9 +310,20 @@ func (g *gen) constExpr(e ir.Expr, typ ir.Type) ([]byte, error) {
 }
 
 func (g *gen) emitData() error {
+	if len(g.m.Data) == 0 {
+		return nil
+	}
+	// One passive segment for all literals / packed tables: drops per-segment
+	// header tax, enables substring sharing, and keeps array.new_data indices
+	// as a single-byte LEB (0). data.drop is never emitted by this backend.
+	pool := buildDataPoolWithFreq(g.m.Data, countDataRefs(g.m))
+	idx := g.wm.AddPassiveData(pool.bytes)
 	for _, d := range g.m.Data {
-		idx := g.wm.AddPassiveData(d.Bytes)
+		if d == nil {
+			continue
+		}
 		g.data[d.Name] = idx
+		g.dataOff[d.Name] = pool.off[d.Name]
 	}
 	return nil
 }
@@ -579,4 +590,3 @@ func (g *gen) addDeclarativeRefFuncs() {
 		g.wm.AddDeclarativeFuncs(idxs...)
 	}
 }
-

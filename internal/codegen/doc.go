@@ -21,6 +21,13 @@
 // in IR module order. Function signatures are interned structurally.
 // Stream G should consume the same indexing.
 //
+// # Passive segments
+//
+// All IR passive data segments are packed into one Wasm data segment with
+// exact dedup and substring sharing. array.new_data sites use byte offsets
+// into that pool (dynamic IR offsets are adjusted by the pooled base).
+// data.drop is not emitted.
+//
 // # Region walk
 //
 // seq / block / loop / if / switch(dense→br_table) / dispatch map 1:1 to

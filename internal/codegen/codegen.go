@@ -72,6 +72,7 @@ func newGen(m *ir.Module, opts Options) *gen {
 		funcs:   make(map[string]uint32),
 		globals: make(map[string]uint32),
 		data:    make(map[string]uint32),
+		dataOff: make(map[string]int),
 	}
 }
 
@@ -83,7 +84,8 @@ type gen struct {
 
 	funcs   map[string]uint32 // IR func name → wasm func index
 	globals map[string]uint32
-	data    map[string]uint32
+	data    map[string]uint32 // IR data name → wasm data segment index (pooled → 0)
+	dataOff map[string]int    // IR data name → byte offset into pooled segment
 
 	// Host import function indices (filled before defined funcs).
 	importWrite uint32

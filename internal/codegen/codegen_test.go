@@ -134,6 +134,155 @@ func TestTypeInternDeterministic(t *testing.T) {
 	}
 }
 
+func TestPassiveDataPooling_singleSegment(t *testing.T) {
+	src := `low
+type $go.bytes array mut i8
+type $go.string struct {
+  data ref $go.bytes
+  start i32
+  len i32
+}
+
+func export "run" main.run() {
+  var s ref $go.string
+  var t ref $go.string
+  %d0 = array.new_data $go.bytes $lit0
+  s = struct.new $go.string %d0, 0, 5
+  %d1 = array.new_data $go.bytes $lit1
+  t = struct.new $go.string %d1, 0, 6
+  call runtime.printstring(s)
+  call runtime.printnl()
+  call runtime.printstring(t)
+  call runtime.printnl()
+  return
+}
+
+data $lit0 "hello"
+data $lit1 "hello!"
+`
+	m, err := ir.Parse("pool.ir", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := codegen.PrepareForCodegen(m); err != nil {
+		t.Fatal(err)
+	}
+	b, err := codegen.Module(m, codegen.Options{SynthPrintRuntime: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countDataSegments(t, b); n != 1 {
+		t.Fatalf("want 1 pooled passive data segment, got %d", n)
+	}
+	validateWasm(t, b)
+	runNode(t, b, "hello\nhello!\n", 0)
+}
+
+func TestPassiveDataPooling_dynamicOffset(t *testing.T) {
+	src := `low
+type $go.bytes array mut i8
+
+func export "run" main.run() {
+  var a refnull $go.bytes
+  var b refnull $go.bytes
+  a = array.new_data $go.bytes $lit0
+  b = array.new_data $go.bytes $lit1
+  return
+}
+
+data $lit0 "xxxx"
+data $lit1 "yyy"
+`
+	m, err := ir.Parse("pool_dyn.ir", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Give $lit1 an explicit (offset, size) relative to its IR segment; codegen
+	// must add the pooled base so the load still reads "yyy".
+	for _, f := range m.Funcs {
+		walkAssignArrayNewData(f.Body, func(in *ir.Instr) {
+			if in.Data == "$lit1" {
+				in.Args = []ir.Expr{
+					&ir.Const{Op: ir.OpI32Const, I64: 0},
+					&ir.Const{Op: ir.OpI32Const, I64: 3},
+				}
+			}
+		})
+	}
+	m.Low = true
+	b, err := codegen.Module(m, codegen.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countDataSegments(t, b); n != 1 {
+		t.Fatalf("want 1 pooled segment, got %d", n)
+	}
+	validateWasm(t, b)
+	runNode(t, b, "", 0)
+}
+
+func countDataSegments(t *testing.T, bin []byte) int {
+	t.Helper()
+	if len(bin) < 8 || string(bin[:4]) != "\x00asm" {
+		t.Fatalf("not a wasm binary")
+	}
+	i := 8
+	for i < len(bin) {
+		sid := bin[i]
+		i++
+		size, ni := readLEBU32(bin, i)
+		i = ni
+		body := bin[i : i+int(size)]
+		i += int(size)
+		if sid != 11 { // SectionData
+			continue
+		}
+		n, _ := readLEBU32(body, 0)
+		return int(n)
+	}
+	return 0
+}
+
+func readLEBU32(b []byte, i int) (uint32, int) {
+	var v uint32
+	var shift uint
+	for {
+		x := b[i]
+		i++
+		v |= uint32(x&0x7f) << shift
+		if x < 0x80 {
+			return v, i
+		}
+		shift += 7
+	}
+}
+
+func walkAssignArrayNewData(r ir.Region, fn func(*ir.Instr)) {
+	if r == nil {
+		return
+	}
+	switch r := r.(type) {
+	case *ir.Seq:
+		for _, s := range r.Stmts {
+			switch s := s.(type) {
+			case *ir.Assign:
+				if in, ok := s.Rhs.(*ir.Instr); ok && in.Op == ir.OpArrayNewData {
+					fn(in)
+				}
+			case ir.Region:
+				walkAssignArrayNewData(s, fn)
+			}
+		}
+	case *ir.Block:
+		walkAssignArrayNewData(r.Body, fn)
+	case *ir.Loop:
+		walkAssignArrayNewData(r.Body, fn)
+	case *ir.If:
+		walkAssignArrayNewData(r.Then, fn)
+		walkAssignArrayNewData(r.Else, fn)
+	}
+}
+
 func validateWasm(t *testing.T, b []byte) {
 	t.Helper()
 	dir := t.TempDir()

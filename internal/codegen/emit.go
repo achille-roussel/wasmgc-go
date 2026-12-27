@@ -839,7 +839,62 @@ func (fe *funcEmitter) emitName(n *ir.Name) error {
 	return fmt.Errorf("undefined name %s", name)
 }
 
+// emitArrayNewData emits array.new_data against the pooled passive segment.
+// IR segment-relative offsets (including dynamic ones from $go.stringFromPool)
+// are adjusted by the pooled base so payload bytes stay correct.
+func (fe *funcEmitter) emitArrayNewData(in *ir.Instr) error {
+	idx, err := fe.g.typeIndexOf(in.Type)
+	if err != nil {
+		return err
+	}
+	di, ok := fe.g.data[in.Data]
+	if !ok {
+		return fmt.Errorf("array.new_data unknown data %s", in.Data)
+	}
+	base := fe.g.dataOff[in.Data]
+	// Spec: stack operands are (offset, size) — size is element count.
+	switch len(in.Args) {
+	case 0:
+		// Whole IR segment at its pooled placement.
+		fe.enc.I32Const(int32(base))
+		n := 0
+		if seg := fe.g.m.LookupData(in.Data); seg != nil {
+			n = len(seg.Bytes)
+			if es := arrayElemByteSize(in.Type); es > 1 {
+				n /= es
+			}
+		}
+		fe.enc.I32Const(int32(n))
+	case 2:
+		// Fold pooled base into a constant offset when possible so we emit
+		// one i32.const instead of (const 0; const base; i32.add).
+		if c, ok := in.Args[0].(*ir.Const); ok && c.Op == ir.OpI32Const {
+			fe.enc.I32Const(int32(c.I64) + int32(base))
+		} else {
+			if err := fe.emitExpr(in.Args[0]); err != nil {
+				return err
+			}
+			if base != 0 {
+				fe.enc.I32Const(int32(base))
+				fe.enc.I32Add()
+			}
+		}
+		if err := fe.emitExpr(in.Args[1]); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("array.new_data wants 0 or 2 args, got %d", len(in.Args))
+	}
+	fe.enc.ArrayNewData(idx, di)
+	return nil
+}
+
 func (fe *funcEmitter) emitInstr(in *ir.Instr) error {
+	// array.new_data may need to add a pooled base offset to a dynamic
+	// segment-relative offset; emit its operands explicitly.
+	if in.Op == ir.OpArrayNewData {
+		return fe.emitArrayNewData(in)
+	}
 	// Emit args first (stack order).
 	for _, a := range in.Args {
 		if err := fe.emitExpr(a); err != nil {
@@ -1233,30 +1288,6 @@ func (fe *funcEmitter) emitInstr(in *ir.Instr) error {
 			n = uint32(in.I32)
 		}
 		fe.enc.ArrayNewFixed(idx, n)
-	case ir.OpArrayNewData:
-		idx, err := fe.g.typeIndexOf(in.Type)
-		if err != nil {
-			return err
-		}
-		di, ok := fe.g.data[in.Data]
-		if !ok {
-			return fmt.Errorf("array.new_data unknown data %s", in.Data)
-		}
-		// Spec: stack operands are (offset, size) — size is element count.
-		// When IR omits them, use the whole segment (bytes ÷ element width).
-		if len(in.Args) == 0 {
-			seg := fe.g.m.LookupData(in.Data)
-			fe.enc.I32Const(0)
-			n := 0
-			if seg != nil {
-				n = len(seg.Bytes)
-				if es := arrayElemByteSize(in.Type); es > 1 {
-					n /= es
-				}
-			}
-			fe.enc.I32Const(int32(n))
-		}
-		fe.enc.ArrayNewData(idx, di)
 	case ir.OpArrayGet:
 		idx, err := fe.g.typeIndexOf(in.Type)
 		if err != nil {
@@ -1357,4 +1388,3 @@ func (fe *funcEmitter) emitInstr(in *ir.Instr) error {
 	}
 	return nil
 }
-
