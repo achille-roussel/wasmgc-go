@@ -112,29 +112,10 @@ func (g *gen) ensureExtraShapes() {
 			Results: []ir.Type{anyT},
 		})
 	}
-	// fieldType/Name/Tag are funcrefs: Wasm constant initializers forbid
-	// array.new_data, and embedding field-type global.gets in type inits
-	// creates cycles (A↔*B) that break global ordering. Name/tag stubs are
-	// thin loaders into a shared u32-len walker; fieldType stays a compact
-	// if-chain (CompactReflectTables packs large ones later).
-	g.mod.InternType(&ir.TypeDef{
-		Name:    "$go.fn.fieldType",
-		Kind:    ir.TypeFunc,
-		Params:  []ir.Type{ir.TypeI32},
-		Results: []ir.Type{&ir.Ref{Named: "$go.type"}},
-	})
-	g.mod.InternType(&ir.TypeDef{
-		Name:    "$go.fn.fieldName",
-		Kind:    ir.TypeFunc,
-		Params:  []ir.Type{ir.TypeI32},
-		Results: []ir.Type{&ir.Ref{Named: "$go.string"}},
-	})
-	g.mod.InternType(&ir.TypeDef{
-		Name:    "$go.fn.fieldTag",
-		Kind:    ir.TypeFunc,
-		Params:  []ir.Type{ir.TypeI32},
-		Results: []ir.Type{&ir.Ref{Named: "$go.string"}},
-	})
+	// Field Name/Tag/Type metadata lives in module-level tables keyed by
+	// typeID (see fieldmeta_tab.go). Wasm forbids array.new_data and cyclic
+	// field-type global.gets in type global inits, so extras only store
+	// typeID; shared ReflectStructField* helpers scan the tables at runtime.
 	// anonBits: bit i set ⇒ field i is embedded (go/types Var.Embedded).
 	// Only when ReflectStructFieldAnonymous is live (json AnonymousFields);
 	// omitting the i32 keeps println / empty_main type sections small.
@@ -145,6 +126,7 @@ func (g *gen) ensureExtraShapes() {
 		structExtraFields = append(structExtraFields, ir.Field{Name: "anonBits", Type: ir.TypeI32})
 	}
 	structExtraFields = append(structExtraFields,
+		ir.Field{Name: "typeID", Type: ir.TypeI32},
 		ir.Field{Name: "getField", Type: &ir.Ref{Named: "$go.fn.getField"}},
 		ir.Field{Name: "setField", Type: &ir.Ref{Named: "$go.fn.setField"}},
 	)
@@ -155,11 +137,6 @@ func (g *gen) ensureExtraShapes() {
 			Name: "addrField", Type: &ir.Ref{Named: "$go.fn.addrField"},
 		})
 	}
-	structExtraFields = append(structExtraFields,
-		ir.Field{Name: "fieldType", Type: &ir.Ref{Named: "$go.fn.fieldType"}},
-		ir.Field{Name: "fieldName", Type: &ir.Ref{Named: "$go.fn.fieldName"}},
-		ir.Field{Name: "fieldTag", Type: &ir.Ref{Named: "$go.fn.fieldTag"}},
-	)
 	// Freeze shape once interned: Populate runs twice, and callsFunc can flip
 	// after wrappers/helpers grow reachability. Rewriting Fields then left
 	// already-emitted struct.new args short → wasm validate
@@ -274,7 +251,7 @@ func (g *gen) needsFieldByIndex() bool {
 	live := g.reachableFuncs()
 	for name := range live {
 		if name == "reflect.(*rtype).FieldByIndex" ||
-			strings.HasSuffix(name, ".FieldByIndex") && strings.Contains(name, "rtype") {
+			(reflectNameHasSuffix(name, "FieldByIndex") && strings.Contains(name, "rtype")) {
 			g.fieldByIndex = true
 			return true
 		}
@@ -374,11 +351,18 @@ func isReflectFuncParamAPI(name string) bool {
 		"runtime.ReflectFuncIn", "runtime.ReflectFuncOut":
 		return true
 	}
-	if strings.Contains(name, "reflect_rtype") || strings.Contains(name, "reflect.rtype") {
-		return strings.HasSuffix(name, ".NumIn") || strings.HasSuffix(name, ".NumOut") ||
-			strings.HasSuffix(name, ".In") || strings.HasSuffix(name, ".Out")
+	if strings.Contains(name, "reflect_rtype") || strings.Contains(name, "reflect.rtype") ||
+		strings.Contains(name, "reflect_Type") {
+		return reflectNameHasSuffix(name, "NumIn") || reflectNameHasSuffix(name, "NumOut") ||
+			reflectNameHasSuffix(name, "In") || reflectNameHasSuffix(name, "Out")
 	}
 	return false
+}
+
+// reflectNameHasSuffix matches both legacy ".Method" and shared-wrap
+// "_Method" forms (sanitize turns dots into underscores in methodIRName).
+func reflectNameHasSuffix(name, method string) bool {
+	return strings.HasSuffix(name, "."+method) || strings.HasSuffix(name, "_"+method)
 }
 
 func callRefIsReflectFuncParam(in *ir.Instr) bool {
@@ -493,12 +477,7 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 	if g.needsPerTypeSetField() {
 		setFn = g.emitSetFieldFunc(tr, st, wasmName)
 	}
-	ftFn := g.emitFieldTypeFunc(tr, fields)
-	fnFn := g.emitFieldNameStub(tr, fields)
-	tagFn := g.emitFieldTagStub(tr, st, fields)
-	if !structHasTags(st, fields) {
-		tagFn = g.sharedEmptyFieldTagStub()
-	}
+	g.recordStructFieldMeta(tr, st, fields)
 	// Match frozen $go.extra.struct fields (not live needs*) so args stay
 	// aligned with the type section across Populate passes.
 	exTd := g.mod.LookupType("$go.extra.struct")
@@ -514,6 +493,9 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 		}
 		args = append(args, &ir.Const{Op: ir.OpI32Const, I64: anonBits})
 	}
+	if extraHasField(exTd, "typeID") {
+		args = append(args, &ir.Const{Op: ir.OpI32Const, I64: int64(tr.id)})
+	}
 	args = append(args,
 		&ir.Instr{Op: ir.OpRefFunc, Func: getFn},
 		&ir.Instr{Op: ir.OpRefFunc, Func: setFn},
@@ -525,11 +507,6 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 		}
 		args = append(args, &ir.Instr{Op: ir.OpRefFunc, Func: addrFn})
 	}
-	args = append(args,
-		&ir.Instr{Op: ir.OpRefFunc, Func: ftFn},
-		&ir.Instr{Op: ir.OpRefFunc, Func: fnFn},
-		&ir.Instr{Op: ir.OpRefFunc, Func: tagFn},
-	)
 	return &ir.Instr{
 		Op:   ir.OpStructNew,
 		Type: &ir.Ref{Named: "$go.extra.struct"},
@@ -537,233 +514,90 @@ func (g *gen) emitStructExtra(tr *typeRec) ir.Expr {
 	}
 }
 
-// emitFieldTypeFunc emits $go.fieldType.<key>(i) → ref $go.type. Bodies live
-// in functions (not type global inits) so cyclic structs stay valid Wasm and
-// Instantiated fold can stub non-ReflectReachable helpers.
-func (g *gen) emitFieldTypeFunc(tr *typeRec, fields []*types.Var) string {
-	name := "$go.fieldType." + sanitize(tr.key)
-	if g.mod.LookupFunc(name) != nil {
-		return name
+// recordAllStructFieldMeta rebuilds field-meta table rows for every struct
+// type. Needed on re-Populate when emitTypeGlobal skips already-emitted
+// descriptors (and thus skips emitStructExtra).
+func (g *gen) recordAllStructFieldMeta() {
+	keys := make([]string, 0, len(g.types))
+	for k := range g.types {
+		keys = append(keys, k)
 	}
-	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
-	typeTy := &ir.Ref{Named: "$go.type"}
-	var chain ir.Stmt = &ir.Return{Results: []ir.Expr{
-		&ir.Instr{Op: ir.OpGlobalGet, Global: tr.global}, // fallback
-	}}
-	for li := len(fields) - 1; li >= 0; li-- {
-		fk := TypeKey(fields[li].Type())
-		g.needTypeKey(fk)
-		chain = &ir.If{
-			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
-				&ir.Name{Raw: "i", Var: idx},
-				&ir.Const{Op: ir.OpI32Const, I64: int64(li)},
-			}},
-			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{
-				&ir.Instr{Op: ir.OpGlobalGet, Global: "$go.type." + fk},
-			}}}},
-			Else: &ir.Seq{Stmts: []ir.Stmt{chain}},
+	sortStrings(keys)
+	for _, k := range keys {
+		tr := g.types[k]
+		if tr == nil || !tr.descOK || tr.kind != KindStruct || tr.id < 0 {
+			continue
 		}
+		st, _ := g.structShape(tr)
+		if st == nil {
+			continue
+		}
+		var fields []*types.Var
+		for i := 0; i < st.NumFields(); i++ {
+			fields = append(fields, st.Field(i))
+		}
+		g.recordStructFieldMeta(tr, st, fields)
 	}
-	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
-		Name:    name,
-		Params:  []*ir.Var{idx},
-		Results: []ir.Type{typeTy},
-		Body:    &ir.Seq{Stmts: []ir.Stmt{chain, &ir.Unreachable{}}},
-	})
-	return name
 }
 
-const fieldNameShared = "$go.fieldName.shared"
-const fieldTagShared = "$go.fieldTag.shared"
-
-// emitFieldNameStub emits a thin (i)→string stub that loads the packed name
-// blob and calls the shared u32-len walker.
-func (g *gen) emitFieldNameStub(tr *typeRec, fields []*types.Var) string {
-	name := "$go.fieldName." + sanitize(tr.key)
-	if g.mod.LookupFunc(name) != nil {
-		return name
+// recordStructFieldMeta accumulates name/tag/type-id table rows and
+// StructFieldGoKeys for Instantiated analysis.
+func (g *gen) recordStructFieldMeta(tr *typeRec, st *types.Struct, fields []*types.Var) {
+	if tr == nil || tr.id < 0 {
+		return
 	}
 	names := make([]string, len(fields))
+	tags := make([]string, len(fields))
+	fids := make([]int32, len(fields))
+	goKeys := make([]string, 0, len(fields))
 	for i, f := range fields {
 		names[i] = f.Name()
-	}
-	dataName := g.ensureFieldStringBlob("$go.fieldNameData."+sanitize(tr.key), names)
-	g.emitSharedFieldStringWalker(fieldNameShared)
-	g.emitFieldStringStub(name, dataName, fieldNameShared)
-	return name
-}
-
-// emitFieldTagStub is the tag counterpart of emitFieldNameStub.
-func (g *gen) emitFieldTagStub(tr *typeRec, st *types.Struct, fields []*types.Var) string {
-	name := "$go.fieldTag." + sanitize(tr.key)
-	if g.mod.LookupFunc(name) != nil {
-		return name
-	}
-	tags := make([]string, len(fields))
-	for i := range fields {
 		if i < st.NumFields() {
 			tags[i] = st.Tag(i)
 		}
+		fk := TypeKey(f.Type())
+		goKeys = append(goKeys, fk)
+		ft := g.types[fk]
+		if ft == nil {
+			g.needTypeKey(fk)
+			ft = g.types[fk]
+		}
+		if ft != nil && ft.id >= 0 {
+			fids[i] = ft.id
+		} else {
+			fids[i] = -1
+		}
 	}
-	dataName := g.ensureFieldStringBlob("$go.fieldTagData."+sanitize(tr.key), tags)
-	g.emitSharedFieldStringWalker(fieldTagShared)
-	g.emitFieldStringStub(name, dataName, fieldTagShared)
-	return name
-}
+	if g.mod.StructFieldGoKeys == nil {
+		g.mod.StructFieldGoKeys = map[string][]string{}
+	}
+	g.mod.StructFieldGoKeys[tr.key] = goKeys
 
-func (g *gen) sharedEmptyFieldTagStub() string {
-	const name = "$go.fieldTag.empty"
-	if g.mod.LookupFunc(name) != nil {
-		return name
+	// Replace prior entries for this type id (Populate may re-emit).
+	replaceStringEntry := func(list *[]fieldStringEntry, blob []byte) {
+		for i, e := range *list {
+			if e.id == tr.id {
+				(*list)[i].blob = blob
+				return
+			}
+		}
+		*list = append(*list, fieldStringEntry{id: tr.id, blob: blob})
 	}
-	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
-	strTy := &ir.Ref{Named: "$go.string"}
-	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
-		Name:    name,
-		Params:  []*ir.Var{idx},
-		Results: []ir.Type{strTy},
-		Body: &ir.Seq{Stmts: []ir.Stmt{
-			&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}},
-		}},
-	})
-	return name
-}
-
-func (g *gen) ensureFieldStringBlob(dataName string, strs []string) string {
-	blob := packFieldStringBlob(strs)
-	if d := g.mod.LookupData(dataName); d != nil {
-		d.Bytes = blob
-		return dataName
+	replaceStringEntry(&g.fieldNameEntries, packFieldStringBlob(names))
+	if structHasTags(st, fields) {
+		replaceStringEntry(&g.fieldTagEntries, packFieldStringBlob(tags))
 	}
-	g.mod.Data = append(g.mod.Data, &ir.Data{Name: dataName, Bytes: blob})
-	return dataName
-}
-
-func (g *gen) emitFieldStringStub(fnName, dataName, shared string) {
-	if g.mod.LookupFunc(fnName) != nil {
-		return
+	replaced := false
+	for i, e := range g.fieldTypeEntries {
+		if e.id == tr.id {
+			g.fieldTypeEntries[i].fieldIDs = fids
+			replaced = true
+			break
+		}
 	}
-	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
-	strTy := &ir.Ref{Named: "$go.string"}
-	bytesTy := &ir.Ref{Named: "$go.bytes"}
-	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
-		Name:    fnName,
-		Params:  []*ir.Var{idx},
-		Results: []ir.Type{strTy},
-		Body: &ir.Seq{Stmts: []ir.Stmt{
-			&ir.Return{Results: []ir.Expr{&ir.Instr{
-				Op:   ir.OpCall,
-				Func: shared,
-				Type: strTy,
-				Args: []ir.Expr{
-					&ir.Instr{Op: ir.OpArrayNewData, Type: bytesTy, Data: dataName},
-					&ir.Name{Raw: "i", Var: idx},
-				},
-			}}},
-		}},
-	})
-}
-
-// emitSharedFieldStringWalker emits (blob, i)→string walking u32-len records.
-func (g *gen) emitSharedFieldStringWalker(name string) {
-	if g.mod.LookupFunc(name) != nil {
-		return
+	if !replaced {
+		g.fieldTypeEntries = append(g.fieldTypeEntries, fieldTypeEntry{id: tr.id, fieldIDs: fids})
 	}
-	bytesTy := &ir.Ref{Named: "$go.bytes"}
-	strTy := &ir.Ref{Named: "$go.string"}
-	blob := &ir.Var{Name: "blob", Typ: bytesTy}
-	idx := &ir.Var{Name: "i", Typ: ir.TypeI32}
-	off := &ir.Var{Name: "off", Typ: ir.TypeI32}
-	j := &ir.Var{Name: "j", Typ: ir.TypeI32}
-	n := &ir.Var{Name: "n", Typ: ir.TypeI32}
-	empty := g.stringConstExpr("")
-	loadU8 := func(at ir.Expr) ir.Expr {
-		return &ir.Instr{Op: ir.OpArrayGetU, Type: bytesTy, Args: []ir.Expr{
-			&ir.Name{Raw: "blob", Var: blob}, at,
-		}}
-	}
-	loadU32 := &ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
-		loadU8(&ir.Name{Raw: "off", Var: off}),
-		&ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
-			&ir.Instr{Op: ir.OpI32Shl, Args: []ir.Expr{
-				loadU8(&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
-					&ir.Name{Raw: "off", Var: off}, &ir.Const{Op: ir.OpI32Const, I64: 1},
-				}}),
-				&ir.Const{Op: ir.OpI32Const, I64: 8},
-			}},
-			&ir.Instr{Op: ir.OpI32Or, Args: []ir.Expr{
-				&ir.Instr{Op: ir.OpI32Shl, Args: []ir.Expr{
-					loadU8(&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
-						&ir.Name{Raw: "off", Var: off}, &ir.Const{Op: ir.OpI32Const, I64: 2},
-					}}),
-					&ir.Const{Op: ir.OpI32Const, I64: 16},
-				}},
-				&ir.Instr{Op: ir.OpI32Shl, Args: []ir.Expr{
-					loadU8(&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
-						&ir.Name{Raw: "off", Var: off}, &ir.Const{Op: ir.OpI32Const, I64: 3},
-					}}),
-					&ir.Const{Op: ir.OpI32Const, I64: 24},
-				}},
-			}},
-		}},
-	}}
-	loopBody := &ir.Seq{Stmts: []ir.Stmt{
-		&ir.Br{Label: "$fn.break", Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{
-			&ir.Name{Raw: "j", Var: j},
-			&ir.Name{Raw: "i", Var: idx},
-		}}},
-		&ir.Assign{Lhs: []ir.Dest{{Name: "n", Var: n}}, Rhs: loadU32},
-		&ir.Assign{Lhs: []ir.Dest{{Name: "off", Var: off}}, Rhs: &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
-			&ir.Name{Raw: "off", Var: off},
-			&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
-				&ir.Const{Op: ir.OpI32Const, I64: 4},
-				&ir.Name{Raw: "n", Var: n},
-			}},
-		}}},
-		&ir.Assign{Lhs: []ir.Dest{{Name: "j", Var: j}}, Rhs: &ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
-			&ir.Name{Raw: "j", Var: j},
-			&ir.Const{Op: ir.OpI32Const, I64: 1},
-		}}},
-		&ir.Br{Label: "$fn.loop"},
-	}}
-	body := &ir.Seq{Stmts: []ir.Stmt{
-		&ir.VarDef{Var: off}, &ir.VarDef{Var: j}, &ir.VarDef{Var: n},
-		&ir.If{
-			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "blob", Var: blob}}},
-			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{empty}}}},
-		},
-		&ir.If{
-			Cond: &ir.Instr{Op: ir.OpI32Eq, Args: []ir.Expr{
-				&ir.Instr{Op: ir.OpArrayLen, Type: bytesTy, Args: []ir.Expr{&ir.Name{Raw: "blob", Var: blob}}},
-				&ir.Const{Op: ir.OpI32Const, I64: 0},
-			}},
-			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{empty}}}},
-		},
-		&ir.Assign{Lhs: []ir.Dest{{Name: "off", Var: off}}, Rhs: &ir.Const{Op: ir.OpI32Const, I64: 0}},
-		&ir.Assign{Lhs: []ir.Dest{{Name: "j", Var: j}}, Rhs: &ir.Const{Op: ir.OpI32Const, I64: 0}},
-		&ir.Block{Name: "$fn.break", Body: &ir.Seq{Stmts: []ir.Stmt{
-			&ir.Loop{Name: "$fn.loop", Body: loopBody},
-		}}},
-		&ir.Assign{Lhs: []ir.Dest{{Name: "n", Var: n}}, Rhs: loadU32},
-		&ir.Return{Results: []ir.Expr{&ir.Instr{
-			Op:   ir.OpStructNew,
-			Type: strTy,
-			Args: []ir.Expr{
-				&ir.Name{Raw: "blob", Var: blob},
-				&ir.Instr{Op: ir.OpI32Add, Args: []ir.Expr{
-					&ir.Name{Raw: "off", Var: off},
-					&ir.Const{Op: ir.OpI32Const, I64: 4},
-				}},
-				&ir.Name{Raw: "n", Var: n},
-			},
-		}}},
-	}}
-	g.mod.Funcs = append(g.mod.Funcs, &ir.Func{
-		Name:    name,
-		Params:  []*ir.Var{blob, idx},
-		Results: []ir.Type{strTy},
-		Body:    body,
-	})
 }
 
 // packFieldStringBlob encodes strings as u32le(len)+bytes each so names/tags

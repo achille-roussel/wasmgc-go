@@ -26,9 +26,11 @@ func CompactReflectTables(m *ir.Module) {
 	}
 	typeAtOK := compactReflectTypeAt(m)
 	compactReflectPointerTo(m)
-	if typeAtOK {
-		packFieldMetaTables(m)
-	}
+	// Field-name/tag tables are already installed during Populate.
+	// Field-type tables need ReflectTypeAt densification when available,
+	// otherwise a global.get dispatch fallback.
+	packFieldMetaTables(m)
+	_ = typeAtOK
 }
 
 func ensureTypeArr(m *ir.Module) {
@@ -385,17 +387,24 @@ func pointerToArmsFromModule(m *ir.Module) []ptrArm {
 	return arms
 }
 
-// packFieldMetaTables collapses large per-type $go.fieldType.* if-chains into
-// thin calls to a shared table walker. fieldName.* that are already packed
-// data walkers are left alone; if-chain fieldName funcs become thin redirects.
+// packFieldMetaTables used to collapse per-type $go.fieldType.* if-chains.
+// Field metadata is now emitted as type-id tables during Populate
+// ($go.fieldType.tab / $go.fieldName.tab / $go.fieldTag.tab); only legacy
+// stub funcs (if any remain) are packed here.
 func packFieldMetaTables(m *ir.Module) {
 	packFieldTypeStubs(m)
+	finalizeFieldTypeTab(m)
+	PruneDeadFieldMetaTables(m)
 }
 
 const fieldTypeShared = "$go.fieldType.shared"
 const fieldTypeTab = "$go.fieldType.tab"
 
 func packFieldTypeStubs(m *ir.Module) {
+	// Populate already installed type-id tables + $go.fieldType.at.
+	if m.LookupFunc(fieldTypeAtFn) != nil {
+		return
+	}
 	// Shared walker resolves field types via ReflectTypeAt dense indices.
 	// Requires the compacted array-backed ReflectTypeAt (gated by caller).
 	if m.LookupFunc("runtime.ReflectTypeAt") == nil || m.LookupGlobal(typeTableGlobal) == nil {

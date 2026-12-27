@@ -6,12 +6,11 @@ import (
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
 )
 
-// PruneUnusedFieldNames rewrites per-type $go.fieldName.* (and unused
-// fieldTag) slots on live $go.type.* extras to shared empty stubs when
+// PruneUnusedFieldNames clears field name/tag tables when
 // runtime.ReflectStructFieldName / ReflectStructFieldTag are no longer in
 // the module. Call after PruneUnreachable so Field/FieldByName DCE has
-// removed those helpers; follow with another PruneUnreachable so the
-// per-type name stubs and $go.fieldNameData.* segments die.
+// removed those helpers; follow with another PruneUnreachable so any
+// leftover table walkers die when unreferenced.
 //
 // fmt %v struct printing uses getField only; %+v/%#v and encoding/json keep
 // ReflectStructFieldName alive. Comparable no longer calls Field().
@@ -24,14 +23,28 @@ func PruneUnusedFieldNames(m *ir.Module) {
 	if needNames && needTags {
 		return
 	}
-	emptyName := ""
-	emptyTag := ""
 	if !needNames {
-		emptyName = ensureSharedEmptyFieldName(m)
+		if d := m.LookupData(fieldNameTab); d != nil {
+			d.Bytes = packFieldStringTab(nil)
+		}
+		// Drop per-type legacy blobs if any remain from older pipelines.
+		for _, d := range m.Data {
+			if d != nil && strings.HasPrefix(d.Name, "$go.fieldNameData.") {
+				d.Bytes = nil
+			}
+		}
 	}
 	if !needTags {
-		emptyTag = ensureSharedEmptyFieldTag(m)
+		if d := m.LookupData(fieldTagTab); d != nil {
+			d.Bytes = packFieldStringTab(nil)
+		}
+		for _, d := range m.Data {
+			if d != nil && strings.HasPrefix(d.Name, "$go.fieldTagData.") {
+				d.Bytes = nil
+			}
+		}
 	}
+	// Legacy funcref shape: rewrite slots to empty stubs when still present.
 	exTd := m.LookupType("$go.extra.struct")
 	nameIdx, tagIdx := -1, -1
 	if exTd != nil {
@@ -47,6 +60,14 @@ func PruneUnusedFieldNames(m *ir.Module) {
 	if nameIdx < 0 && tagIdx < 0 {
 		return
 	}
+	emptyName := ""
+	emptyTag := ""
+	if !needNames && nameIdx >= 0 {
+		emptyName = ensureSharedEmptyFieldName(m)
+	}
+	if !needTags && tagIdx >= 0 {
+		emptyTag = ensureSharedEmptyFieldTag(m)
+	}
 	for _, g := range m.Globals {
 		if g == nil || !strings.HasPrefix(g.Name, "$go.type.") {
 			continue
@@ -55,7 +76,6 @@ func PruneUnusedFieldNames(m *ir.Module) {
 		if !ok || in.Op != ir.OpStructNew || len(in.Args) < 4 {
 			continue
 		}
-		// args: id, kind, name, extra
 		extra, ok := in.Args[3].(*ir.Instr)
 		if !ok || extra.Op != ir.OpStructNew {
 			continue

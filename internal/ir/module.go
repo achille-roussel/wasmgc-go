@@ -18,6 +18,11 @@ type Module struct {
 	// desc.Populate passes. The first pass may stub them before RuntimeOps
 	// makes SliceOf/PointerTo reachable; a later pass restores the bodies.
 	DynHelperBodies map[string]*Func
+	// StructFieldGoKeys maps a struct TypeKey → ordered field Go type keys.
+	// Populated by desc during emit so Instantiated / ReflectReachable can
+	// follow nested fields without parsing per-type $go.fieldType.* stubs
+	// (those stubs are replaced by module-level $go.fieldType.tab).
+	StructFieldGoKeys map[string][]string
 }
 
 // Global is a module-level mutable or immutable value.

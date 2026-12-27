@@ -626,16 +626,28 @@ func collectRefsExpr(e Expr, markFn, markGl func(string)) {
 // iface key), e.g. $go.wrap.reflect_Value.reflect_Value_Call. RefFunc into
 // these must not keep Call live: its closed-universe type-switch interns
 // $go.func.* signatures even when fmt never calls Call (stdlib14 size recovery).
+//
+// Underscore suffixes (_Call / _CallSlice) apply only to $go.wrap.* names.
+// Method-expression wrappers such as $go.reflect.mexpr.…reflect_Value_Call
+// must stay live when runtime.ReflectMethodFunc holds ref.func to them
+// (GOROOT/test reflectmethod7).
 func IsReflectCallAPI(name string) bool {
 	switch name {
 	case "reflect.Value.Call", "reflect.Value.CallSlice":
 		return true
 	}
-	if !strings.HasSuffix(name, ".Call") && !strings.HasSuffix(name, ".CallSlice") &&
-		!strings.HasSuffix(name, "_Call") && !strings.HasSuffix(name, "_CallSlice") {
+	if !strings.Contains(name, "reflect_Value") && !strings.Contains(name, "reflect.Value") {
 		return false
 	}
-	return strings.Contains(name, "reflect_Value") || strings.Contains(name, "reflect.Value")
+	if strings.HasSuffix(name, ".Call") || strings.HasSuffix(name, ".CallSlice") {
+		return true
+	}
+	// Shared wrap form: $go.wrap.reflect_Value.reflect_Value_Call
+	if strings.HasPrefix(name, "$go.wrap.") &&
+		(strings.HasSuffix(name, "_Call") || strings.HasSuffix(name, "_CallSlice")) {
+		return true
+	}
+	return false
 }
 
 // Legacy helpers kept for any external callers / tests that used the old names.

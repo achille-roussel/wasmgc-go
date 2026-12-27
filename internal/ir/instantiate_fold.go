@@ -620,7 +620,9 @@ func stubDeadFieldTypeHelpers(m *Module, s *InstantiatedSet) bool {
 			continue
 		}
 		enc := strings.TrimPrefix(f.Name, "$go.fieldType.")
-		if enc == "" || enc == "shared" || enc == "tab" || enc == "structempty" || enc == "empty" {
+		// Skip shared table helpers ($go.fieldType.at / .shared / …).
+		if enc == "" || enc == "shared" || enc == "tab" || enc == "at" ||
+			enc == "structempty" || enc == "empty" {
 			continue
 		}
 		if fieldHelperTypeReachable(s, enc) {

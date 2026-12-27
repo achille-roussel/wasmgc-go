@@ -936,7 +936,7 @@ func isReflectTypeInspectCall(name string) bool {
 	}
 	if strings.Contains(name, "reflect") {
 		for _, m := range reflectTypeInspectMethods {
-			if strings.HasSuffix(name, "."+m) {
+			if strings.HasSuffix(name, "."+m) || strings.HasSuffix(name, "_"+m) {
 				return true
 			}
 		}
@@ -998,7 +998,11 @@ func isReflectTypeCompareCall(name string) bool {
 		"reflect.Type.Implements", "reflect.Type.Comparable":
 		return true
 	}
-	return strings.HasSuffix(name, ".Equal") && strings.Contains(name, "reflect")
+	if !strings.Contains(name, "reflect") {
+		return false
+	}
+	// Shared wraps sanitize methodIRName dots → underscores (.Equal → _equal).
+	return strings.HasSuffix(name, ".Equal") || strings.HasSuffix(name, "_equal")
 }
 
 // sliceOfMayMintUint8 is true when a live SliceOf/ArrayOf call can receive a
@@ -1372,11 +1376,24 @@ func isStdlibInternalType(key string) bool {
 	return false
 }
 
-// fieldTypeGoKeys returns Go type keys for fields of named struct key by
-// reading $go.fieldType.<enc> arms (global.get $go.type.KEY).
+// fieldTypeGoKeys returns Go type keys for fields of named struct key.
+// Prefers Module.StructFieldGoKeys (populated by desc); falls back to
+// parsing legacy $go.fieldType.<enc> arms (global.get $go.type.KEY).
 func fieldTypeGoKeys(m *Module, structKey string) []string {
 	if m == nil || structKey == "" {
 		return nil
+	}
+	if m.StructFieldGoKeys != nil {
+		if keys := m.StructFieldGoKeys[structKey]; len(keys) > 0 {
+			return keys
+		}
+		trim := strings.TrimPrefix(structKey, "*")
+		if keys := m.StructFieldGoKeys[trim]; len(keys) > 0 {
+			return keys
+		}
+		if keys := m.StructFieldGoKeys["*"+trim]; len(keys) > 0 {
+			return keys
+		}
 	}
 	enc := sanitizeTypeKey(strings.TrimPrefix(structKey, "*"))
 	f := m.LookupFunc("$go.fieldType." + enc)

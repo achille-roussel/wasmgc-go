@@ -143,19 +143,12 @@ func TestFieldTagEmission(t *testing.T) {
 		g.types["string"].goType = types.Typ[types.String]
 	}
 
-	fn := g.emitFieldTagStub(tr, st, fields)
-	if mod.LookupFunc(fn) == nil {
-		t.Fatalf("missing fieldTag stub %s", fn)
-	}
-	found := false
-	for _, d := range mod.Data {
-		if d != nil && strings.Contains(string(d.Bytes), `json:"name"`) {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("tag string not in data segments; data=%v", mod.Data)
+	tr.id = 1
+	g.recordStructFieldMeta(tr, st, fields)
+	g.installFieldMetaTables()
+	d := mod.LookupData(fieldTagTab)
+	if d == nil || !strings.Contains(string(d.Bytes), `json:"name"`) {
+		t.Fatalf("tag string not in fieldTag.tab; data=%v", mod.Data)
 	}
 }
 

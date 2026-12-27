@@ -298,7 +298,8 @@ func isReflectTypeCallRefInspect(in *Instr) bool {
 		return false
 	}
 	for _, m := range reflectTypeInspectMethods {
-		if strings.HasSuffix(name, "."+m) || strings.HasSuffix(in.Str, "."+m) {
+		if strings.HasSuffix(name, "."+m) || strings.HasSuffix(name, "_"+m) ||
+			strings.HasSuffix(in.Str, "."+m) || strings.HasSuffix(in.Str, "_"+m) {
 			return true
 		}
 	}

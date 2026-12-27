@@ -195,6 +195,7 @@ func (g *gen) fillReflectHelpers() error {
 	g.fillReflectSliceData()
 	g.fillReflectArrayLen()
 	g.fillReflectStructNumField()
+	g.installFieldMetaTables()
 	g.fillReflectStructFieldType()
 	g.fillReflectStructFieldName()
 	g.fillReflectStructFieldTag()
@@ -1589,18 +1590,19 @@ func (g *gen) fillReflectStructFieldType() {
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	i := &ir.Var{Name: "i", Typ: ir.TypeI32}
 	nullT := &ir.Instr{Op: ir.OpRefNull, Type: &ir.Ref{Null: true, Named: "$go.type"}}
-	if g.mod.LookupType("$go.extra.struct") == nil {
+	exTd := g.mod.LookupType("$go.extra.struct")
+	if exTd == nil || !extraHasField(exTd, "typeID") || g.mod.LookupFunc(fieldTypeAtFn) == nil {
 		g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{&ir.Ref{Null: true, Named: "$go.type"}}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{nullT}},
 		}})
 		return
 	}
 	exTy := &ir.Ref{Named: "$go.extra.struct"}
-	fnTy := &ir.Ref{Named: "$go.fn.fieldType"}
+	typeTy := &ir.Ref{Named: "$go.type"}
 	ex := &ir.Var{Name: "ex", Typ: exTy}
-	fn := &ir.Var{Name: "fn", Typ: fnTy}
+	tid := &ir.Var{Name: "tid", Typ: ir.TypeI32}
 	body := &ir.Seq{Stmts: []ir.Stmt{
-		&ir.VarDef{Var: ex}, &ir.VarDef{Var: fn},
+		&ir.VarDef{Var: ex}, &ir.VarDef{Var: tid},
 		&ir.If{
 			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "extra", Var: extra}}},
 			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{nullT}}}},
@@ -1608,13 +1610,15 @@ func (g *gen) fillReflectStructFieldType() {
 				&ir.Assign{Lhs: []ir.Dest{{Name: "ex", Var: ex}}, Rhs: &ir.Instr{
 					Op: ir.OpRefCast, Type: exTy, Args: []ir.Expr{&ir.Name{Raw: "extra", Var: extra}},
 				}},
-				&ir.Assign{Lhs: []ir.Dest{{Name: "fn", Var: fn}}, Rhs: &ir.Instr{
-					Op: ir.OpStructGet, Type: exTy, Field: "fieldType",
+				&ir.Assign{Lhs: []ir.Dest{{Name: "tid", Var: tid}}, Rhs: &ir.Instr{
+					Op: ir.OpStructGet, Type: exTy, Field: "typeID",
 					Args: []ir.Expr{&ir.Name{Raw: "ex", Var: ex}},
 				}},
 				&ir.Return{Results: []ir.Expr{&ir.Instr{
-					Op: ir.OpCallRef, Type: fnTy,
-					Args: []ir.Expr{&ir.Name{Raw: "i", Var: i}, &ir.Name{Raw: "fn", Var: fn}},
+					Op:   ir.OpCall,
+					Func: fieldTypeAtFn,
+					Type: typeTy,
+					Args: []ir.Expr{&ir.Name{Raw: "tid", Var: tid}, &ir.Name{Raw: "i", Var: i}},
 				}}},
 			}},
 		},
@@ -1631,18 +1635,19 @@ func (g *gen) fillReflectStructFieldName() {
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	i := &ir.Var{Name: "i", Typ: ir.TypeI32}
-	if g.mod.LookupType("$go.extra.struct") == nil || g.mod.LookupType("$go.fn.fieldName") == nil {
+	exTd := g.mod.LookupType("$go.extra.struct")
+	if exTd == nil || !extraHasField(exTd, "typeID") || g.mod.LookupFunc(fieldNameAtFn) == nil {
 		g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{&ir.Ref{Named: "$go.string"}}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}},
 		}})
 		return
 	}
 	exTy := &ir.Ref{Named: "$go.extra.struct"}
-	fnTy := &ir.Ref{Named: "$go.fn.fieldName"}
+	strTy := &ir.Ref{Named: "$go.string"}
 	ex := &ir.Var{Name: "ex", Typ: exTy}
-	fn := &ir.Var{Name: "fn", Typ: fnTy}
+	tid := &ir.Var{Name: "tid", Typ: ir.TypeI32}
 	body := &ir.Seq{Stmts: []ir.Stmt{
-		&ir.VarDef{Var: ex}, &ir.VarDef{Var: fn},
+		&ir.VarDef{Var: ex}, &ir.VarDef{Var: tid},
 		&ir.If{
 			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "extra", Var: extra}}},
 			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}}}},
@@ -1650,19 +1655,21 @@ func (g *gen) fillReflectStructFieldName() {
 				&ir.Assign{Lhs: []ir.Dest{{Name: "ex", Var: ex}}, Rhs: &ir.Instr{
 					Op: ir.OpRefCast, Type: exTy, Args: []ir.Expr{&ir.Name{Raw: "extra", Var: extra}},
 				}},
-				&ir.Assign{Lhs: []ir.Dest{{Name: "fn", Var: fn}}, Rhs: &ir.Instr{
-					Op: ir.OpStructGet, Type: exTy, Field: "fieldName",
+				&ir.Assign{Lhs: []ir.Dest{{Name: "tid", Var: tid}}, Rhs: &ir.Instr{
+					Op: ir.OpStructGet, Type: exTy, Field: "typeID",
 					Args: []ir.Expr{&ir.Name{Raw: "ex", Var: ex}},
 				}},
 				&ir.Return{Results: []ir.Expr{&ir.Instr{
-					Op: ir.OpCallRef, Type: fnTy,
-					Args: []ir.Expr{&ir.Name{Raw: "i", Var: i}, &ir.Name{Raw: "fn", Var: fn}},
+					Op:   ir.OpCall,
+					Func: fieldNameAtFn,
+					Type: strTy,
+					Args: []ir.Expr{&ir.Name{Raw: "tid", Var: tid}, &ir.Name{Raw: "i", Var: i}},
 				}}},
 			}},
 		},
 		&ir.Unreachable{},
 	}}
-	g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{&ir.Ref{Named: "$go.string"}}, body)
+	g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{strTy}, body)
 }
 
 func (g *gen) fillReflectStructFieldTag() {
@@ -1673,18 +1680,27 @@ func (g *gen) fillReflectStructFieldTag() {
 	anyT := &ir.Ref{Null: true, Heap: ir.HeapAny}
 	extra := &ir.Var{Name: "extra", Typ: anyT}
 	i := &ir.Var{Name: "i", Typ: ir.TypeI32}
-	if g.mod.LookupType("$go.extra.struct") == nil || g.mod.LookupType("$go.fn.fieldTag") == nil {
+	exTd := g.mod.LookupType("$go.extra.struct")
+	if exTd == nil || !extraHasField(exTd, "typeID") {
 		g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{&ir.Ref{Named: "$go.string"}}, &ir.Seq{Stmts: []ir.Stmt{
 			&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}},
 		}})
 		return
 	}
 	exTy := &ir.Ref{Named: "$go.extra.struct"}
-	fnTy := &ir.Ref{Named: "$go.fn.fieldTag"}
+	strTy := &ir.Ref{Named: "$go.string"}
 	ex := &ir.Var{Name: "ex", Typ: exTy}
-	fn := &ir.Var{Name: "fn", Typ: fnTy}
+	tid := &ir.Var{Name: "tid", Typ: ir.TypeI32}
+	atFn := fieldTagAtFn
+	if g.mod.LookupFunc(atFn) == nil {
+		// No tagged structs in the program — always empty.
+		g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{strTy}, &ir.Seq{Stmts: []ir.Stmt{
+			&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}},
+		}})
+		return
+	}
 	body := &ir.Seq{Stmts: []ir.Stmt{
-		&ir.VarDef{Var: ex}, &ir.VarDef{Var: fn},
+		&ir.VarDef{Var: ex}, &ir.VarDef{Var: tid},
 		&ir.If{
 			Cond: &ir.Instr{Op: ir.OpRefIsNull, Args: []ir.Expr{&ir.Name{Raw: "extra", Var: extra}}},
 			Then: &ir.Seq{Stmts: []ir.Stmt{&ir.Return{Results: []ir.Expr{g.stringConstExpr("")}}}},
@@ -1692,19 +1708,21 @@ func (g *gen) fillReflectStructFieldTag() {
 				&ir.Assign{Lhs: []ir.Dest{{Name: "ex", Var: ex}}, Rhs: &ir.Instr{
 					Op: ir.OpRefCast, Type: exTy, Args: []ir.Expr{&ir.Name{Raw: "extra", Var: extra}},
 				}},
-				&ir.Assign{Lhs: []ir.Dest{{Name: "fn", Var: fn}}, Rhs: &ir.Instr{
-					Op: ir.OpStructGet, Type: exTy, Field: "fieldTag",
+				&ir.Assign{Lhs: []ir.Dest{{Name: "tid", Var: tid}}, Rhs: &ir.Instr{
+					Op: ir.OpStructGet, Type: exTy, Field: "typeID",
 					Args: []ir.Expr{&ir.Name{Raw: "ex", Var: ex}},
 				}},
 				&ir.Return{Results: []ir.Expr{&ir.Instr{
-					Op: ir.OpCallRef, Type: fnTy,
-					Args: []ir.Expr{&ir.Name{Raw: "i", Var: i}, &ir.Name{Raw: "fn", Var: fn}},
+					Op:   ir.OpCall,
+					Func: atFn,
+					Type: strTy,
+					Args: []ir.Expr{&ir.Name{Raw: "tid", Var: tid}, &ir.Name{Raw: "i", Var: i}},
 				}}},
 			}},
 		},
 		&ir.Unreachable{},
 	}}
-	g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{&ir.Ref{Named: "$go.string"}}, body)
+	g.replaceBody(name, []*ir.Var{extra, i}, []ir.Type{strTy}, body)
 }
 
 func (g *gen) fillReflectStructFieldAnonymous() {

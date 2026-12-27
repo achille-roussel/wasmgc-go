@@ -190,13 +190,16 @@ func ReflectPtrRefOrKeep(keep, loaded unsafe.Pointer) unsafe.Pointer
 // ReflectStructNumField reads $go.extra.struct.numField.
 func ReflectStructNumField(extra unsafe.Pointer) int
 
-// ReflectStructFieldType calls extra.fieldType(i).
+// ReflectStructFieldType looks up field i's type via extra.typeID and
+// $go.fieldType.tab (shared table; no per-struct stub).
 func ReflectStructFieldType(extra unsafe.Pointer, i int) *Rtype
 
-// ReflectStructFieldName calls extra.fieldName(i) (thin stub → shared walker).
+// ReflectStructFieldName looks up field i's name via extra.typeID and
+// $go.fieldName.tab (shared table; no per-struct stub).
 func ReflectStructFieldName(extra unsafe.Pointer, i int) string
 
-// ReflectStructFieldTag calls extra.fieldTag(i) → (*types.Struct).Tag(i).
+// ReflectStructFieldTag looks up field i's tag via extra.typeID and
+// $go.fieldTag.tab (shared table; no per-struct stub).
 func ReflectStructFieldTag(extra unsafe.Pointer, i int) string
 
 // ReflectStructFieldAnonymous returns 1 when field i is embedded (anonBits).

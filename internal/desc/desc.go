@@ -169,6 +169,10 @@ type gen struct {
 	// uniqLocal increments for unique Var names inside shared helpers
 	// (ReflectMethodValue inlines loadRecv many times in one function).
 	uniqLocal int
+	// Field metadata tables keyed by type id (replaces per-struct stubs).
+	fieldNameEntries []fieldStringEntry
+	fieldTagEntries  []fieldStringEntry
+	fieldTypeEntries []fieldTypeEntry
 }
 
 // FixupCyclicTypesFunc is prepended to export "run" when present.
@@ -1284,6 +1288,13 @@ func (g *gen) lookupIface(key string) *types.Interface {
 }
 
 func (g *gen) emitAll() error {
+	// Rebuild field-meta tables each Populate (entries keyed by type id).
+	g.fieldNameEntries = g.fieldNameEntries[:0]
+	g.fieldTagEntries = g.fieldTagEntries[:0]
+	g.fieldTypeEntries = g.fieldTypeEntries[:0]
+	if g.mod.StructFieldGoKeys == nil {
+		g.mod.StructFieldGoKeys = map[string][]string{}
+	}
 	// Assign dense ids and fill kind/name; extras may discover more types.
 	for {
 		keys := make([]string, 0, len(g.types))
@@ -1292,6 +1303,22 @@ func (g *gen) emitAll() error {
 		}
 		sortStrings(keys)
 		before := len(keys)
+		// Adopt ids from already-emitted $go.type.* globals before minting
+		// new ones so re-Populate cannot collide with frozen descriptors.
+		for _, k := range keys {
+			tr := g.types[k]
+			if !tr.descOK || tr.id >= 0 {
+				continue
+			}
+			if eg := g.mod.LookupGlobal(tr.global); eg != nil {
+				if id, ok := typeGlobalID(eg); ok {
+					tr.id = id
+					if id >= g.nextID {
+						g.nextID = id + 1
+					}
+				}
+			}
+		}
 		for _, k := range keys {
 			tr := g.types[k]
 			if !tr.descOK {
@@ -1353,6 +1380,9 @@ func (g *gen) emitAll() error {
 			return err
 		}
 	}
+	// Re-Populate skips emitTypeExtra for existing globals; still rebuild
+	// field-meta tables so shared walkers see every struct.
+	g.recordAllStructFieldMeta()
 	// Map keys that are fat *T (or structs/arrays containing them) need
 	// $go.fatPtrEq so iface.eq / field eq match concrete pointer ==.
 	g.ensureFatPtrEqForMapKeys()
