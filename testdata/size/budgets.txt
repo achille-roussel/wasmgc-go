@@ -62,10 +62,14 @@
 # Soundness follow-up: json marshal closures seed ReflectReachable so
 # reflect.New / Field stay live for v1 nil-marshaler wrappers.
 # Nested composite copies: m8_fmt_map +4 B (two $go.vclone calls).
+# Round 12: pool + dedup all passive data into one segment with substring
+# sharing; array.new_data uses pooled byte offsets (const-folded when possible).
+# println 1544→1542; fmt/json programs down ~0.4–1.8 KiB (data headers + dups).
 empty_main	369
-println	1544
-m8_fmt_hello	57928
-m8_fmt_map	88921
-m8_fmt_float	167804
-m8_fmt_quote	81286
-json_roundtrip	770024
+println	1542
+m8_fmt_hello	57536
+m8_fmt_map	88479
+m8_fmt_float	167261
+m8_fmt_quote	80914
+json_roundtrip	768194
+

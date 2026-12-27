@@ -2306,7 +2306,7 @@ func TestM7SizeBudgets(t *testing.T) {
 		want int
 	}{
 		{"empty_main", 369}, // compact Type/Element encoding (unary Singleton rec)
-		{"println", 1544},   // same; under old 2KiB budget
+		{"println", 1542},   // pooled passive data (one segment); under old 2KiB budget
 	} {
 		dir := t.TempDir()
 		srcDir := filepath.Join("testdata", tc.name)
