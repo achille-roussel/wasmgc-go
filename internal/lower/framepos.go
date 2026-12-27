@@ -175,17 +175,25 @@ func (fl *funcLower) stmtNeedsFramePos(s ast.Stmt) bool {
 	if s == nil {
 		return false
 	}
-	switch s.(type) {
+	switch s := s.(type) {
 	case *ast.BranchStmt, *ast.EmptyStmt, *ast.DeferStmt, *ast.GoStmt:
 		return false
 	case *ast.DeclStmt:
 		// Const/type decls are compile-time; var decls may init with calls/traps.
 		return fl.stmtMayObserveFrame(s)
-	case *ast.ForStmt, *ast.RangeStmt:
+	case *ast.ForStmt:
 		// Loop headers re-bind inside the loop each iteration; init/post
 		// statements get their own setFramePos via fl.stmt. Skip the outer
 		// prefix so we do not emit a dead setFramePos before the loop.
 		return false
+	case *ast.RangeStmt:
+		// The range expression is evaluated *before* the loop header rebind.
+		// A panic there (bug348: `range *x`) or a range-over-func iterator
+		// call must see this statement's line, not the previous statement.
+		if fl.rangeOverFunc(s) {
+			return true
+		}
+		return s.X != nil && fl.exprMayObserveFrame(s.X)
 	case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
 		// Headers may panic in conditions; bodies handle their own sites.
 		return fl.stmtMayObserveFrame(s)
@@ -194,8 +202,22 @@ func (fl *funcLower) stmtNeedsFramePos(s ast.Stmt) bool {
 }
 
 func (fl *funcLower) stmtMayObserveFrame(s ast.Stmt) bool {
+	if s == nil {
+		return false
+	}
+	return fl.nodeMayObserveFrame(s)
+}
+
+func (fl *funcLower) exprMayObserveFrame(e ast.Expr) bool {
+	if e == nil {
+		return false
+	}
+	return fl.nodeMayObserveFrame(e)
+}
+
+func (fl *funcLower) nodeMayObserveFrame(n ast.Node) bool {
 	found := false
-	ast.Inspect(s, func(n ast.Node) bool {
+	ast.Inspect(n, func(n ast.Node) bool {
 		if found || n == nil {
 			return false
 		}
@@ -220,8 +242,7 @@ func (fl *funcLower) stmtMayObserveFrame(s ast.Stmt) bool {
 				return false
 			}
 		case *ast.BinaryExpr:
-			switch n.Op {
-			case token.QUO, token.REM, token.SHL, token.SHR:
+			if fl.binaryMayPanic(n) {
 				found = true
 				return false
 			}
@@ -246,9 +267,50 @@ func (fl *funcLower) stmtMayObserveFrame(s ast.Stmt) bool {
 	return found
 }
 
+func (fl *funcLower) binaryMayPanic(n *ast.BinaryExpr) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Op {
+	case token.QUO, token.REM, token.SHL, token.SHR:
+		return true
+	case token.EQL, token.NEQ:
+		// Interface ==/!= panics when the dynamic type is uncomparable.
+		// Structs/arrays containing interfaces inherit that panic.
+		return fl.compareMayPanic(fl.typeOf(n.X)) || fl.compareMayPanic(fl.typeOf(n.Y))
+	}
+	return false
+}
+
+// compareMayPanic reports whether ==/!= on t can panic at runtime.
+func (fl *funcLower) compareMayPanic(t types.Type) bool {
+	if t == nil {
+		return true // conservative
+	}
+	t = types.Unalias(t)
+	switch u := t.Underlying().(type) {
+	case *types.Interface:
+		return true
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if fl.compareMayPanic(u.Field(i).Type()) {
+				return true
+			}
+		}
+	case *types.Array:
+		return fl.compareMayPanic(u.Elem())
+	}
+	return false
+}
+
 func (fl *funcLower) selectorMayNilCheck(sel *ast.SelectorExpr) bool {
 	if fl.info == nil || sel == nil {
 		return true // conservative
+	}
+	// Promoted field/method through an embedded pointer: Selection.Indirect
+	// is true whenever any step of the embedding chain dereferences a pointer.
+	if seln := fl.info.Selections[sel]; seln != nil && seln.Indirect() {
+		return true
 	}
 	// Method value / call receivers are handled via CallExpr. Field selection
 	// on a pointer (or pointer-typed named) nil-checks.
@@ -327,14 +389,19 @@ func (fl *funcLower) funcBodyNeedsCallerFrame(body *ast.BlockStmt) bool {
 				return false
 			}
 		case *ast.BinaryExpr:
-			switch n.Op {
-			case token.QUO, token.REM, token.SHL, token.SHR:
+			if fl.binaryMayPanic(n) {
 				found = true
 				return false
 			}
 		case *ast.AssignStmt:
 			switch n.Tok {
 			case token.QUO_ASSIGN, token.REM_ASSIGN, token.SHL_ASSIGN, token.SHR_ASSIGN:
+				found = true
+				return false
+			}
+		case *ast.RangeStmt:
+			// Iterator call / panicking range expr inside a leaf body.
+			if fl.rangeOverFunc(n) || (n.X != nil && fl.exprMayObserveFrame(n.X)) {
 				found = true
 				return false
 			}

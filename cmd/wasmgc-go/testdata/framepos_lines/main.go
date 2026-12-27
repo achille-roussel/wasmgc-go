@@ -81,6 +81,84 @@ func nilPanicLine() {
 	_ = *p
 }
 
+func ifaceEq(a, b any) bool {
+	defer func() {
+		recover()
+		_, _, line, ok := runtime.Caller(1)
+		if !ok || line != 94 {
+			println("iface-eq want 94 got", line, ok)
+			return
+		}
+		println("iface-eq ok")
+	}()
+	return a == b
+}
+
+func rangeExprLine() {
+	defer func() {
+		recover()
+		_, _, line, ok := runtime.Caller(1)
+		if !ok || line != 108 {
+			println("range-expr want 108 got", line, ok)
+			return
+		}
+		println("range-expr ok")
+	}()
+	var x *string
+	for range *x {
+	}
+}
+
+func continuePostLine() {
+	defer func() {
+		recover()
+		_, _, line, ok := runtime.Caller(1)
+		if !ok || line != 124 {
+			println("continue-post want 124 got", line, ok)
+			return
+		}
+		println("continue-post ok")
+	}()
+	xs := []int{1}
+	ys := []int{1}
+	for i := 0; i < 1; i = xs[9] {
+		_ = ys[0]
+		continue
+	}
+}
+
+type inner struct{ X int }
+type outer struct{ *inner }
+
+func promoFieldLine() {
+	defer func() {
+		recover()
+		_, _, line, ok := runtime.Caller(1)
+		if !ok || line != 144 {
+			println("promo want 144 got", line, ok)
+			return
+		}
+		println("promo ok")
+	}()
+	var o outer
+	_ = o.X
+}
+
+func iterLine(yield func(int) bool) {
+	_, _, line, ok := runtime.Caller(1)
+	if !ok || line != 157 {
+		println("rangefunc want 157 got", line, ok)
+		return
+	}
+	yield(1)
+}
+
+func rangeFuncLine() {
+	for range iterLine {
+	}
+	println("rangefunc ok")
+}
+
 func main() {
 	_ = pureLeaf(1, 2)
 	sameLineSites()
@@ -88,4 +166,9 @@ func main() {
 	loopHeaderLine()
 	boundsPanicLine()
 	nilPanicLine()
+	_ = ifaceEq([]int{1}, []int{1})
+	rangeExprLine()
+	continuePostLine()
+	promoFieldLine()
+	rangeFuncLine()
 }

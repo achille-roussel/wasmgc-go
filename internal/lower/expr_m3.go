@@ -442,17 +442,18 @@ func (fl *funcLower) starExpr(e *ast.StarExpr, want ir.Type) (ir.Expr, []ir.Stmt
 // promoted embedded fields (e.g. f.zero → f.fmtFlags.zero).
 // Zero-sized fields are omitted from IR structs (structFields); synthesize a
 // zero of the field type instead of struct.get (nilptr2 m1.M, issue48253 Foo.A).
-func (fl *funcLower) fieldGetChain(base ir.Expr, baseTy types.Type, sel *types.Selection) (ir.Expr, error) {
+func (fl *funcLower) fieldGetChain(base ir.Expr, baseTy types.Type, sel *types.Selection) (ir.Expr, []ir.Stmt, error) {
 	idx := sel.Index()
 	if len(idx) == 0 {
-		return nil, fmt.Errorf("empty field selection index")
+		return nil, nil, fmt.Errorf("empty field selection index")
 	}
+	var stmts []ir.Stmt
 	cur := base
 	ty := baseTy
 	for i, fi := range idx {
 		st := structOf(ty)
 		if st == nil || fi < 0 || fi >= st.NumFields() {
-			return nil, fmt.Errorf("field index %d out of range for %s", fi, ty)
+			return nil, nil, fmt.Errorf("field index %d out of range for %s", fi, ty)
 		}
 		fld := st.Field(fi)
 		stName := ""
@@ -460,11 +461,11 @@ func (fl *funcLower) fieldGetChain(base ir.Expr, baseTy types.Type, sel *types.S
 			stName = refTypeName(irt)
 		}
 		if stName == "" {
-			return nil, fmt.Errorf("no IR type for %s", ty)
+			return nil, nil, fmt.Errorf("no IR type for %s", ty)
 		}
 		fldIR, err := fl.mapType(fld.Type())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if irStructHasField(fl.mod, stName, fld.Name()) {
 			cur = &ir.Instr{
@@ -476,19 +477,24 @@ func (fl *funcLower) fieldGetChain(base ir.Expr, baseTy types.Type, sel *types.S
 		} else {
 			z, zerr := fl.pkg.mexprEmbedZero(fldIR)
 			if zerr != nil {
-				return nil, zerr
+				return nil, nil, zerr
 			}
 			cur = z
 		}
 		if i+1 < len(idx) {
 			ty = fld.Type()
-			// Embedded pointer fields are rare; unwrap *T → T for the next step.
+			// Embedded pointer fields: next step dereferences *T. A nil embed
+			// must panic recoverably (not trap) so Caller reports this line.
 			if p, ok := types.Unalias(ty).(*types.Pointer); ok {
+				v := fl.newVar("ep", fldIR)
+				stmts = append(stmts, fl.assignVar(v, cur))
+				stmts = append(stmts, fl.panicIfNilRef(fl.useVar(v)))
+				cur = fl.useVar(v)
 				ty = p.Elem()
 			}
 		}
 	}
-	return cur, nil
+	return cur, stmts, nil
 }
 
 // fieldSetChain assigns through a FieldVal selection, chaining gets for all
@@ -498,6 +504,7 @@ func (fl *funcLower) fieldSetChain(base ir.Expr, baseTy types.Type, sel *types.S
 	if len(idx) == 0 {
 		return nil, fmt.Errorf("empty field selection index")
 	}
+	var stmts []ir.Stmt
 	cur := base
 	ty := baseTy
 	for i, fi := range idx {
@@ -514,12 +521,12 @@ func (fl *funcLower) fieldSetChain(base ir.Expr, baseTy types.Type, sel *types.S
 			return nil, fmt.Errorf("no IR type for %s", ty)
 		}
 		if i+1 == len(idx) {
-			return []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
+			return append(stmts, &ir.ExprStmt{X: &ir.Instr{
 				Op:    ir.OpStructSet,
 				Type:  &ir.Ref{Named: stName},
 				Field: fld.Name(),
 				Args:  []ir.Expr{cur, rhs},
-			}}}, nil
+			}}), nil
 		}
 		cur = &ir.Instr{
 			Op:    ir.OpStructGet,
@@ -529,6 +536,13 @@ func (fl *funcLower) fieldSetChain(base ir.Expr, baseTy types.Type, sel *types.S
 		}
 		ty = fld.Type()
 		if p, ok := types.Unalias(ty).(*types.Pointer); ok {
+			fldIR, err := fl.mapType(fld.Type())
+			if err != nil {
+				return nil, err
+			}
+			v := fl.newVar("ep", fldIR)
+			stmts = append(stmts, fl.assignVar(v, cur), fl.panicIfNilRef(fl.useVar(v)))
+			cur = fl.useVar(v)
 			ty = p.Elem()
 		}
 	}
@@ -635,10 +649,11 @@ func (fl *funcLower) selector(e *ast.SelectorExpr, want ir.Type) (ir.Expr, []ir.
 		// Direct struct.get when base is a struct / *struct object ref.
 		// Promoted embedded fields use Selection.Index() as a chain of gets.
 		if xt != nil && (isStruct(xt) || isObjectPointer(xt)) {
-			ex, err := fl.fieldGetChain(base, xt, sel)
+			ex, fst, err := fl.fieldGetChain(base, xt, sel)
 			if err != nil {
 				return nil, nil, fl.errorf(e, "%v", err)
 			}
+			stmts = append(stmts, fst...)
 			// Widen i32 fields when the context wants i64 (e.g. uint mantbits
 			// as the count of an i64 shift in strconv.(*decimal).floatBits).
 			if want != nil && irNumWidth(want) == ir.I64 {

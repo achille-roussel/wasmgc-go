@@ -87,6 +87,14 @@ func TestFramePosElisionIR(t *testing.T) {
 	if nLoop < 2 {
 		t.Fatalf("loop needs header rebind + body Caller site (got %d):\n%s", nLoop, loop)
 	}
+
+	iface := extractFunc(text, "main.ifaceEq")
+	if iface == "" {
+		t.Fatal("main.ifaceEq missing from IR")
+	}
+	if !strings.Contains(iface, "runtime.pushFrame") {
+		t.Fatalf("interface == can panic; ifaceEq must keep a frame:\n%s", iface)
+	}
 }
 
 func extractFunc(text, name string) string {

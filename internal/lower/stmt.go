@@ -2708,6 +2708,9 @@ func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) 
 	bodySeq.Stmts = append(bodySeq.Stmts, fl.syncCellsToPlain()...)
 
 	if s.Post != nil {
+		// continue (and fall-through) reach the post from any line in the
+		// body; do not assume the body's last emitted line is still live.
+		fl.invalidateFramePos()
 		prevCtrl := fl.loopCtrlPlain
 		fl.loopCtrlPlain = ctrlObjs
 		post, err := fl.stmt(s.Post)
@@ -2920,6 +2923,29 @@ func (fl *funcLower) emitRangeAssignForm(
 }
 
 func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, error) {
+	// Labeled ranges and goto dispatch call rangeStmt directly, skipping
+	// fl.stmt's prefix. Emit here so a panicking range expr / iterator call
+	// still records this statement's line (same-line dedup if stmt already
+	// emitted).
+	var prefix []ir.Stmt
+	if fl.pkg != nil && fl.pkg.traceCaller && fl.stmtNeedsFramePos(s) {
+		if file, line := fl.stmtFramePos(s); line > 0 {
+			if st := fl.emitSetFramePos(file, line); st != nil {
+				prefix = []ir.Stmt{st}
+			}
+		}
+	}
+	out, err := fl.rangeStmtBody(s, goLabel)
+	if err != nil {
+		return nil, err
+	}
+	if len(prefix) == 0 {
+		return out, nil
+	}
+	return append(prefix, out...), nil
+}
+
+func (fl *funcLower) rangeStmtBody(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, error) {
 	prevDeferLoop := fl.deferInLoop
 	fl.deferInLoop = true
 	defer func() { fl.deferInLoop = prevDeferLoop }()
