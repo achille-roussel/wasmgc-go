@@ -157,7 +157,7 @@ func (g *gen) ensurePanicTag() error {
 	if !ok {
 		return fmt.Errorf("codegen: $go.panicObj missing")
 	}
-	tagTy := g.wm.AddFuncType([]wasm.ValType{wasm.Ref(wasm.TypeIndexHeap(panicIdx))}, nil)
+	tagTy := g.internFuncType([]wasm.ValType{wasm.Ref(wasm.TypeIndexHeap(panicIdx))}, nil)
 	g.panicTagIdx = g.wm.AddTag(tagTy)
 	g.panicTagDeclared = true
 	return nil
@@ -168,7 +168,7 @@ func (g *gen) ensureGoexitTag() error {
 		return nil
 	}
 	// $go.goexit carries no payload.
-	tagTy := g.wm.AddFuncType(nil, nil)
+	tagTy := g.internFuncType(nil, nil)
 	g.goexitTagIdx = g.wm.AddTag(tagTy)
 	g.goexitTagDeclared = true
 	return nil

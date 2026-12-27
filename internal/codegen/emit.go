@@ -52,6 +52,10 @@ type funcEmitter struct {
 	localOf map[string]uint32
 	locals  []wasm.Local // runs for the code section (non-param)
 
+	// localAliases maps a representative pending name to other IR names that
+	// share its Wasm local slot after coalesceLocals.
+	localAliases map[string][]string
+
 	// label stack for nested regions (innermost = depth 0)
 	labels []string
 }
@@ -111,6 +115,11 @@ func (fe *funcEmitter) emit() error {
 	collectVarDefs(fe.fn.Body, func(v *ir.Var) {
 		addPending(v.Name, v.Typ)
 	})
+	// Try handler params are often absent from Func.Locals; collect them so
+	// they participate in grouping / coalescing (and ensureLocal stays a no-op).
+	collectTryParams(fe.fn.Body, func(v *ir.Var) {
+		addPending(v.Name, v.Typ)
+	})
 
 	// Count uses (gets + sets) for frequency ordering within each type group.
 	uses := map[string]int{}
@@ -119,7 +128,9 @@ func (fe *funcEmitter) emit() error {
 		pending[i].uses = uses[pending[i].name]
 	}
 
+	pending = fe.coalesceLocals(pending)
 	fe.assignGroupedLocals(pending)
+	fe.applyLocalAliases()
 	fe.configureTeeFuse()
 
 	if fe.fn.Body != nil {
