@@ -378,6 +378,42 @@ func TestM5TypeSwitchCaptureE2E(t *testing.T) {
 	runM2(t, "typeswitch_capture", "ok\n", 8192)
 }
 
+// TestFramePosLinesE2E checks exact Caller / panic line numbers after
+// setFramePos elision (same-line dedup, pure-stmt skip, loop header rebind).
+func TestFramePosLinesE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	dir := t.TempDir()
+	srcDir := filepath.Join("testdata", "framepos_lines")
+	for _, n := range []string{"main.go", "go.mod"} {
+		data, err := os.ReadFile(filepath.Join(srcDir, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, n), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exe := buildDriver(t)
+	goroot := materializeGOROOT(t, exe)
+	cmd := exec.Command(exe, "run", "-goroot", goroot, ".")
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run: %v\nstdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
+	want := "same-line ok\nmulti ok\nloop ok\nbounds ok\nnil ok\n"
+	if stdout.String() != want {
+		t.Fatalf("stdout %q, want %q\nstderr=%q", stdout.String(), want, stderr.String())
+	}
+}
+
 // TestCallerFrameRingE2E: tracing every call used to append one frameTab
 // entry per call. Past 1<<26 entries, append panicked with slice bounds.
 // go/types calls runtime.Caller, so compiling with the Wasm compiler traces

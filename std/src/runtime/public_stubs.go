@@ -278,6 +278,21 @@ func setFramePos(file string, line int) {
 	}
 }
 
+// setFrameLine updates only the top frame's line when the file is unchanged
+// (same compilation unit as pushFrame). Smaller call sites than setFramePos.
+func setFrameLine(line int) {
+	if n := len(callerStack); n > 0 {
+		callerStack[n-1].line = line
+		pc := callerStack[n-1].pc
+		if nring := len(callRing); pc > 0 && nring > 0 {
+			slot := int(pc % uintptr(nring))
+			if callRing[slot].pc == pc {
+				callRing[slot].line = line
+			}
+		}
+	}
+}
+
 func Caller(skip int) (pc uintptr, file string, line int, ok bool) {
 	// skip 0 = Caller itself: we do not pushFrame for this stub, so the
 	// top of callerStack is already the function that called Caller.

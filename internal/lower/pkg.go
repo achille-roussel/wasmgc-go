@@ -681,6 +681,13 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	// BCE eligibility sees &p / closure escapes during lowering.
 	fl.setDABody(fd.Body)
 
+	// Seed frame-pos tracking from pushFrame's file:line before lowering so
+	// same-line dedup / setFrameLine can apply from the first statement.
+	if l.traceCaller && fl.funcBodyNeedsCallerFrame(fd.Body) {
+		file, line, _ := fl.callerFrameMeta(fd)
+		fl.initCallerFramePos(file, line)
+	}
+
 	body, err := fl.stmtBlock(fd.Body)
 	if err != nil {
 		return nil, err
@@ -785,7 +792,7 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	if fl.mayPanic || fl.needsRecoverPrologue {
 		fl.pkg.meta.needsEH = true
 	}
-	if l.traceCaller {
+	if l.traceCaller && fl.funcBodyNeedsCallerFrame(fd.Body) {
 		seq = fl.wrapCallerTrace(fd, seq)
 	}
 	// Skip func literals: concurrent go func() { SetFinalizer } (deferfin)
@@ -1558,9 +1565,11 @@ func packageUsesCaller(info *types.Info, files []*ast.File) bool {
 
 // wrapCallerTrace pushes a synthetic frame around the function body and pops
 // it on every return and on panic (try handler). Frame line starts at the
-// function body's end (defer-return PC); setFrameLine updates it at call sites.
+// function body's end (defer-return PC); setFramePos/setFrameLine update it
+// at call / panic sites.
 func (fl *funcLower) wrapCallerTrace(fd *ast.FuncDecl, body *ir.Seq) *ir.Seq {
 	file, line, name := fl.callerFrameMeta(fd)
+	fl.initCallerFramePos(file, line)
 	push := &ir.ExprStmt{X: &ir.Instr{
 		Op:   ir.OpCall,
 		Func: "runtime.pushFrame",

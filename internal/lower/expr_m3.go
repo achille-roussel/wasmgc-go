@@ -717,7 +717,7 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 		ty, _ = fl.mapType(fl.typeOf(e))
 	}
 	// issue29504: bounds-check panics must report the '[' token's //line.
-	frameAtLbrack := fl.setFramePosAt(e.Lbrack)
+	frameAtLbrack := fl.setFramePosAtCold(e.Lbrack)
 	skipBounds := fl.bceAllowsIndex(e.X, e.Index) ||
 		(xt != nil && (isArray(xt) || isPtrToArray(xt)) && constIndexInArray(fl, e.Index, xt))
 	panicIdx := func(lenEx ir.Expr) []ir.Stmt {
