@@ -920,6 +920,7 @@ func dropUnreferencedTypeGlobals(m *Module) {
 		for _, g := range m.Globals {
 			collectGlobalGetsExpr(g.Init, refs)
 		}
+		addFieldTypeGlobalRefs(m, refs)
 		out := m.Globals[:0]
 		changed := false
 		for _, g := range m.Globals {

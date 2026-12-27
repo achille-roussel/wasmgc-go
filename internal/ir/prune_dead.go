@@ -145,6 +145,10 @@ func ScrubDeadGlobalStores(m *Module) {
 	for _, f := range m.Funcs {
 		collectGlobalRefs(f.Body, refs) // get + set
 	}
+	// Field-type descriptors are named only from $go.fieldType.tab, so they
+	// look unread here. Keep them when a referenced struct still needs
+	// ReflectStructFieldType / $go.fieldType.at.
+	addFieldTypeGlobalRefs(m, refs)
 	gout := m.Globals[:0]
 	for _, g := range m.Globals {
 		if refs[g.Name] || read[g.Name] {

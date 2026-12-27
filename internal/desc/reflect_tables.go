@@ -393,6 +393,9 @@ func pointerToArmsFromModule(m *ir.Module) []ptrArm {
 // stub funcs (if any remain) are packed here.
 func packFieldMetaTables(m *ir.Module) {
 	packFieldTypeStubs(m)
+	// Drop rows for descriptors DCE already removed so finalize only
+	// resolves field types of structs that are still live.
+	PruneDeadFieldMetaTables(m)
 	finalizeFieldTypeTab(m)
 	PruneDeadFieldMetaTables(m)
 }

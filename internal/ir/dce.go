@@ -363,8 +363,9 @@ func reachableWalk(m *Module, skipItabFrom map[string]bool) (liveFn, liveGl map[
 		byGlobal[g.Name] = g
 	}
 	var fnQ, glQ []string
+	var markFn, markGl func(string)
 
-	markFn := func(name string) {
+	markFn = func(name string) {
 		if name == "" || liveFn[name] {
 			return
 		}
@@ -373,16 +374,25 @@ func reachableWalk(m *Module, skipItabFrom map[string]bool) (liveFn, liveGl map[
 		}
 		liveFn[name] = true
 		fnQ = append(fnQ, name)
+		// Field-type IDs live in $go.fieldType.tab, not as global.get edges.
+		// Once inspection is reachable, keep every live struct's field types.
+		if name == fieldTypeAtFn || name == reflectFieldTy {
+			markLiveStructFieldTypes(m, liveGl, byGlobal, markGl)
+		}
 	}
-	markGl := func(name string) {
+	markGl = func(name string) {
 		if name == "" || liveGl[name] {
 			return
 		}
-		if _, ok := byGlobal[name]; !ok {
+		g, ok := byGlobal[name]
+		if !ok {
 			return
 		}
 		liveGl[name] = true
 		glQ = append(glQ, name)
+		if fieldInspectHelperLive(m, liveFn) {
+			markStructFieldTypeGlobals(m, g, markGl)
+		}
 	}
 
 	for _, f := range m.Funcs {

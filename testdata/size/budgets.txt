@@ -62,10 +62,11 @@
 # Soundness follow-up: json marshal closures seed ReflectReachable so
 # reflect.New / Field stay live for v1 nil-marshaler wrappers.
 # Nested composite copies: m8_fmt_map +4 B (two $go.vclone calls).
+# Field-type table DCE edges: map +94 B, float +13 B (keep live field descriptors).
 empty_main	369
-println	1544
-m8_fmt_hello	57928
-m8_fmt_map	88921
-m8_fmt_float	167804
-m8_fmt_quote	81286
-json_roundtrip	770024
+println	1525
+m8_fmt_hello	56460
+m8_fmt_map	89015
+m8_fmt_float	167817
+m8_fmt_quote	79777
+json_roundtrip	767598

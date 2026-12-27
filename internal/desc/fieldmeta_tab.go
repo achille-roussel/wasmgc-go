@@ -2,6 +2,7 @@ package desc
 
 import (
 	"encoding/binary"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -366,12 +367,15 @@ func finalizeFieldTypeTab(m *ir.Module) {
 	}
 	if useDense {
 		for i := range ents {
+			if _, live := idToGlobal[ents[i].id]; !live {
+				continue
+			}
 			for j, fid := range ents[i].fieldIDs {
-				if di, ok := denseOf[fid]; ok {
-					ents[i].fieldIDs[j] = di
-				} else {
-					ents[i].fieldIDs[j] = -1
+				di, ok := denseOf[fid]
+				if !ok {
+					panic(fmt.Sprintf("desc: field type id %d missing for live struct type id %d", fid, ents[i].id))
 				}
+				ents[i].fieldIDs[j] = di
 			}
 		}
 		d.Bytes = packFieldTypeTab(ents)
@@ -379,6 +383,16 @@ func finalizeFieldTypeTab(m *ir.Module) {
 		return
 	}
 	// No dense table: resolve field type ids via global.get dispatch.
+	for _, e := range ents {
+		if _, live := idToGlobal[e.id]; !live {
+			continue
+		}
+		for _, fid := range e.fieldIDs {
+			if idToGlobal[fid] == "" {
+				panic(fmt.Sprintf("desc: field type id %d missing for live struct type id %d", fid, e.id))
+			}
+		}
+	}
 	replaceFieldTypeAtDispatch(m, ents, idToGlobal, fallback)
 }
 

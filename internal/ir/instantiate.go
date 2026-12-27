@@ -1001,8 +1001,8 @@ func isReflectTypeCompareCall(name string) bool {
 	if !strings.Contains(name, "reflect") {
 		return false
 	}
-	// Shared wraps sanitize methodIRName dots → underscores (.Equal → _equal).
-	return strings.HasSuffix(name, ".Equal") || strings.HasSuffix(name, "_equal")
+	// Shared wraps keep methodIRName case: $go.wrap.….reflect_Type_Equal.
+	return strings.HasSuffix(name, ".Equal") || strings.HasSuffix(name, "_Equal")
 }
 
 // sliceOfMayMintUint8 is true when a live SliceOf/ArrayOf call can receive a
