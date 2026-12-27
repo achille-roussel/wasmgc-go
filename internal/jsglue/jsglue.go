@@ -3,8 +3,8 @@
 //
 // Layout (mirrors Go's wasm_exec.js / wasm_exec_node.js split):
 //
-//   lib/wasmgc-browser.js  — browser runtime (no Node fs/CLI)
-//   lib/wasmgc.js          — Node/CLI entry (imports the browser module)
+//	lib/wasmgc-browser.js  — browser runtime (no Node fs/CLI)
+//	lib/wasmgc.js          — Node/CLI entry (imports the browser module)
 //
 // Keep embedded bytes in sync with lib/ (TestMatchesLib enforces this).
 // Browser builds emit MinifyJS(BrowserSource) as wasmgc.js beside the Wasm.
@@ -46,6 +46,8 @@ var BrowserKeepNames = map[string]bool{
 	"errnoResult":        true,
 	"noFS":               true,
 	"isNode":             true,
+	"installMemFS":       true,
+	"memFSRead":          true,
 }
 
 // BrowserMinified returns the deterministic minified browser glue.

@@ -35,6 +35,9 @@ type Options struct {
 	// ModuleRoot is the wasmgc-go repo root (for std/src rewrites). Empty =
 	// discover via FindModuleRoot.
 	ModuleRoot string
+	// Pure forces the pure-Go package loader (no go list / os/exec). Also
+	// enabled automatically under GOOS=js. Required for Stage-2 self-host.
+	Pure bool
 }
 
 // Result is the output of a compile.
@@ -88,6 +91,7 @@ func Compile(opts Options) (*Result, error) {
 		Tags:    opts.Tags,
 		GOROOT:  goroot,
 		Files:   opts.Files,
+		Pure:    opts.Pure,
 	})
 	if err != nil {
 		return nil, err
@@ -142,6 +146,7 @@ func DumpIR(opts Options) (string, *Result, error) {
 		Tags:    opts.Tags,
 		GOROOT:  goroot,
 		Files:   opts.Files,
+		Pure:    opts.Pure,
 	})
 	if err != nil {
 		return "", nil, err

@@ -716,18 +716,20 @@ func (rt *runtimeLower) expandMakeSlice(s *ir.Assign, in *ir.Instr, n *int) ([]i
 
 	// Bound-check before array.new: negative / len>cap / too-large must
 	// panicmakeslice* (recoverable), not Wasm "array too large" RuntimeError.
-	// maxMakeElems is well below engine array limits but above any realistic
-	// passing make; GOROOT makeslice tests use MaxInt32 / ^uint32(0).
+	// maxMakeElems must stay strictly below the engine's array.new limit:
+	// V8 rejects lengths around 2^27 with RuntimeError, so keep the Go
+	// panic threshold at 2^26. GOROOT makeslice tests use MaxInt32 /
+	// ^uint32(0) and expect panicmakeslice*, not a Wasm trap.
 	// Zero-sized elems (e.g. struct{}) may be MaxInt — host Go allocates no
 	// backing store. Allow oversized len/cap and use a shared empty array only
-	// when cap exceeds the engine's array.new limit (V8 rejects around 2^27;
-	// keep maxZeroAllocElems at 2^26). Modest caps still allocate so &s[i] works.
+	// when cap exceeds maxZeroAllocElems (also 2^26). Modest caps still
+	// allocate so &s[i] works.
 	//
 	// Field "nocheck": ReflectMakeSlice already emitted shared basic checks
 	// (len < 0 / cap < 0 / len > cap) once before the switch. Skip those here.
 	// Still enforce maxMakeElems for non-zero-size elems — zero-sized elems
 	// (e.g. struct{}) may use MaxInt and must not hit the engine limit.
-	const maxMakeElems = 1 << 28
+	const maxMakeElems = 1 << 26
 	const maxZeroAllocElems = 1 << 26
 	zeroSize := rt.isZeroSizeArrayElem(arrName)
 	skipBasic := in.Field == "nocheck"
@@ -1628,6 +1630,16 @@ func (rt *runtimeLower) expandAppend(s *ir.Assign, in *ir.Instr, n *int) ([]ir.S
 		Cond: &ir.Instr{Op: ir.OpI32LtU, Args: []ir.Expr{useV(ncapV), useV(nlenV)}},
 		Then: &ir.Seq{Stmts: rt.panicSliceB()},
 	})
+	// Cap growth below the engine array.new limit so a wrapped/huge ncap
+	// panics rather than trapping RuntimeError. Use panicSliceB (already
+	// linked for append) — smoke tests lack panicmakeslicecap without rtlink.
+	if !rt.isZeroSizeArrayElem(arrName) {
+		maxC := &ir.Const{Op: ir.OpI32Const, I64: 1 << 26}
+		growSeq.Stmts = append(growSeq.Stmts, &ir.If{
+			Cond: &ir.Instr{Op: ir.OpI32GtU, Args: []ir.Expr{useV(ncapV), maxC}},
+			Then: &ir.Seq{Stmts: rt.panicSliceB()},
+		})
+	}
 	growAlloc, growAllocPre := rt.allocArray(arrName, useV(ncapV))
 	growSeq.Stmts = append(growSeq.Stmts, growAllocPre...)
 	growSeq.Stmts = append(growSeq.Stmts, assignV(ndataV, growAlloc))

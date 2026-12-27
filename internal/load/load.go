@@ -6,8 +6,10 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -31,6 +33,15 @@ type Config struct {
 	// Overlay, if set, replaces the source file list for the given import
 	// paths (used by LoadTest to inject *_test.go and synthetic xtest packages).
 	Overlay map[string][]string
+	// Pure forces the pure-Go package loader (no `go list` / os/exec). When
+	// false, Pure is still used automatically under GOOS=js (Wasm) where the
+	// go toolchain is unavailable. Pure loading walks the module + GOROOT
+	// trees and filters files with go/build/constraint.
+	Pure bool
+	// FS, if non-nil, is the filesystem used by the pure-Go loader instead of
+	// the OS. Paths in Dir/GOROOT/Pattern are interpreted within FS. Ignored
+	// when Pure is false and GOOS is not js.
+	FS fs.FS
 }
 
 // Package is one type-checked package in a Program.
@@ -61,15 +72,22 @@ type Program struct {
 func Load(cfg Config) (*Program, error) {
 	dir := cfg.Dir
 	if dir == "" {
-		var err error
-		dir, err = os.Getwd()
+		if cfg.FS != nil {
+			dir = "."
+		} else {
+			var err error
+			dir, err = os.Getwd()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	var err error
+	if cfg.FS == nil {
+		dir, err = filepath.Abs(dir)
 		if err != nil {
 			return nil, err
 		}
-	}
-	dir, err := filepath.Abs(dir)
-	if err != nil {
-		return nil, err
 	}
 	pattern := cfg.Pattern
 	if pattern == "" {
@@ -97,7 +115,13 @@ func Load(cfg Config) (*Program, error) {
 		return prog, nil
 	}
 
-	listed, err := goList(dir, pattern, filter.BuildTags)
+	usePure := cfg.Pure || cfg.FS != nil || runtime.GOOS == "js"
+	var listed []listPackage
+	if usePure {
+		listed, err = pureList(dir, pattern, cfg.GOROOT, filter, cfg.FS)
+	} else {
+		listed, err = goList(dir, pattern, filter.BuildTags)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -122,6 +146,7 @@ func Load(cfg Config) (*Program, error) {
 		loaded:    map[string]*Package{},
 		typesPkgs: map[string]*types.Package{},
 		prog:      prog,
+		fsys:      cfg.FS,
 	}
 
 	// Eagerly load only the roots (DepOnly=false). go list -deps also reports
@@ -205,9 +230,21 @@ func loadFiles(fset *token.FileSet, dir, name, pkgPath string, files []string, f
 }
 
 func parseFiles(fset *token.FileSet, files []string) ([]*ast.File, error) {
+	return parseFilesFS(fset, files, nil)
+}
+
+func parseFilesFS(fset *token.FileSet, files []string, fsys fs.FS) ([]*ast.File, error) {
 	var out []*ast.File
 	for _, f := range files {
-		af, err := parser.ParseFile(fset, f, nil, parser.ParseComments)
+		var src any
+		if fsys != nil {
+			data, err := fs.ReadFile(fsys, f)
+			if err != nil {
+				return nil, err
+			}
+			src = data
+		}
+		af, err := parser.ParseFile(fset, f, src, parser.ParseComments)
 		if err != nil {
 			return nil, err
 		}
@@ -278,6 +315,7 @@ type programImporter struct {
 	stack     map[string]bool
 	prog      *Program
 	overlay   map[string][]string
+	fsys      fs.FS
 }
 
 func (imp *programImporter) Import(path string) (*types.Package, error) {
@@ -355,6 +393,13 @@ func (imp *programImporter) loadOne(lp *listPackage) (*Package, error) {
 		if isStdImportPath(lp.ImportPath) && !strings.HasSuffix(lp.ImportPath, "_test") {
 			standard = true
 		}
+	} else if lp.preFiltered {
+		// Pure-Go loader already applied wasmgc filters and resolved paths.
+		goFiles = append([]string{}, lp.GoFiles...)
+		dir = lp.Dir
+		if len(goFiles) == 0 {
+			return nil, fmt.Errorf("load: package %q has no Go files", lp.ImportPath)
+		}
 	} else if standard {
 		if imp.goroot == "" {
 			return nil, fmt.Errorf("load: standard package %q required but GOROOT is unset (materialize via wasmgc-go std materialize)", lp.ImportPath)
@@ -414,7 +459,7 @@ func (imp *programImporter) loadOne(lp *listPackage) (*Package, error) {
 			Instances:  make(map[*ast.Ident]types.Instance),
 		},
 	}
-	pkg.Syntax, err = parseFiles(imp.fset, goFiles)
+	pkg.Syntax, err = parseFilesFS(imp.fset, goFiles, imp.fsys)
 	if err != nil {
 		return nil, err
 	}

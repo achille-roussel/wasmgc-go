@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"sort"
 
 	"github.com/achille-roussel/wasmgc-go/internal/desc"
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
@@ -400,7 +401,15 @@ func (fl *funcLower) scanKeepAliveVars(body *ast.BlockStmt) {
 	for obj := range deferObjs {
 		delete(fl.lastUseStmt, obj)
 	}
-	for obj, last := range fl.lastUseStmt {
+	var lastObjs []types.Object
+	for obj := range fl.lastUseStmt {
+		lastObjs = append(lastObjs, obj)
+	}
+	sort.Slice(lastObjs, func(i, j int) bool {
+		return objSortLess(lastObjs[i], lastObjs[j])
+	})
+	for _, obj := range lastObjs {
+		last := fl.lastUseStmt[obj]
 		clearStmt := last
 		if path := lastPath[obj]; len(path) > 0 {
 			for _, enc := range path {
@@ -492,6 +501,9 @@ func (fl *funcLower) maybeClearRootsAfterStmtMode(s ast.Stmt, mode clearRootsMod
 				objs = append(objs, obj)
 			}
 		}
+		sort.Slice(objs, func(i, j int) bool {
+			return objSortLess(objs[i], objs[j])
+		})
 	}
 	var out []ir.Stmt
 	seen := map[types.Object]bool{}

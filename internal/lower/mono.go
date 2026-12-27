@@ -144,7 +144,9 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 	if err := fl.preinstallClosureCells(fd.Body); err != nil {
 		return nil, err
 	}
-	// Skip preinstallAddrTakenCells — see pkg.go.
+	if err := fl.preinstallAddrTakenCells(fd.Body); err != nil {
+		return nil, err
+	}
 
 	// DA body + proofAddrTaken before lowering (see pkg.go).
 	fl.setDABody(fd.Body)
@@ -227,6 +229,9 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 		}))
 	}
 	preamble = append(preamble, clones...)
+	if len(clones) > 0 {
+		preamble = append(preamble, fl.syncCellInitsFromOrig()...)
+	}
 	if fl.needsRecoverPrologue && !fl.hasDefer {
 		preamble = append(preamble, fl.recoverPrologue()...)
 	} else if !fl.needsRecoverPrologue {

@@ -27,13 +27,33 @@ func DefaultFilter() FilterConfig {
 	}
 }
 
+// wasmgcExperimentTags is the Go 1.27 baseline GOEXPERIMENT set for a
+// target whose GOARCH is not register-ABI. build.Default.ToolTags come
+// from the compiler's own GOARCH, so a native amd64 host enables
+// goexperiment.regabiargs while the same compiler running as Wasm does
+// not. That host leak changed which goexperiment files were parsed,
+// which shifted token.Pos values and therefore local-type names.
+var wasmgcExperimentTags = []string{
+	"goexperiment.dwarf5",
+	"goexperiment.greenteagc",
+	"goexperiment.jsonv2",
+	"goexperiment.randomizedheapbase64",
+	"goexperiment.sizespecializedmalloc",
+}
+
+// wasmgcRelease is the newest go1.N release tag treated as satisfied.
+const wasmgcRelease = 27
+
 // Context returns a go/build.Context for MatchFile-based filtering.
+// ToolTags are the wasmgc target experiments, not the host toolchain's.
 func (c FilterConfig) Context() *build.Context {
 	ctx := build.Default
 	ctx.GOOS = c.GOOS
 	ctx.GOARCH = c.GOARCH
 	ctx.BuildTags = append([]string(nil), c.BuildTags...)
+	ctx.ToolTags = append([]string(nil), wasmgcExperimentTags...)
 	ctx.CgoEnabled = false
+	ctx.Compiler = "gc"
 	return &ctx
 }
 
@@ -61,7 +81,13 @@ func (c FilterConfig) EvalTags(line string) (bool, error) {
 }
 
 func (c FilterConfig) tagOK(tag string) bool {
-	if tag == c.GOOS || tag == c.GOARCH {
+	if tag == "gc" || tag == c.GOOS || tag == c.GOARCH {
+		return true
+	}
+	if tag == "unix" && unixGOOS(c.GOOS) {
+		return true
+	}
+	if releaseTag(tag) {
 		return true
 	}
 	for _, t := range c.BuildTags {
@@ -69,11 +95,37 @@ func (c FilterConfig) tagOK(tag string) bool {
 			return true
 		}
 	}
-	// goexperiment.jsonv2 is on by default in Go 1.27.
-	if tag == "goexperiment.jsonv2" {
+	for _, t := range wasmgcExperimentTags {
+		if t == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func unixGOOS(goos string) bool {
+	switch goos {
+	case "aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "linux", "netbsd", "openbsd", "solaris":
 		return true
 	}
 	return false
+}
+
+func releaseTag(tag string) bool {
+	if !strings.HasPrefix(tag, "go1.") {
+		return false
+	}
+	n := 0
+	for _, r := range tag[len("go1."):] {
+		if r < '0' || r > '9' {
+			return false
+		}
+		n = n*10 + int(r-'0')
+		if n > wasmgcRelease {
+			return false
+		}
+	}
+	return n >= 1
 }
 
 // ListGoFiles returns the .go file names in dir that pass the filter.

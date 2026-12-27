@@ -107,25 +107,25 @@ func KeepAlive(x any) {
 // Stubs overridden when finroots.go is typechecked together with this file.
 // Without finroots these stay no-ops / false so Caller/GC-only binaries
 // and fmt hello never pull unsafe.
-func finRootsKeep(obj any) bool             { return false }
-func finRootsActive() bool                  { return false }
-func finRootsBeginGC()                      {}
-func finRootsEndGC()                        {}
-func keepAliveFin(x any)                    {}
-func enterRootFrame() int32                 { return 0 }
-func leaveRootFrame(id int32)               {}
-func noteRoot(x any) int                    { return -1 }
-func setRoot(i int, x any)                  {}
-func setRoot2(i int, parent, kid any)       {}
-func clearRoot(i int)                       {}
+func finRootsKeep(obj any) bool                { return false }
+func finRootsActive() bool                     { return false }
+func finRootsBeginGC()                         {}
+func finRootsEndGC()                           {}
+func keepAliveFin(x any)                       {}
+func enterRootFrame() int32                    { return 0 }
+func leaveRootFrame(id int32)                  {}
+func noteRoot(x any) int                       { return -1 }
+func setRoot(i int, x any)                     {}
+func setRoot2(i int, parent, kid any)          {}
+func clearRoot(i int)                          {}
 func rootBundleStart(i int, parent any, n int) {}
-func rootBundleAdd(i int, x any)            {}
-func noteGlobal(x any)                      {}
-func setGlobalRoot(id int, x any)           {}
-func clearGlobalRoot(id int)                {}
-func clearGlobal(x any)                     {}
-func registerFinEdge(kid, parent any)       {}
-func registerFinSlotEdge(kid any, slot int) {}
+func rootBundleAdd(i int, x any)               {}
+func noteGlobal(x any)                         {}
+func setGlobalRoot(id int, x any)              {}
+func clearGlobalRoot(id int)                   {}
+func clearGlobal(x any)                        {}
+func registerFinEdge(kid, parent any)          {}
+func registerFinSlotEdge(kid any, slot int)    {}
 
 // SetFinalizer queues finalizer to run on the next GC. The lowerer rewrites
 // SetFinalizer(obj, fn) into registerFinalizer(func(){ fn(obj) }) so the
@@ -143,10 +143,13 @@ func registerFuncPC(name string) uintptr {
 	pc := nextPC
 	nextPC++
 	fr := callerFrame{pc: pc, file: "?", line: 1, name: name}
-	for int(pc) > len(frameTab) {
-		frameTab = append(frameTab, callerFrame{})
-	}
-	frameTab[pc-1] = fr
+	// Function PCs stay registered for the life of the program.
+	// reflect.Value.Pointer / FuncForPC may resolve them long after
+	// the registering call returns. Call frames use a ring instead:
+	// a unique PC per call would grow without bound (go/types calls
+	// runtime.Caller, so every types function is traced) and append
+	// past the Wasm array cap.
+	funcFrames = append(funcFrames, fr)
 	return pc
 }
 
@@ -154,18 +157,8 @@ func FuncForPC(pc uintptr) *Func {
 	if pc == 0 {
 		return nil
 	}
-	if int(pc) <= len(frameTab) {
-		fr := frameTab[pc-1]
-		if fr.pc != 0 {
-			return &Func{name: fr.name, entry: fr.pc, file: fr.file, line: fr.line}
-		}
-	}
-	// Fall back to the live stack (frameTab can lag if pop reordered).
-	for i := len(callerStack) - 1; i >= 0; i-- {
-		if callerStack[i].pc == pc {
-			fr := callerStack[i]
-			return &Func{name: fr.name, entry: fr.pc, file: fr.file, line: fr.line}
-		}
+	if fr, ok := lookupFrame(pc); ok {
+		return &Func{name: fr.name, entry: fr.pc, file: fr.file, line: fr.line}
 	}
 	// Never return nil for a non-zero PC: GOROOT tests call .Name() without
 	// a nil check (bug347/348). Unknown PCs get an empty placeholder.
@@ -197,14 +190,10 @@ func (f *Func) FileLine(pc uintptr) (string, int) {
 	if f == nil {
 		return "", 0
 	}
-	if pc == 0 || int(pc) > len(frameTab) {
-		return f.file, f.line
+	if fr, ok := lookupFrame(pc); ok {
+		return fr.file, fr.line
 	}
-	fr := frameTab[pc-1]
-	if fr.pc == 0 {
-		return f.file, f.line
-	}
-	return fr.file, fr.line
+	return f.file, f.line
 }
 
 // callerFrame is one synthetic PC entry for Caller / FuncForPC.
@@ -215,11 +204,41 @@ type callerFrame struct {
 	name string
 }
 
+// callRingSize bounds PC→frame storage for traced calls. CallersFrames
+// resolves a PC shortly after Callers captured it; older call PCs fall
+// back to the live stack or a placeholder. 1<<18 stays far below the
+// append cap (1<<26) even when go/types traces every call.
+const callRingSize = 1 << 18
+
 var (
 	callerStack []callerFrame
-	frameTab    []callerFrame
+	funcFrames  []callerFrame
+	callRing    []callerFrame
 	nextPC      uintptr = 1
 )
+
+func lookupFrame(pc uintptr) (callerFrame, bool) {
+	if pc == 0 {
+		return callerFrame{}, false
+	}
+	for i := 0; i < len(funcFrames); i++ {
+		if funcFrames[i].pc == pc {
+			return funcFrames[i], true
+		}
+	}
+	if n := len(callRing); n > 0 {
+		fr := callRing[int(pc%uintptr(n))]
+		if fr.pc == pc {
+			return fr, true
+		}
+	}
+	for i := len(callerStack) - 1; i >= 0; i-- {
+		if callerStack[i].pc == pc {
+			return callerStack[i], true
+		}
+	}
+	return callerFrame{}, false
+}
 
 // pushFrame records a Go frame. Emitted by lower when the package uses Caller.
 func pushFrame(file string, line int, name string) {
@@ -229,10 +248,10 @@ func pushFrame(file string, line int, name string) {
 	pc := nextPC
 	nextPC++
 	fr := callerFrame{pc: pc, file: file, line: line, name: name}
-	for int(pc) > len(frameTab) {
-		frameTab = append(frameTab, callerFrame{})
+	if len(callRing) == 0 {
+		callRing = make([]callerFrame, callRingSize)
 	}
-	frameTab[pc-1] = fr
+	callRing[int(pc%uintptr(len(callRing)))] = fr
 	callerStack = append(callerStack, fr)
 }
 
@@ -249,9 +268,12 @@ func setFramePos(file string, line int) {
 		callerStack[n-1].file = file
 		callerStack[n-1].line = line
 		pc := callerStack[n-1].pc
-		if pc > 0 && int(pc) <= len(frameTab) {
-			frameTab[pc-1].file = file
-			frameTab[pc-1].line = line
+		if nring := len(callRing); pc > 0 && nring > 0 {
+			slot := int(pc % uintptr(nring))
+			if callRing[slot].pc == pc {
+				callRing[slot].file = file
+				callRing[slot].line = line
+			}
 		}
 	}
 }
@@ -336,8 +358,7 @@ func (f *Frames) Next() (frame Frame, more bool) {
 			}, f.i < len(f.pcs)
 		}
 	}
-	if pc > 0 && int(pc) <= len(frameTab) {
-		fr := frameTab[pc-1]
+	if fr, ok := lookupFrame(pc); ok {
 		if fr.pc != 0 {
 			return Frame{
 				PC:       fr.pc,

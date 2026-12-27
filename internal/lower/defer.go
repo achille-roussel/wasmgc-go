@@ -580,14 +580,27 @@ func (fl *funcLower) deferAddSigArgs(
 	}
 	for i, ex := range args {
 		var want ir.Type
+		var goTy types.Type
 		if i < nParams {
-			want, err = fl.mapType(fsig.Params().At(i).Type())
+			goTy = fsig.Params().At(i).Type()
+			want, err = fl.mapType(goTy)
 			if err != nil {
 				return 0, err
 			}
 		} else if ex != nil {
 			// Should not happen: lowerArgsWithSig packs variadic into Params.
 			want = typeIface
+		}
+		// Struct/array args are object refs. Capture a copy so a later
+		// in-place assignment of the source is invisible to the thunk
+		// (go/types Checker.funcBody saves environment this way).
+		if goTy != nil && needsValueClone(goTy) && ex != nil && !isFreshValueAlloc(ex) {
+			cloned, cst, cerr := fl.cloneValue(ex, goTy)
+			if cerr != nil {
+				return 0, cerr
+			}
+			*stmts = append(*stmts, cst...)
+			ex = cloned
 		}
 		t := fl.newTemp(want)
 		*stmts = append(*stmts, fl.assignTemp(t, ex))

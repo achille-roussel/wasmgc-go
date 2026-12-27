@@ -405,8 +405,8 @@ func (g *gen) wrapEntryForUnrecovered(name string) {
 	if g.goexitTagDeclared || g.m.LookupFunc("runtime.goexitDone") != nil {
 		gexn := &ir.Var{Name: "gexn", Typ: ir.TypeExn}
 		gtry := &ir.Try{
-			Body: inner,
-			Tag:  "$go.goexit",
+			Body:   inner,
+			Tag:    "$go.goexit",
 			Params: []*ir.Var{gexn},
 			Handler: &ir.Seq{Stmts: []ir.Stmt{
 				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpDrop, Args: []ir.Expr{&ir.Name{Raw: gexn.Name, Var: gexn}}}},
@@ -649,7 +649,7 @@ func (g *gen) bodyDeferRun() wasm.Code {
 	// when it is responsible for the panic.
 	enc.GlobalGet(g.globals["$g"])
 	enc.StructGet(gTy, 2)
-	enc.LocalSet(5) // startPanic
+	enc.LocalSet(5)              // startPanic
 	enc.Block(wasm.BlockEmpty()) // $done
 	enc.Loop(wasm.BlockEmpty())  // $walk
 	enc.LocalGet(0)
@@ -705,7 +705,7 @@ func (g *gen) bodyDeferRun() wasm.Code {
 		enc.Br(1) // → $cont (normal)
 	}
 	enc.Unreachable()
-	enc.End() // $handler
+	enc.End()       // $handler
 	enc.LocalSet(3) // exn
 	enc.LocalSet(2) // pobj — already on $g via throwPanic
 	enc.LocalGet(3)
@@ -734,8 +734,8 @@ func (g *gen) bodyDeferRun() wasm.Code {
 	enc.End()
 	enc.End()
 	if g.goexitTagDeclared {
-		enc.Br(1) // panic handled → $cont (skip goexit handler)
-		enc.End() // $gohandler
+		enc.Br(1)  // panic handled → $cont (skip goexit handler)
+		enc.End()  // $gohandler
 		enc.Drop() // goexit exn
 		enc.I32Const(1)
 		enc.LocalSet(7) // goexitPending
@@ -815,7 +815,7 @@ func (g *gen) bodyDeferRun() wasm.Code {
 	enc.Else()
 	// walk startPanic.next* for $g.panic (proper ancestor?)
 	enc.LocalGet(5)
-	enc.LocalSet(6) // walk
+	enc.LocalSet(6)              // walk
 	enc.Block(wasm.BlockEmpty()) // $ancDone
 	enc.Loop(wasm.BlockEmpty())  // $ancWalk
 	enc.LocalGet(6)
@@ -1071,6 +1071,23 @@ func (g *gen) bodyConcatStrings() wasm.Code {
 	enc.StructGet(strTy, 2)
 	enc.I32Add()
 	enc.LocalSet(2)
+	// Overflow or over-limit sum → panicmakeslicelen (recoverable) instead of
+	// V8's RuntimeError from array.new. Local 2 holds len(a)+len(b).
+	panicLen, hasPanicLen := g.funcs["runtime.panicmakeslicelen"]
+	enc.LocalGet(2)
+	enc.LocalGet(0)
+	enc.StructGet(strTy, 2)
+	enc.I32LtU() // wrapped below len(a)
+	enc.LocalGet(2)
+	enc.I32Const(1 << 26)
+	enc.I32GtU() // above engine-safe make limit
+	enc.I32Or()
+	enc.If(wasm.BlockEmpty())
+	if hasPanicLen {
+		enc.Call(panicLen)
+	}
+	enc.Unreachable()
+	enc.End()
 	enc.LocalGet(2)
 	enc.I32Eqz()
 	enc.If(wasm.BlockVal(wasm.Ref(wasm.TypeIndexHeap(strTy))))

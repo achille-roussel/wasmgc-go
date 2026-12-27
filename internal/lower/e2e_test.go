@@ -88,6 +88,246 @@ func main() {
 	runNode(t, b, "hello, world\n")
 }
 
+// Closure bodies take an implicit IR param named "clos". A Go parameter or
+// capture with that name must not steal the receiver slot (deferClosure's
+// callBuilder is `func(child, clos, fieldOf)` and trapped on stage1).
+func TestE2EClosParamName(t *testing.T) {
+	b := lowerToWasm(t, `package main
+func add(clos int) int { return clos + 1 }
+func main() {
+	n := 7
+	f := func(clos int) int { return n + clos }
+	println(f(3))
+	g := add
+	println(g(9))
+	clos := 4
+	h := func() { println(clos) }
+	h()
+}
+`)
+	runNode(t, b, "10\n10\n4\n")
+}
+
+// Assignments to an address-taken local must write the cell even when &x
+// appears later in the function (deferClosure appends then takes &stmts).
+func TestE2EAddrTakenSliceAfterAssign(t *testing.T) {
+	b := lowerToWasm(t, `package main
+func maybe(p *[]int) {
+	*p = append(*p, 99)
+}
+func main() {
+	var s []int
+	s = append(s, 1)
+	if false {
+		maybe(&s)
+	}
+	println(len(s), s[0])
+}
+`)
+	runNode(t, b, "1 1\n")
+}
+
+// Address-taken struct locals declared in a loop must be distinct objects.
+// Otherwise go/types.replaceRecvType's `newsig := *sig; &newsig` aliases every
+// method onto one Signature and Equal picks up Hash's parameter types.
+func TestE2ELoopStructAddr(t *testing.T) {
+	b := lowerToWasm(t, `package main
+type Sig struct{ a, b int }
+func main() {
+	in := []Sig{{1, 10}, {2, 20}, {3, 30}}
+	var out []*Sig
+	for _, s := range in {
+		copy := s
+		out = append(out, &copy)
+	}
+	same := 0
+	if out[0] == out[1] {
+		same = 1
+	}
+	println(out[0].a, out[0].b, same)
+	println(out[1].a, out[1].b)
+	println(out[2].a, out[2].b)
+}
+`)
+	runNode(t, b, "1 10 0\n2 20\n3 30\n")
+}
+
+// Value-receiver clone must land in the address-taken cell. Otherwise
+// WithPadding-style `clone; mutate; return &recv` writes the caller's object
+// (encoding/base64 StdEncoding lost padding when RawStdEncoding inited).
+func TestE2EValueRecvAddrClone(t *testing.T) {
+	b := lowerToWasm(t, `package main
+type Enc struct{ pad int }
+func (e Enc) WithPad(p int) *Enc {
+	e.pad = p
+	return &e
+}
+var Std = Enc{pad: 1}
+func main() {
+	p := Std.WithPad(-1)
+	println(Std.pad, p.pad)
+}
+`)
+	runNode(t, b, "1 -1\n")
+}
+
+// Nested struct fields in a composite literal must copy. Assignment updates
+// the source in place; aliasing would rewrite every stored copy. The
+// self-host compiler hit this in emitGlobals / AddGlobal.
+func TestE2ENestedStructCompositeCopy(t *testing.T) {
+	b := lowerToWasm(t, `package main
+type Inner struct { N int }
+type Outer struct { Inner Inner }
+func add(gs []Outer, o Outer) []Outer { return append(gs, o) }
+func main() {
+	var gs []Outer
+	var in Inner
+	for i := 1; i <= 3; i++ {
+		in = Inner{N: i}
+		gs = add(gs, Outer{Inner: in})
+	}
+	in.N = 99
+	for i := 0; i < len(gs); i++ {
+		println(gs[i].Inner.N)
+	}
+}
+`)
+	runNode(t, b, "1\n2\n3\n")
+}
+
+// In-place field writes must not rewrite nested copies already stored in a
+// composite literal. The previous test reseated `in = Inner{N: i}`, which
+// hid aliasing; emitGlobals mutates one ValType local and stores it.
+func TestE2ENestedStructCompositeInPlace(t *testing.T) {
+	b := lowerToWasm(t, `package main
+type Inner struct { N int }
+type Outer struct { Inner Inner }
+func main() {
+	var gs []Outer
+	var in Inner
+	for i := 1; i <= 3; i++ {
+		in.N = i
+		gs = append(gs, Outer{Inner: in})
+	}
+	in.N = 99
+	for i := 0; i < len(gs); i++ {
+		println(gs[i].Inner.N)
+	}
+}
+`)
+	runNode(t, b, "1\n2\n3\n")
+}
+
+func TestE2ELoopAddrCells(t *testing.T) {
+	b := lowerToWasm(t, `package main
+func main() {
+	var ps []*int
+	for i := 0; i < 3; i++ {
+		var t int
+		t = i + 1
+		ps = append(ps, &t)
+	}
+	println(*ps[0], *ps[1], *ps[2])
+	var rs []*int
+	for i := range 3 {
+		rs = append(rs, &i)
+	}
+	println(*rs[0], *rs[1], *rs[2])
+}
+`)
+	runNode(t, b, "1 2 3\n0 1 2\n")
+}
+
+// Assign-form range reuses the same binding, so stored &v pointers alias
+// (escape.go range_escapes2). DEFINE-form range still gets a fresh cell.
+func TestE2ERangeAssignAddrAlias(t *testing.T) {
+	b := lowerToWasm(t, `package main
+func main() {
+	var a [2]int
+	a[0] = 101
+	a[1] = 102
+	var p [2]*int
+	var k, v int
+	for k, v = range a {
+		p[k] = &v
+	}
+	same := 0
+	if p[0] == p[1] {
+		same = 1
+	}
+	println(*p[0], *p[1], same)
+	var q [2]*int
+	for i, x := range a {
+		q[i] = &x
+	}
+	diff := 0
+	if q[0] != q[1] {
+		diff = 1
+	}
+	println(*q[0], *q[1], diff)
+}
+`)
+	runNode(t, b, "102 102 1\n101 102 1\n")
+}
+
+// A captured slice assigned before range-over-func must keep later writes.
+// issue69507 shrinks `all = all[:k]` then continues, and only later ranges
+// Keys(bestM) which captures all.
+func TestE2ERangeFuncCapturedSliceShrink(t *testing.T) {
+	b := lowerToWasm(t, `package main
+func seq(yield func(int) bool) {
+	yield(1)
+}
+func main() {
+	all := []int{2, 1}
+	steps := 0
+	for len(all) > 0 {
+		cur := all[0]
+		next := []int{}
+		for i := 1; i < len(all); i++ {
+			next = append(next, all[i])
+		}
+		all = next
+		if cur == 1 {
+			steps++
+			continue
+		}
+		for c := range seq {
+			all = append(all, c)
+		}
+		steps++
+		if steps > 8 {
+			println("loop")
+			return
+		}
+	}
+	println("ok", steps)
+}
+`)
+	runNode(t, b, "ok 3\n")
+}
+
+// Captured 3-clause indexes must not restore a stale cell over i++
+// (gcgort chanT: for i := 0; i < mods; i++ { go func() { a <- i }() }).
+func TestE2ECapturedForIndexProgress(t *testing.T) {
+	b := lowerToWasm(t, `package main
+func main() {
+	var fs []func() int
+	n := 0
+	for i := 0; i < 5; i++ {
+		fs = append(fs, func() int { return i })
+		n++
+		if n > 8 {
+			println("loop")
+			return
+		}
+	}
+	println(n, fs[0](), fs[4]())
+}
+`)
+	runNode(t, b, "5 0 4\n")
+}
+
 func TestE2EFib(t *testing.T) {
 	b := lowerToWasm(t, `package main
 func fib(n int) int {

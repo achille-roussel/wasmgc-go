@@ -288,6 +288,16 @@ func (fl *funcLower) cloneIfValue(src ir.Expr, goTy types.Type) (ir.Expr, []ir.S
 	return &ir.Instr{Op: ir.OpCall, Func: name, Type: irTy, Args: []ir.Expr{src}}, nil, nil
 }
 
+// cloneCompositeValue copies a struct or array stored into a composite
+// literal. The outer object is fresh, but a nested value field or element
+// must still be independent of its source: assignment copies in place, so
+// aliasing would let a later write rewrite every stored copy. That showed
+// up when the compiler itself ran as Wasm and emitGlobals reused one
+// ValType local across AddGlobal(GlobalType{Type: vt}).
+func (fl *funcLower) cloneCompositeValue(src ir.Expr, goTy types.Type) (ir.Expr, []ir.Stmt, error) {
+	return fl.cloneIfValue(src, goTy)
+}
+
 func valueCloneFuncName(typeName string) string {
 	return "$go.vclone." + valueCopyFuncName(typeName)[len("$go.vcopy."):]
 }

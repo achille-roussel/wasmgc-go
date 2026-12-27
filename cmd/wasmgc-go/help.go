@@ -114,6 +114,8 @@ Flags:
   -vet-fail            treat int64→int conversion warnings as errors
   -goroot path         override the materialized GOROOT cache
   -skip-stdlib         do not materialize GOROOT (packages with no std imports)
+  -pure                pure-Go package loader (no go list; auto on GOOS=js)
+  -moduleroot path     wasmgc-go module root for std/src runtime rewrites
 
 Examples:
   wasmgc-go build .
@@ -121,6 +123,7 @@ Examples:
   wasmgc-go build -target=browser -o app.wasm .
   wasmgc-go build -names -size -o hello.wasm .
   wasmgc-go build -opt=z -o hello.wasm .
+  wasmgc-go build -pure -goroot "$GOROOT" -o out.wasm .
 
 Exit codes: 0 ok, 1 compile/write/opt failure, 2 usage or bad -target/-opt.
 `)
