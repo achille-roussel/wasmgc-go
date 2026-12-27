@@ -136,9 +136,9 @@ size corpus stay independent of whether Binaryen is installed):
 | Flag | Behavior |
 |---|---|
 | `-opt=none` | Skip (default). Fast, deterministic, no external deps. |
-| `-opt=auto` | Run `wasm-opt -Oz` if `wasm-opt` is on `PATH`, else skip. |
-| `-opt=s` | `wasm-opt -Os` (error with install hint if missing). |
-| `-opt=z` | `wasm-opt -Oz` (error with install hint if missing). |
+| `-opt=auto` | Run `wasm-opt --gufa-optimizing -Oz` if `wasm-opt` is on `PATH`, else skip. |
+| `-opt=s` | `wasm-opt -Os` (error with install hint if missing; keeps the fast path). |
+| `-opt=z` | `wasm-opt --gufa-optimizing -Oz` (error with install hint if missing). |
 
 Override the binary with `-wasm-opt=/path/to/wasm-opt` or `$WASM_OPT`.
 `run` / `test` also accept `-opt` but default to `none` so dev loops stay fast.
