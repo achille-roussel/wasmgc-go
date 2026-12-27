@@ -19,7 +19,7 @@ const (
 	None Level = "none"
 	Auto Level = "auto"
 	S    Level = "s" // -Os
-	Z    Level = "z" // -Oz
+	Z    Level = "z" // --gufa-optimizing -Oz
 )
 
 // ParseLevel validates an -opt flag value.
@@ -132,13 +132,17 @@ func Optimize(in []byte, opts Options) ([]byte, error) {
 
 // ArgsForTest returns the argv wasm-opt would receive (without the binary),
 // for unit tests that mock the driver.
+//
+// -opt=s stays fast (-Os only). -opt=z / auto run --gufa-optimizing before -Oz:
+// on ./cmd/wasmgc-go that order beat -Oz --gufa-optimizing for both raw and
+// gzip -9 size (do not enable --closed-world; it grew the binary).
 func ArgsForTest(inPath, outPath string, opts Options) []string {
 	args := append([]string{}, featureFlags...)
 	switch opts.Level {
 	case S:
 		args = append(args, "-Os")
 	case Z, Auto:
-		args = append(args, "-Oz")
+		args = append(args, "--gufa-optimizing", "-Oz")
 	}
 	if opts.KeepDebug {
 		args = append(args, "--debuginfo")

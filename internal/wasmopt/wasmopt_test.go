@@ -102,6 +102,7 @@ func TestArgsForTestFeatureFlags(t *testing.T) {
 		"--enable-bulk-memory",
 		"--enable-sign-ext",
 		"--enable-nontrapping-float-to-int",
+		"--gufa-optimizing",
 		"-Oz",
 		"in.wasm",
 		"-o",
@@ -114,11 +115,33 @@ func TestArgsForTestFeatureFlags(t *testing.T) {
 	if strings.Contains(joined, "--debuginfo") {
 		t.Fatalf("debuginfo should be off by default: %v", args)
 	}
+	// z/auto: GUFA before -Oz; s must stay -Os-only (no GUFA).
+	gufaIdx, ozIdx := -1, -1
+	for i, a := range args {
+		switch a {
+		case "--gufa-optimizing":
+			gufaIdx = i
+		case "-Oz":
+			ozIdx = i
+		}
+	}
+	if gufaIdx < 0 || ozIdx < 0 || gufaIdx > ozIdx {
+		t.Fatalf("want --gufa-optimizing before -Oz: %v", args)
+	}
+
+	args = wasmopt.ArgsForTest("in.wasm", "out.wasm", wasmopt.Options{Level: wasmopt.Auto})
+	joined = strings.Join(args, " ")
+	if !strings.Contains(joined, "--gufa-optimizing") || !strings.Contains(joined, "-Oz") {
+		t.Fatalf("auto should match z: %v", args)
+	}
 
 	args = wasmopt.ArgsForTest("in.wasm", "out.wasm", wasmopt.Options{Level: wasmopt.S, KeepDebug: true})
 	joined = strings.Join(args, " ")
 	if !strings.Contains(joined, "-Os") || !strings.Contains(joined, "--debuginfo") {
 		t.Fatalf("want -Os --debuginfo: %v", args)
+	}
+	if strings.Contains(joined, "--gufa-optimizing") {
+		t.Fatalf("s must not use --gufa-optimizing: %v", args)
 	}
 }
 
@@ -165,13 +188,26 @@ func TestOptimizeMockBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	argv := string(log)
-	for _, want := range []string{"--enable-gc", "--enable-exception-handling", "-Oz"} {
+	for _, want := range []string{"--enable-gc", "--enable-exception-handling", "--gufa-optimizing", "-Oz"} {
 		if !strings.Contains(argv, want) {
 			t.Fatalf("mock argv missing %q:\n%s", want, argv)
 		}
 	}
 	if strings.Contains(argv, "--debuginfo") {
 		t.Fatalf("unexpected --debuginfo:\n%s", argv)
+	}
+	lines := strings.Split(strings.TrimSpace(argv), "\n")
+	gufaIdx, ozIdx := -1, -1
+	for i, a := range lines {
+		switch a {
+		case "--gufa-optimizing":
+			gufaIdx = i
+		case "-Oz":
+			ozIdx = i
+		}
+	}
+	if gufaIdx < 0 || ozIdx < 0 || gufaIdx > ozIdx {
+		t.Fatalf("want --gufa-optimizing before -Oz:\n%s", argv)
 	}
 
 	_, err = wasmopt.Optimize(in, wasmopt.Options{
@@ -186,6 +222,9 @@ func TestOptimizeMockBinary(t *testing.T) {
 	argv = string(log)
 	if !strings.Contains(argv, "-Os") || !strings.Contains(argv, "--debuginfo") {
 		t.Fatalf("want -Os --debuginfo:\n%s", argv)
+	}
+	if strings.Contains(argv, "--gufa-optimizing") {
+		t.Fatalf("s must not use --gufa-optimizing:\n%s", argv)
 	}
 }
 

@@ -106,10 +106,10 @@ Flags:
   -size                print Wasm section sizes to stderr
   -opt none|auto|s|z   Binaryen wasm-opt post-pass (default: none)
                          none: skip (fast, no external deps, deterministic)
-                         auto: run wasm-opt -Oz if on PATH, else skip
-                         s:    wasm-opt -Os (error if wasm-opt missing)
-                         z:    wasm-opt -Oz (error if wasm-opt missing)
-                       Typical -opt=z size cut is ~35% on large programs.
+                         auto: run wasm-opt --gufa-optimizing -Oz if on PATH, else skip
+                         s:    wasm-opt -Os (error if wasm-opt missing; fast)
+                         z:    wasm-opt --gufa-optimizing -Oz (error if missing)
+                       Typical -opt=z size cut is ~35%+ on large programs.
   -wasm-opt path       wasm-opt binary (default: $WASM_OPT or PATH)
   -vet-fail            treat int64→int conversion warnings as errors
   -goroot path         override the materialized GOROOT cache
