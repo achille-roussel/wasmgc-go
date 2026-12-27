@@ -378,6 +378,104 @@ func TestM5TypeSwitchCaptureE2E(t *testing.T) {
 	runM2(t, "typeswitch_capture", "ok\n", 8192)
 }
 
+// TestFramePosLinesE2E checks exact Caller / panic line numbers after
+// setFramePos elision (same-line dedup, pure-stmt skip, loop header rebind).
+func TestFramePosLinesE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	dir := t.TempDir()
+	srcDir := filepath.Join("testdata", "framepos_lines")
+	for _, n := range []string{"main.go", "go.mod"} {
+		data, err := os.ReadFile(filepath.Join(srcDir, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, n), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exe := buildDriver(t)
+	goroot := materializeGOROOT(t, exe)
+	cmd := exec.Command(exe, "run", "-goroot", goroot, ".")
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run: %v\nstdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
+	want := "same-line ok\nmulti ok\nloop ok\nbounds ok\nnil ok\niface-eq ok\nrange-expr ok\ncontinue-post ok\npromo ok\nrangefunc ok\niface-switch ok\n"
+	if stdout.String() != want {
+		t.Fatalf("stdout %q, want %q\nstderr=%q", stdout.String(), want, stderr.String())
+	}
+}
+
+// TestGOROOTBug348E2E runs $GOROOT/test/fixedbugs/bug348.go: a nil deref while
+// evaluating a range expression must report the range line (17), not the
+// function's closing brace.
+func TestGOROOTBug348E2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	if !jspiAvailable(t) {
+		t.Fatal("JSPI (WebAssembly.Suspending) required; need Node.js 25+")
+	}
+	src := findBug348(t)
+	dir := t.TempDir()
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bug348.go"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module bug348\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exe := buildDriver(t)
+	goroot := materializeGOROOT(t, exe)
+	cmd := exec.Command(exe, "run", "-goroot", goroot, ".")
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run: %v\nstdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String(), "BUG:") {
+		t.Fatalf("bug348 failed: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+func findBug348(t *testing.T) string {
+	t.Helper()
+	cands := []string{
+		os.Getenv("WASMGC_GOROOT"),
+		filepath.Join(os.Getenv("HOME"), ".cache/wasmgc-go/src-go1.27.4"),
+		filepath.Join(os.Getenv("HOME"), "gosrc/go"),
+		filepath.Join(os.Getenv("HOME"), "gosrc"),
+	}
+	for _, root := range cands {
+		if root == "" {
+			continue
+		}
+		p := filepath.Join(root, "test", "fixedbugs", "bug348.go")
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+		p = filepath.Join(root, "go", "test", "fixedbugs", "bug348.go")
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	t.Skip("GOROOT test/fixedbugs/bug348.go not found")
+	return ""
+}
+
 // TestCallerFrameRingE2E: tracing every call used to append one frameTab
 // entry per call. Past 1<<26 entries, append panicked with slice bounds.
 // go/types calls runtime.Caller, so compiling with the Wasm compiler traces

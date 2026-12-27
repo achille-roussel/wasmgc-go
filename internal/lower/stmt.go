@@ -189,6 +189,7 @@ func (fl *funcLower) lowerGotoSegBody(sg gotoSeg) ([]ir.Stmt, error) {
 	// fall-through predecessor (and miss proofs cleared at the goto source).
 	if sg.label != "" {
 		fl.clearNonNullProofs()
+		fl.invalidateFramePos()
 	}
 	var body []ir.Stmt
 	for j, s := range sg.stmts {
@@ -246,6 +247,7 @@ func (fl *funcLower) stmtBlockGotoForward(segs []gotoSeg) (ir.Region, error) {
 	}
 	// After the whole goto CFG, proofs from any segment must not escape.
 	fl.clearNonNullProofs()
+	fl.invalidateFramePos()
 	return &ir.Seq{Stmts: stmts}, nil
 }
 
@@ -292,6 +294,7 @@ func (fl *funcLower) stmtBlockGotoDispatch(segs []gotoSeg) (ir.Region, error) {
 	}
 
 	fl.clearNonNullProofs()
+	fl.invalidateFramePos()
 	return &ir.Seq{Stmts: []ir.Stmt{
 		fl.assignVar(state, fl.i32const(0)),
 		&ir.Dispatch{Name: loopName, State: state, Arms: irArms},
@@ -315,70 +318,17 @@ func segEndsWithTransfer(stmts []ast.Stmt) bool {
 	return false
 }
 
-// setFramePosAt emits runtime.setFramePos for pos when Caller tracing is on.
-func (fl *funcLower) setFramePosAt(pos token.Pos) ir.Stmt {
-	if fl.pkg == nil || !fl.pkg.traceCaller || fl.fset == nil || !pos.IsValid() {
-		return nil
-	}
-	p := fl.fset.Position(pos)
-	if p.Line <= 0 {
-		return nil
-	}
-	return &ir.ExprStmt{X: &ir.Instr{
-		Op:   ir.OpCall,
-		Func: "runtime.setFramePos",
-		Args: []ir.Expr{
-			&ir.Instr{Op: ir.OpStringLit, Str: p.Filename},
-			&ir.Const{Op: ir.OpI32Const, I64: int64(p.Line)},
-		},
-	}}
-}
-
 func (fl *funcLower) stmt(s ast.Stmt) ([]ir.Stmt, error) {
 	var prefix []ir.Stmt
 	if fl.pkg != nil && fl.pkg.traceCaller && fl.fset != nil && s != nil {
 		// Defer/go must not clobber the outer frame's return-PC line; the
 		// deferred body pushes its own frame. BranchStmt has no useful line.
-		switch s.(type) {
-		case *ast.DeferStmt, *ast.GoStmt, *ast.BranchStmt, *ast.EmptyStmt, *ast.DeclStmt:
-			// skip setFrameLine
-		default:
-			pos := fl.fset.Position(s.Pos())
-			// Select panic sites are attributed to the case clause (bug347).
-			if sel, ok := s.(*ast.SelectStmt); ok && sel.Body != nil {
-				for _, stmt := range sel.Body.List {
-					if cc, ok := stmt.(*ast.CommClause); ok && cc.Comm != nil {
-						if p := fl.fset.Position(cc.Comm.Pos()); p.Line > 0 {
-							pos = p
-							break
-						}
-					}
-				}
-			}
-			// Method/func calls: attribute to the selector/func name, not the
-			// receiver (devirtualization_nil_panics: `v.\n\tA()` → line of A).
-			if es, ok := s.(*ast.ExprStmt); ok {
-				if call, ok := es.X.(*ast.CallExpr); ok {
-					callPos := call.Pos()
-					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
-						callPos = sel.Sel.Pos()
-					} else if call.Fun != nil {
-						callPos = call.Fun.Pos()
-					}
-					if p := fl.fset.Position(callPos); p.Line > 0 {
-						pos = p
-					}
-				}
-			}
-			if pos.Line > 0 {
-				prefix = []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{
-					Op:   ir.OpCall,
-					Func: "runtime.setFramePos",
-					Args: []ir.Expr{
-						&ir.Instr{Op: ir.OpStringLit, Str: pos.Filename},
-						&ir.Const{Op: ir.OpI32Const, I64: int64(pos.Line)},
-					},
-				}}}
+		// Pure non-trapping / non-calling statements cannot observe the line
+		// before a later site, so skip setFramePos (same-line dedup also
+		// applies inside emitSetFramePos).
+		if file, line := fl.stmtFramePos(s); line > 0 && fl.stmtNeedsFramePos(s) {
+			if st := fl.emitSetFramePos(file, line); st != nil {
+				prefix = []ir.Stmt{st}
 			}
 		}
 	}
@@ -2038,7 +1988,7 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 				idx = &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{idx}}
 			}
 		}
-		frameAtLbrack := fl.setFramePosAt(lhs.Lbrack)
+		frameAtLbrack := fl.setFramePosAtCold(lhs.Lbrack)
 		panicThen := func(call ir.Stmt) []ir.Stmt {
 			var then []ir.Stmt
 			if frameAtLbrack != nil {
@@ -2380,12 +2330,14 @@ func (fl *funcLower) ifStmt(s *ast.IfStmt) ([]ir.Stmt, error) {
 	out = append(out, cstmts...)
 	// Non-null proofs must not leak across branches; join by intersection.
 	pre := fl.snapshotNonNull()
+	preFrame := fl.snapshotFramePos()
 	thenR, err := fl.stmtBlock(s.Body)
 	if err != nil {
 		return nil, err
 	}
 	thenSnap := fl.snapshotNonNull()
 	fl.restoreNonNull(pre)
+	fl.restoreFramePos(preFrame)
 	var elseR ir.Region
 	if s.Else != nil {
 		switch e := s.Else.(type) {
@@ -2409,6 +2361,8 @@ func (fl *funcLower) ifStmt(s *ast.IfStmt) ([]ir.Stmt, error) {
 		// No else: proofs that hold whether or not then ran = pre ∩ then.
 		fl.intersectNonNull(pre, thenSnap)
 	}
+	// Live frame line differs by branch; re-emit after the join.
+	fl.invalidateFramePos()
 	out = append(out, &ir.If{Cond: cond, Then: thenR, Else: elseR})
 	for _, obj := range initScope {
 		delete(fl.vars, obj)
@@ -2710,6 +2664,12 @@ func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) 
 	for _, obj := range fl.forClauseIterObjs(s) {
 		ctrlObjs[obj] = true
 	}
+	// Loop header: body/post may have changed the live line; re-bind before
+	// cond so a trapping condition reports the header line, not the body.
+	fl.invalidateFramePos()
+	if fr := fl.loopHeaderFramePos(s); fr != nil {
+		bodySeq.Stmts = append(bodySeq.Stmts, fr)
+	}
 	if s.Cond != nil {
 		prevCtrl := fl.loopCtrlPlain
 		fl.loopCtrlPlain = ctrlObjs
@@ -2748,6 +2708,9 @@ func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) 
 	bodySeq.Stmts = append(bodySeq.Stmts, fl.syncCellsToPlain()...)
 
 	if s.Post != nil {
+		// continue (and fall-through) reach the post from any line in the
+		// body; do not assume the body's last emitted line is still live.
+		fl.invalidateFramePos()
 		prevCtrl := fl.loopCtrlPlain
 		fl.loopCtrlPlain = ctrlObjs
 		post, err := fl.stmt(s.Post)
@@ -2761,6 +2724,7 @@ func (fl *funcLower) forStmt(s *ast.ForStmt, goLabel string) ([]ir.Stmt, error) 
 
 	loop := &ir.Loop{Name: loopL, Body: bodySeq}
 	out = append(out, &ir.Block{Name: breakL, Body: &ir.Seq{Stmts: []ir.Stmt{loop}}})
+	fl.invalidateFramePos() // exit may leave any iteration's line
 	return out, nil
 }
 
@@ -2768,6 +2732,7 @@ func (fl *funcLower) labeledStmt(s *ast.LabeledStmt) ([]ir.Stmt, error) {
 	name := s.Label.Name
 	// goto may land here from an arbitrary predecessor — drop non-null proofs.
 	fl.clearNonNullProofs()
+	fl.invalidateFramePos()
 	switch body := s.Stmt.(type) {
 	case *ast.ForStmt:
 		return fl.forStmt(body, name)
@@ -2958,6 +2923,29 @@ func (fl *funcLower) emitRangeAssignForm(
 }
 
 func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, error) {
+	// Labeled ranges and goto dispatch call rangeStmt directly, skipping
+	// fl.stmt's prefix. Emit here so a panicking range expr / iterator call
+	// still records this statement's line (same-line dedup if stmt already
+	// emitted).
+	var prefix []ir.Stmt
+	if fl.pkg != nil && fl.pkg.traceCaller && fl.stmtNeedsFramePos(s) {
+		if file, line := fl.stmtFramePos(s); line > 0 {
+			if st := fl.emitSetFramePos(file, line); st != nil {
+				prefix = []ir.Stmt{st}
+			}
+		}
+	}
+	out, err := fl.rangeStmtBody(s, goLabel)
+	if err != nil {
+		return nil, err
+	}
+	if len(prefix) == 0 {
+		return out, nil
+	}
+	return append(prefix, out...), nil
+}
+
+func (fl *funcLower) rangeStmtBody(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, error) {
 	prevDeferLoop := fl.deferInLoop
 	fl.deferInLoop = true
 	defer func() { fl.deferInLoop = prevDeferLoop }()
@@ -3127,6 +3115,10 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 	}()
 
 	bodySeq := &ir.Seq{}
+	fl.invalidateFramePos()
+	if fr := fl.loopHeaderFramePos(s); fr != nil {
+		bodySeq.Stmts = append(bodySeq.Stmts, fr)
+	}
 	// if i >= len { br break }
 	bodySeq.Stmts = append(bodySeq.Stmts, &ir.Br{
 		Label: breakL,
@@ -3268,6 +3260,7 @@ func (fl *funcLower) rangeStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, err
 
 	loop := &ir.Loop{Name: loopL, Body: bodySeq}
 	out = append(out, &ir.Block{Name: breakL, Body: &ir.Seq{Stmts: []ir.Stmt{loop}}})
+	fl.invalidateFramePos()
 	return out, nil
 }
 
@@ -3365,6 +3358,10 @@ func (fl *funcLower) rangeStringStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stm
 	}()
 
 	bodySeq := &ir.Seq{}
+	fl.invalidateFramePos()
+	if fr := fl.loopHeaderFramePos(s); fr != nil {
+		bodySeq.Stmts = append(bodySeq.Stmts, fr)
+	}
 	bodySeq.Stmts = append(bodySeq.Stmts, &ir.Br{
 		Label: breakL,
 		Cond:  &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{fl.useVar(i), fl.useVar(lenV)}},
@@ -3447,6 +3444,7 @@ func (fl *funcLower) rangeStringStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stm
 	bodySeq.Stmts = append(bodySeq.Stmts, &ir.Br{Label: loopL})
 	loop := &ir.Loop{Name: loopL, Body: bodySeq}
 	out = append(out, &ir.Block{Name: breakL, Body: &ir.Seq{Stmts: []ir.Stmt{loop}}})
+	fl.invalidateFramePos()
 	return out, nil
 }
 
@@ -3635,6 +3633,10 @@ func (fl *funcLower) rangeIntStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 		geOp = ir.OpI32GeU
 	}
 	bodySeq := &ir.Seq{}
+	fl.invalidateFramePos()
+	if fr := fl.loopHeaderFramePos(s); fr != nil {
+		bodySeq.Stmts = append(bodySeq.Stmts, fr)
+	}
 	bodySeq.Stmts = append(bodySeq.Stmts, &ir.Br{
 		Label: breakL,
 		Cond:  &ir.Instr{Op: geOp, Args: []ir.Expr{fl.useVar(i), fl.useVar(nV)}},
@@ -3669,6 +3671,7 @@ func (fl *funcLower) rangeIntStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 	bodySeq.Stmts = append(bodySeq.Stmts, &ir.Br{Label: loopL})
 	loop := &ir.Loop{Name: loopL, Body: bodySeq}
 	out = append(out, &ir.Block{Name: breakL, Body: &ir.Seq{Stmts: []ir.Stmt{loop}}})
+	fl.invalidateFramePos()
 	return out, nil
 }
 
@@ -3743,6 +3746,10 @@ func (fl *funcLower) rangeChanStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt,
 	}()
 
 	bodySeq := &ir.Seq{}
+	fl.invalidateFramePos()
+	if fr := fl.loopHeaderFramePos(s); fr != nil {
+		bodySeq.Stmts = append(bodySeq.Stmts, fr)
+	}
 	recv := &ir.Instr{
 		Op:   ir.OpChanRecv,
 		Type: valTy,
@@ -3804,6 +3811,7 @@ func (fl *funcLower) rangeChanStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt,
 
 	loop := &ir.Loop{Name: loopL, Body: bodySeq}
 	out = append(out, &ir.Block{Name: breakL, Body: &ir.Seq{Stmts: []ir.Stmt{loop}}})
+	fl.invalidateFramePos()
 	return out, nil
 }
 
@@ -3962,6 +3970,17 @@ func (fl *funcLower) switchStmt(s *ast.SwitchStmt, goLabel string) ([]ir.Stmt, e
 		out = append(out, init...)
 	}
 
+	// Labeled switches skip fl.stmt's prefix. Record the switch line before
+	// tag/case evaluation and the implicit == compares (same-line dedup if
+	// stmt already emitted).
+	if fl.pkg != nil && fl.pkg.traceCaller && fl.stmtNeedsFramePos(s) {
+		if file, line := fl.stmtFramePos(s); line > 0 {
+			if st := fl.emitSetFramePos(file, line); st != nil {
+				out = append(out, st)
+			}
+		}
+	}
+
 	// Case bodies are mutually exclusive: restore the entry set before each
 	// case, then clear after the switch so case-local proofs never escape.
 	preNN := fl.snapshotNonNull()
@@ -3969,6 +3988,7 @@ func (fl *funcLower) switchStmt(s *ast.SwitchStmt, goLabel string) ([]ir.Stmt, e
 	defer func() {
 		fl.nonNullBranchBase = nil
 		fl.clearNonNullProofs()
+		fl.invalidateFramePos()
 	}()
 
 	breakL := fl.freshLabel("sw")
@@ -4214,6 +4234,7 @@ func (fl *funcLower) emitDenseSwitch(tag ir.Expr, arms []caseArm, breakL string)
 	for _, a := range arms {
 		if a.def {
 			fl.restoreNonNull(fl.nonNullBranchBase)
+			fl.invalidateFramePos()
 			body, err := fl.stmtBlock(a.body)
 			if err != nil {
 				return nil, false, err
@@ -4232,6 +4253,7 @@ func (fl *funcLower) emitDenseSwitch(tag ir.Expr, arms []caseArm, breakL string)
 		// later arms (IR verify: temp used outside its defining region).
 		for _, v := range a.values {
 			fl.restoreNonNull(fl.nonNullBranchBase)
+			fl.invalidateFramePos()
 			body, err := fl.stmtBlock(a.body)
 			if err != nil {
 				return nil, false, err
@@ -4297,6 +4319,7 @@ func (fl *funcLower) emitSwitchIfChain(tag ir.Expr, untag bool, tagType types.Ty
 				return &ir.Seq{}, nil
 			}
 			fl.restoreNonNull(fl.nonNullBranchBase)
+			fl.invalidateFramePos()
 			body, err := fl.stmtBlock(mergeFallthroughBody(arms, defIdx))
 			if err != nil {
 				return nil, err
@@ -4309,6 +4332,7 @@ func (fl *funcLower) emitSwitchIfChain(tag ir.Expr, untag bool, tagType types.Ty
 		i := caseIdxs[k]
 		a := arms[i]
 		fl.restoreNonNull(fl.nonNullBranchBase)
+		fl.invalidateFramePos()
 		body, err := fl.stmtBlock(mergeFallthroughBody(arms, i))
 		if err != nil {
 			return nil, err
@@ -4472,6 +4496,7 @@ func (fl *funcLower) typeSwitchStmt(s *ast.TypeSwitchStmt) ([]ir.Stmt, error) {
 	defer func() {
 		fl.nonNullBranchBase = nil
 		fl.clearNonNullProofs()
+		fl.invalidateFramePos()
 	}()
 	// Assign form: switch x := v.(type)  or  switch v.(type)
 	var tagExpr ast.Expr
@@ -4525,6 +4550,7 @@ func (fl *funcLower) typeSwitchStmt(s *ast.TypeSwitchStmt) ([]ir.Stmt, error) {
 			return &ir.Seq{}, nil
 		}
 		fl.restoreNonNull(fl.nonNullBranchBase)
+		fl.invalidateFramePos()
 		cc := s.Body.List[i].(*ast.CaseClause)
 		bodySeq := &ir.Seq{}
 		// Bind variable for this case when present.

@@ -551,6 +551,25 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 	}
 	// DA body + proofAddrTaken before lowering (see pkg.go).
 	child.setDABody(lit.Body)
+	traceClos := fl.pkg != nil && fl.pkg.traceCaller && child.funcBodyNeedsCallerFrame(lit.Body)
+	if traceClos {
+		// Match named funcs: seed tracking from the literal's pushFrame meta.
+		file, line := "?", 1
+		if child.fset != nil && lit.Body != nil {
+			posPos := lit.Body.Rbrace
+			if !posPos.IsValid() {
+				posPos = lit.Pos()
+			}
+			pos := child.fset.Position(posPos)
+			if pos.Filename != "" {
+				file = pos.Filename
+			}
+			if pos.Line > 0 {
+				line = pos.Line
+			}
+		}
+		child.initCallerFramePos(file, line)
+	}
 	body, err := child.stmtBlock(lit.Body)
 	if err != nil {
 		return err
@@ -637,7 +656,7 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		n := len(preamble)
 		seq.Stmts = append(seq.Stmts[:n:n], append(captureCellSyncs, seq.Stmts[n:]...)...)
 	}
-	if fl.pkg != nil && fl.pkg.traceCaller {
+	if traceClos {
 		// Insert push AFTER preamble (recoverPrologue must capture
 		// recoverOk before any Call) but BEFORE applyDeferPass rewrites
 		// the body into try/return paths (so n stays meaningful).
@@ -654,7 +673,7 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 			return err
 		}
 	}
-	if fl.pkg != nil && fl.pkg.traceCaller {
+	if traceClos {
 		// Push was inserted before applyDeferPass. Pop on every normal
 		// return, matching wrapCallerTrace for named functions. Without
 		// this, a traced closure leaks one caller frame per call.

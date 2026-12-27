@@ -155,6 +155,15 @@ type funcLower struct {
 	// pendingMethodRecv is the boxed receiver from the most recent method
 	// value; emitSetGlobalRoot consumes it for registerFinSlotEdge (issue54343).
 	pendingMethodRecv ir.Expr
+
+	// Frame-position tracking for runtime.setFramePos / setFrameLine elision
+	// when pkg.traceCaller is set. frameFile/frameLine are the last values
+	// emitted on the current straight-line path; framePosKnown is false after
+	// a control-flow join, loop header, or label (unknown live line).
+	callerFile    string // file passed to pushFrame (for setFrameLine preference)
+	frameFile     string
+	frameLine     int
+	framePosKnown bool
 }
 
 // rangeFrame holds the state machine and early-exit cells for one
