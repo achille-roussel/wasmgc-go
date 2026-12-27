@@ -246,6 +246,13 @@ func (fl *funcLower) nodeMayObserveFrame(n ast.Node) bool {
 				found = true
 				return false
 			}
+		case *ast.SwitchStmt:
+			// Tagged switch case compares are implicit == and can panic
+			// on uncomparable interface dynamic types.
+			if fl.switchMayPanicEq(n) {
+				found = true
+				return false
+			}
 		case *ast.AssignStmt:
 			switch n.Tok {
 			case token.QUO_ASSIGN, token.REM_ASSIGN, token.SHL_ASSIGN, token.SHR_ASSIGN:
@@ -299,6 +306,32 @@ func (fl *funcLower) compareMayPanic(t types.Type) bool {
 		}
 	case *types.Array:
 		return fl.compareMayPanic(u.Elem())
+	}
+	return false
+}
+
+// switchMayPanicEq reports whether a tagged switch can panic while comparing
+// the tag to a case value (interface ==, or structs/arrays containing one).
+func (fl *funcLower) switchMayPanicEq(s *ast.SwitchStmt) bool {
+	if s == nil || s.Tag == nil {
+		return false
+	}
+	if fl.compareMayPanic(fl.typeOf(s.Tag)) {
+		return true
+	}
+	if s.Body == nil {
+		return false
+	}
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		for _, e := range cc.List {
+			if fl.compareMayPanic(fl.typeOf(e)) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -390,6 +423,11 @@ func (fl *funcLower) funcBodyNeedsCallerFrame(body *ast.BlockStmt) bool {
 			}
 		case *ast.BinaryExpr:
 			if fl.binaryMayPanic(n) {
+				found = true
+				return false
+			}
+		case *ast.SwitchStmt:
+			if fl.switchMayPanicEq(n) {
 				found = true
 				return false
 			}

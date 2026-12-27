@@ -95,6 +95,14 @@ func TestFramePosElisionIR(t *testing.T) {
 	if !strings.Contains(iface, "runtime.pushFrame") {
 		t.Fatalf("interface == can panic; ifaceEq must keep a frame:\n%s", iface)
 	}
+
+	sw := extractFunc(text, "main.ifaceSwitchLeaf")
+	if sw == "" {
+		t.Fatal("main.ifaceSwitchLeaf missing from IR")
+	}
+	if !strings.Contains(sw, "runtime.pushFrame") {
+		t.Fatalf("tagged switch on interface can panic; ifaceSwitchLeaf must keep a frame:\n%s", sw)
+	}
 }
 
 func extractFunc(text, name string) string {

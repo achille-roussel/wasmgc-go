@@ -3970,6 +3970,17 @@ func (fl *funcLower) switchStmt(s *ast.SwitchStmt, goLabel string) ([]ir.Stmt, e
 		out = append(out, init...)
 	}
 
+	// Labeled switches skip fl.stmt's prefix. Record the switch line before
+	// tag/case evaluation and the implicit == compares (same-line dedup if
+	// stmt already emitted).
+	if fl.pkg != nil && fl.pkg.traceCaller && fl.stmtNeedsFramePos(s) {
+		if file, line := fl.stmtFramePos(s); line > 0 {
+			if st := fl.emitSetFramePos(file, line); st != nil {
+				out = append(out, st)
+			}
+		}
+	}
+
 	// Case bodies are mutually exclusive: restore the entry set before each
 	// case, then clear after the switch so case-local proofs never escape.
 	preNN := fl.snapshotNonNull()

@@ -159,6 +159,29 @@ func rangeFuncLine() {
 	println("rangefunc ok")
 }
 
+func ifaceSwitchLine(a, b any) {
+	defer func() {
+		recover()
+		_, _, line, ok := runtime.Caller(1)
+		if !ok || line != 174 {
+			println("iface-switch want 174 got", line, ok)
+			return
+		}
+		println("iface-switch ok")
+	}()
+	n := 1
+	_ = n
+	switch a {
+	case b:
+	}
+}
+
+func ifaceSwitchLeaf(a, b any) {
+	switch a {
+	case b:
+	}
+}
+
 func main() {
 	_ = pureLeaf(1, 2)
 	sameLineSites()
@@ -171,4 +194,6 @@ func main() {
 	continuePostLine()
 	promoFieldLine()
 	rangeFuncLine()
+	ifaceSwitchLine([]int{1}, []int{1})
+	ifaceSwitchLeaf(1, 1)
 }

@@ -408,7 +408,7 @@ func TestFramePosLinesE2E(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("run: %v\nstdout=%q stderr=%q", err, stdout.String(), stderr.String())
 	}
-	want := "same-line ok\nmulti ok\nloop ok\nbounds ok\nnil ok\niface-eq ok\nrange-expr ok\ncontinue-post ok\npromo ok\nrangefunc ok\n"
+	want := "same-line ok\nmulti ok\nloop ok\nbounds ok\nnil ok\niface-eq ok\nrange-expr ok\ncontinue-post ok\npromo ok\nrangefunc ok\niface-switch ok\n"
 	if stdout.String() != want {
 		t.Fatalf("stdout %q, want %q\nstderr=%q", stdout.String(), want, stderr.String())
 	}
