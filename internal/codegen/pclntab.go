@@ -2,139 +2,271 @@ package codegen
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
 	"github.com/achille-roussel/wasmgc-go/internal/pclntab"
 	"github.com/achille-roussel/wasmgc-go/internal/wasm"
 )
 
-// pcMark is a source position recorded while emitting a function body.
-// bodyOff is relative to the first instruction byte (after the locals decl).
+type pclnState struct {
+	funcs     []*pcFunc
+	strImport bool
+	walk      bool
+}
+
+type pcFunc struct {
+	fn    *ir.Func
+	flags uint32
+	marks []pcMark
+}
+
 type pcMark struct {
-	funcIdx  uint32
-	bodyOff  uint32
-	file     string
-	line     int
-	funcName string
+	off   uint32 // relative to the first instruction
+	pos   ir.Pos
+	flags uint32
 }
 
-type funcMeta struct {
-	name string
-	file string
-	line int
-}
-
-func (g *gen) detectPCLN() bool {
+func (g *gen) detectPCLN() {
+	want := map[string]bool{"runtime.stackLookup": true, "runtime.stackWalk": true}
 	for _, name := range pclntab.StackIntrospectionFuncs {
-		if g.callsHost(name) {
-			return true
+		want[name] = true
+	}
+	found, walk := false, false
+	visit := func(e ir.Expr) {
+		in, ok := e.(*ir.Instr)
+		if !ok || (in.Op != ir.OpCall && in.Op != ir.OpRefFunc) || !want[in.Func] {
+			return
+		}
+		found = true
+		if in.Func == "runtime.stackWalk" {
+			walk = true
 		}
 	}
-	return false
-}
-
-func (g *gen) recordFuncEntry(name string, pos ir.Pos) {
-	if !g.needPCLN {
-		return
+	for _, f := range g.m.Funcs {
+		walkExprs(f.Body, visit)
 	}
-	idx, ok := g.funcs[name]
-	if !ok {
-		return
+	for _, gl := range g.m.Globals {
+		if in, ok := gl.Init.(*ir.Instr); ok {
+			walkExprTree(in, visit)
+		}
 	}
-	if g.funcMeta == nil {
-		g.funcMeta = map[uint32]funcMeta{}
-	}
-	if _, exists := g.funcMeta[idx]; !exists {
-		g.funcMeta[idx] = funcMeta{name: name, file: pos.File, line: pos.Line}
-	}
-	if pos.Line > 0 {
-		g.pcMarks = append(g.pcMarks, pcMark{
-			funcIdx:  idx,
-			bodyOff:  0,
-			file:     pos.File,
-			line:     pos.Line,
-			funcName: name,
-		})
+	if found {
+		g.pcln = &pclnState{walk: walk}
 	}
 }
 
-func (g *gen) recordCallMark(funcIdx uint32, funcName string, pos ir.Pos, bodyOff uint32) {
-	if !g.needPCLN || pos.Line <= 0 {
+// emitStackImports adds the host imports only called from codegen fills.
+func (g *gen) emitStackImports() {
+	if g.pcln == nil {
 		return
 	}
-	g.pcMarks = append(g.pcMarks, pcMark{
-		funcIdx:  funcIdx,
-		bodyOff:  bodyOff,
-		file:     pos.File,
-		line:     pos.Line,
-		funcName: funcName,
-	})
+	if f := g.m.LookupFunc("runtime.stackStr"); f != nil && emptyPrintBody(f) {
+		i32 := wasm.I32()
+		ty := g.internFuncType([]wasm.ValType{i32, i32, i32}, []wasm.ValType{i32})
+		g.funcs["runtime.stackStrBytes"] = g.wm.ImportFunc("go", "runtime.stackStrBytes", ty)
+		g.pcln.strImport = true
+	}
+	if _, ok := g.funcs["runtime.stackLookup"]; !ok && g.m.LookupFunc("runtime.registerFuncPC") != nil {
+		i32 := wasm.I32()
+		ty := g.internFuncType([]wasm.ValType{i32}, []wasm.ValType{i32})
+		g.funcs["runtime.stackLookup"] = g.wm.ImportFunc("go", "runtime.stackLookup", ty)
+		g.hostImported["runtime.stackLookup"] = true
+	}
+	if g.pcln.walk && g.ehNeeded {
+		ty := g.internFuncType(nil, nil)
+		g.funcs["runtime.notePanicStack"] = g.wm.ImportFunc("go", "runtime.notePanicStack", ty)
+	}
+}
+
+// bodyRegisterFuncPC resolves a function-value reference to its entry PC.
+func (g *gen) bodyRegisterFuncPC() wasm.Code {
+	enc := wasm.NewEncoder()
+	enc.LocalGet(0)
+	enc.I32Const(1)
+	enc.I32Shl()
+	enc.I32Const(pclntab.FuncRefBase)
+	enc.I32Add()
+	enc.Call(g.funcs["runtime.stackLookup"])
+	return wasm.CodeFrom(nil, enc)
+}
+
+func (p *pclnState) begin(f *ir.Func) *pcFunc {
+	name := f.GoName
+	if name == "" {
+		return nil
+	}
+	var flags uint32
+	if strings.HasPrefix(name, "runtime.") {
+		switch name {
+		case "runtime.Caller", "runtime.Callers", "runtime.Stack":
+			flags = pclntab.FuncHidden | pclntab.FuncKeep
+		default:
+			return nil
+		}
+	}
+	pf := &pcFunc{fn: f, flags: flags}
+	p.funcs = append(p.funcs, pf)
+	return pf
+}
+
+func (fe *funcEmitter) markCall(in *ir.Instr) {
+	pos := in.Pos
+	var flags uint32
+	switch in.Func {
+	case "runtime.deferRun":
+		if fe.inPanicHdl {
+			flags = pclntab.PCPanicDefer
+		}
+	case "runtime.throwPanic":
+		flags = pclntab.PCPanic
+	}
+	if pos.Line <= 0 {
+		pos = fe.fn.Pos
+	}
+	if len(fe.enc.Bytes()) == 0 {
+		// Keep the entry PC mapped to the function declaration.
+		fe.enc.Nop()
+	}
+	fe.pc.marks = append(fe.pc.marks, pcMark{off: uint32(len(fe.enc.Bytes())), pos: pos, flags: flags})
 }
 
 func (g *gen) appendPCLN(raw []byte) ([]byte, error) {
-	if !g.needPCLN {
-		return raw, nil
-	}
 	ranges, nImport, err := wasm.CodeFuncRanges(raw)
 	if err != nil {
-		return nil, fmt.Errorf("codegen: pclntab code offsets: %w", err)
+		return nil, fmt.Errorf("codegen: pclntab: %w", err)
 	}
-	tab := &pclntab.Table{}
-	for i, r := range ranges {
-		wasmIdx := nImport + uint32(i)
-		meta := g.funcMeta[wasmIdx]
-		name := meta.name
-		if name == "" {
-			name = g.funcNameByIndex(wasmIdx)
+	keep := g.stackObservingFuncs()
+	t := &pclntab.Table{}
+	byName := map[string]int{}
+	refs := make(map[string]bool, len(g.m.FuncPCRefs))
+	for _, name := range g.m.FuncPCRefs {
+		refs[name] = true
+	}
+	recorded := map[string]bool{}
+	for _, pf := range g.pcln.funcs {
+		if len(pf.marks) > 0 || refs[pf.fn.GoName] {
+			recorded[pf.fn.Name] = true
 		}
-		tab.Funcs = append(tab.Funcs, pclntab.FuncRange{
-			Name:     name,
-			EntryOff: r.InstrStart,
-			EndOff:   r.InstrEnd,
-			File:     meta.file,
-			Line:     meta.line,
+	}
+	// A function inlined into an unrecorded helper would lend its identity
+	// to that helper's frames.
+	for _, f := range g.m.Funcs {
+		if recorded[f.Name] {
+			continue
+		}
+		walkExprs(f.Body, func(e ir.Expr) {
+			if in, ok := e.(*ir.Instr); ok && in.Op == ir.OpCall && recorded[in.Func] {
+				keep[in.Func] = true
+			}
 		})
 	}
-	seen := map[uint32]int{} // offset → index in tab.PCs
-	for _, m := range g.pcMarks {
-		if m.funcIdx < nImport {
+	for _, pf := range g.pcln.funcs {
+		if len(pf.marks) == 0 && !refs[pf.fn.GoName] {
+			continue // a function without calls never appears on a stack
+		}
+		idx, ok := g.funcs[pf.fn.Name]
+		if !ok || idx < nImport || int(idx-nImport) >= len(ranges) {
 			continue
 		}
-		di := int(m.funcIdx - nImport)
-		if di < 0 || di >= len(ranges) {
-			continue
+		r := ranges[idx-nImport]
+		flags := pf.flags
+		if keep[pf.fn.Name] {
+			flags |= pclntab.FuncKeep
 		}
-		abs := ranges[di].InstrStart + m.bodyOff
-		ent := pclntab.PCEntry{
-			Offset:   abs,
-			FuncName: m.funcName,
-			File:     m.file,
-			Line:     m.line,
+		fi := len(t.Funcs)
+		if _, dup := byName[pf.fn.GoName]; !dup {
+			byName[pf.fn.GoName] = fi
 		}
-		if j, ok := seen[abs]; ok {
-			// Prefer a later mark with a line (call site over a bare entry).
-			if m.line > 0 {
-				tab.PCs[j] = ent
+		pos := pf.fn.Pos
+		t.Funcs = append(t.Funcs, pclntab.Func{Name: pf.fn.GoName, Entry: r.InstrStart, File: pos.File, Line: pos.Line, Flags: flags})
+		t.Ranges = append(t.Ranges, pclntab.Range{Start: r.InstrStart, End: r.InstrEnd})
+		t.PCs = append(t.PCs, pclntab.PCEntry{Offset: r.InstrStart, Func: fi, File: pos.File, Line: pos.Line})
+		for _, m := range pf.marks {
+			e := pclntab.PCEntry{Offset: r.InstrStart + m.off, Func: fi, File: m.pos.File, Line: m.pos.Line, Flags: m.flags}
+			if last := &t.PCs[len(t.PCs)-1]; last.Offset == e.Offset {
+				*last = e
+				continue
 			}
-			continue
+			t.PCs = append(t.PCs, e)
 		}
-		seen[abs] = len(tab.PCs)
-		tab.PCs = append(tab.PCs, ent)
 	}
-	payload := pclntab.Encode(tab)
-	return wasm.AppendCustomSection(raw, pclntab.SectionName, payload), nil
+
+	rtFile := func(name string) string { return "runtime/" + name }
+	if g.pcln.walk {
+		callers := pclntab.Func{Name: "runtime.Callers", File: rtFile("extern.go"), Line: 1, Flags: pclntab.FuncCallers}
+		if f := g.m.LookupFunc("runtime.Callers"); f != nil && f.Pos.Line > 0 {
+			callers.File, callers.Line = f.Pos.File, f.Pos.Line
+		}
+		t.AddSynthetic(callers)
+		t.AddSynthetic(pclntab.Func{Name: "runtime.main", File: rtFile("proc.go"), Line: 1, Flags: pclntab.FuncMain})
+		t.AddSynthetic(pclntab.Func{Name: "runtime.goexit", File: rtFile("asm_wasm.s"), Line: 1, Flags: pclntab.FuncGoexit})
+		t.AddSynthetic(pclntab.Func{Name: "runtime.gopanic", File: rtFile("panic.go"), Line: 1, Flags: pclntab.FuncPanic})
+	}
+	for _, name := range g.m.FuncPCRefs {
+		fi, ok := byName[name]
+		if !ok {
+			fi = t.AddSynthetic(pclntab.Func{Name: name, File: "?", Line: 1})
+			byName[name] = fi
+		}
+		t.Refs = append(t.Refs, fi)
+	}
+	return wasm.AppendCustomSection(raw, pclntab.SectionName, pclntab.Encode(t)), nil
 }
 
-func (g *gen) funcNameByIndex(idx uint32) string {
+// stackObservingFuncs returns the functions that may transitively capture a
+// call stack. wasm-opt must not inline them, or their frames would vanish.
+func (g *gen) stackObservingFuncs() map[string]bool {
+	callers := map[string][]string{}
+	indirect := []string{}
+	var refs []string
 	for _, f := range g.m.Funcs {
-		if g.funcs[f.Name] == idx {
-			return f.Name
+		name := f.Name
+		walkExprs(f.Body, func(e ir.Expr) {
+			in, ok := e.(*ir.Instr)
+			if !ok {
+				return
+			}
+			switch in.Op {
+			case ir.OpCall:
+				callers[in.Func] = append(callers[in.Func], name)
+			case ir.OpCallRef:
+				indirect = append(indirect, name)
+			case ir.OpRefFunc:
+				refs = append(refs, in.Func)
+			}
+		})
+	}
+	for _, gl := range g.m.Globals {
+		if gl.Init != nil {
+			walkExprTree(gl.Init, func(e ir.Expr) {
+				if in, ok := e.(*ir.Instr); ok && in.Op == ir.OpRefFunc {
+					refs = append(refs, in.Func)
+				}
+			})
 		}
 	}
-	for name, i := range g.funcs {
-		if i == idx {
-			return name
+	seen := map[string]bool{}
+	work := []string{"runtime.stackWalk", "runtime.throwPanic"}
+	isRef := map[string]bool{}
+	for _, r := range refs {
+		isRef[r] = true
+	}
+	// deferRun invokes deferred closures indirectly.
+	indirect = append(indirect, "runtime.deferRun")
+	indirectDone := false
+	for len(work) > 0 {
+		n := work[len(work)-1]
+		work = work[:len(work)-1]
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		work = append(work, callers[n]...)
+		if isRef[n] && !indirectDone {
+			indirectDone = true
+			work = append(work, indirect...)
 		}
 	}
-	return ""
+	return seen
 }

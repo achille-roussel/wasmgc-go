@@ -279,11 +279,12 @@ func walkInitCalls(r ir.Region, fn func(string)) {
 
 // meta holds whole-program state shared across package lowering.
 type meta struct {
-	initOrder   []string
-	hasMain     bool
-	finished    bool
-	closSeq     int
-	cellVars    map[types.Object]bool
+	initOrder []string
+	hasMain   bool
+	finished  bool
+	closSeq   int
+	cellVars  map[types.Object]bool
+	pcRefs    map[string]int
 	needsEH     bool // set when any function uses defer/panic/recover
 	needsSched  bool // set when go / chan / select / park may be needed
 	needsMaps   bool // set when map ops may be needed (M6)

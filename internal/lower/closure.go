@@ -632,6 +632,7 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		seq.Stmts = append(seq.Stmts[:n:n], append(captureCellSyncs, seq.Stmts[n:]...)...)
 	}
 	if child.hasDefer {
+		child.deferPos = child.endPos(lit.Body, lit.Pos())
 		seq, err = child.applyDeferPass(seq)
 		if err != nil {
 			return err
@@ -643,7 +644,7 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		Results: child.results,
 		Body:    seq,
 		Locals:  append(child.namedResults, child.extraLocals...),
-		Pos:     child.litFuncPos(lit),
+		Pos:     child.goPos(lit.Pos()),
 		GoName:  goName,
 	}
 	if child.allowVar != nil {
@@ -770,11 +771,21 @@ func (fl *funcLower) topLevelFuncValue(fn *types.Func) (ir.Expr, []ir.Stmt, erro
 	}
 	fl.pkg.ensureClosNamed()
 	name := goRuntimeFuncName(fn)
+	md := fl.pkg.meta
+	if md.pcRefs == nil {
+		md.pcRefs = map[string]int{}
+	}
+	id, ok := md.pcRefs[name]
+	if !ok {
+		id = len(fl.mod.FuncPCRefs)
+		md.pcRefs[name] = id
+		fl.mod.FuncPCRefs = append(fl.mod.FuncPCRefs, name)
+	}
 	pcTmp := fl.newVar("fnpc", ir.TypeI32) // preamble VarDef via extraLocals
 	stmts := []ir.Stmt{
 		&ir.Assign{Lhs: []ir.Dest{{Name: pcTmp.Name, Var: pcTmp}}, Rhs: &ir.Instr{
 			Op: ir.OpCall, Func: "runtime.registerFuncPC",
-			Args: []ir.Expr{&ir.Instr{Op: ir.OpStringLit, Str: name}},
+			Args: []ir.Expr{fl.i32const(int64(id))},
 		}},
 	}
 	named := &ir.Instr{
@@ -1649,6 +1660,16 @@ func (l *pkgLower) emitIfaceMethodClosWrapper(wrapper string, fn *types.Func, if
 
 // callFuncValue emits call_ref through a func value.
 func (fl *funcLower) callFuncValue(e *ast.CallExpr, sig *types.Signature) (ir.Expr, []ir.Stmt, error) {
+	ex, stmts, err := fl.callFuncValueLower(e, sig)
+	if err == nil {
+		p := fl.goPos(callAttrPos(e))
+		attachPosExpr(ex, p)
+		attachPosStmts(stmts, p)
+	}
+	return ex, stmts, err
+}
+
+func (fl *funcLower) callFuncValueLower(e *ast.CallExpr, sig *types.Signature) (ir.Expr, []ir.Stmt, error) {
 	fl.pkg.ensureClosBase()
 	clos, stmts, err := fl.expr(e.Fun, &ir.Ref{Null: true, Named: closBaseName})
 	if err != nil {

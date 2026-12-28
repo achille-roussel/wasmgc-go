@@ -774,6 +774,7 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 	}
 
 	if fl.hasDefer {
+		fl.deferPos = fl.endPos(fd.Body, fd.Pos())
 		seq, err = fl.applyDeferPass(seq)
 		if err != nil {
 			return nil, err
@@ -1517,17 +1518,20 @@ func simplifyFuncName(obj *types.Func) string {
 	pkg := goPkgPath(obj.Pkg())
 	sig := obj.Type().(*types.Signature)
 	if recv := sig.Recv(); recv != nil {
-		rt := recv.Type()
-		star := ""
+		rt := types.Unalias(recv.Type())
+		ptr := false
 		if p, ok := rt.(*types.Pointer); ok {
-			star = "*"
-			rt = p.Elem()
+			ptr = true
+			rt = types.Unalias(p.Elem())
 		}
 		typeName := "?"
 		if n, ok := rt.(*types.Named); ok {
 			typeName = n.Obj().Name()
 		}
-		return pkg + ".(" + star + typeName + ")." + obj.Name()
+		if ptr {
+			typeName = "(*" + typeName + ")"
+		}
+		return pkg + "." + typeName + "." + obj.Name()
 	}
 	return pkg + "." + obj.Name()
 }

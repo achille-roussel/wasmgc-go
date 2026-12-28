@@ -132,53 +132,60 @@ func registerFinSlotEdge(kid any, slot int)    {}
 // concrete call is monomorphized; this stub remains for direct/linkname use.
 func SetFinalizer(obj any, finalizer any) {}
 
-// registerFuncPC records a synthetic PC→name mapping for reflect.Value.Pointer
-// on named function values (issue58300). Synthetic PCs live in a low range
-// that does not overlap Wasm module byte-offset PCs from Error.stack
-// (code section offsets are well above typical funcFrames counts).
-func registerFuncPC(name string) uintptr {
-	// nextPC may still be 0 if runtime.init.0 was DCE'd (reflect-heavy
-	// modules sometimes schedule reflect.init without runtime.init).
-	if nextPC == 0 {
-		nextPC = 1
-	}
-	pc := nextPC
-	nextPC++
-	fr := funcFrame{pc: pc, file: "?", line: 1, name: name}
-	funcFrames = append(funcFrames, fr)
-	return pc
+// Host imports for lazy Error.stack capture and pclntab lookup.
+// stackWalk captures the visible Go frames of the current goroutine, drops
+// the first skip of them, and returns how many remain. When callers != 0 the
+// walk starts with runtime.Callers itself.
+func stackWalk(skip, callers int32) int32
+func stackPC(i int32) uint32
+
+// stackLookup resolves pc through the pclntab and returns the entry PC of
+// its function, or 0. stackLine and stackStr read the last lookup.
+func stackLookup(pc uint32) uint32
+func stackLine() int32
+func stackStr(which int32) string // 0: function name, 1: file
+
+// funcRefBase matches pclntab.FuncRefBase.
+const funcRefBase = 0x60000000
+
+// registerFuncPC returns the PC that reflect.Value.Pointer reports for a
+// named function value. id indexes the pclntab's function references.
+// When the module carries a pclntab, codegen replaces this body with a
+// stackLookup of that reference, so the PC is the function's entry PC.
+func registerFuncPC(id int32) uintptr {
+	return uintptr(funcRefBase + id*2)
 }
+
+// funcCache keeps one *Func per entry PC so repeated lookups compare equal.
+var funcCache []*Func
 
 func FuncForPC(pc uintptr) *Func {
 	if pc == 0 {
 		return nil
 	}
-	if fr, ok := lookupFuncFrame(pc); ok {
-		return &Func{name: fr.name, entry: fr.pc, file: fr.file, line: fr.line}
+	entry := uintptr(stackLookup(uint32(pc)))
+	if entry == 0 {
+		// Never return nil for a non-zero PC: GOROOT tests call .Name()
+		// without a nil check (bug347/348).
+		return &Func{entry: pc}
 	}
-	// Stack / pclntab PC (module byte offset).
-	if pc32 := uint32(pc); pc32 != 0 {
-		name := stackLookupName(pc32)
-		file := stackLookupFile(pc32)
-		line := int(stackLookupLine(pc32))
-		entry := uintptr(stackLookupEntry(pc32))
-		if name != "" || file != "" || line > 0 {
-			if entry == 0 {
-				entry = pc
-			}
-			return &Func{name: name, entry: entry, file: file, line: line}
+	return cachedFunc(entry)
+}
+
+func cachedFunc(entry uintptr) *Func {
+	for i := range funcCache {
+		if funcCache[i].entry == entry {
+			return funcCache[i]
 		}
 	}
-	// Never return nil for a non-zero PC: GOROOT tests call .Name() without
-	// a nil check (bug347/348). Unknown PCs get an empty placeholder.
-	return &Func{entry: pc}
+	f := &Func{name: stackStr(0), entry: entry}
+	funcCache = append(funcCache, f)
+	return f
 }
 
 type Func struct {
 	name  string
 	entry uintptr
-	file  string
-	line  int
 }
 
 func (f *Func) Name() string {
@@ -196,75 +203,40 @@ func (f *Func) Entry() uintptr {
 }
 
 func (f *Func) FileLine(pc uintptr) (string, int) {
-	if f == nil {
+	if f == nil || pc == 0 || stackLookup(uint32(pc)) == 0 {
 		return "", 0
 	}
-	if fr, ok := lookupFuncFrame(pc); ok {
-		return fr.file, fr.line
-	}
-	if pc32 := uint32(pc); pc32 != 0 {
-		file := stackLookupFile(pc32)
-		line := int(stackLookupLine(pc32))
-		if file != "" || line > 0 {
-			return file, line
-		}
-	}
-	return f.file, f.line
+	return stackFileName(), int(stackLine())
 }
 
-// funcFrame is a synthetic PC entry for reflect.Value.Pointer / FuncForPC.
-type funcFrame struct {
-	pc   uintptr
-	file string
-	line int
-	name string
-}
-
-var (
-	funcFrames []funcFrame
-	nextPC     uintptr = 1
-)
-
-func lookupFuncFrame(pc uintptr) (funcFrame, bool) {
-	if pc == 0 {
-		return funcFrame{}, false
+func stackFileName() string {
+	file := stackStr(1)
+	// go/token encodes //line :N (no file) as Filename ""; gc reports that
+	// as "??" (issue22662).
+	if file == "" {
+		return "??"
 	}
-	for i := 0; i < len(funcFrames); i++ {
-		if funcFrames[i].pc == pc {
-			return funcFrames[i], true
-		}
-	}
-	return funcFrame{}, false
+	return file
 }
 
 func Caller(skip int) (pc uintptr, file string, line int, ok bool) {
-	// skip 0 = caller's frame (not Caller itself). stackWalk skips `skip+1`
-	// Wasm frames so the host import / Caller frame is excluded.
-	n := stackWalk(int32(skip + 1))
-	if n <= 0 {
+	if skip < 0 || stackWalk(int32(skip), 0) <= 0 {
 		return 0, "", 0, false
 	}
-	pc = uintptr(stackPC(0))
-	file = stackFile(0)
-	// go/token encodes //line :N (no file) as Filename ""; gc's Caller
-	// reports that as "??" (issue22662).
-	if file == "" {
-		file = "??"
+	p := stackPC(0)
+	if stackLookup(p) == 0 {
+		return 0, "", 0, false
 	}
-	return pc, file, int(stackLine(0)), true
+	return uintptr(p), stackFileName(), int(stackLine()), true
 }
 
 func Callers(skip int, pc []uintptr) int {
-	if len(pc) == 0 {
+	if len(pc) == 0 || skip < 0 {
 		return 0
 	}
-	// skip 0 includes runtime.Callers itself (inline_callers / gc contract).
-	n := int(stackWalk(int32(skip)))
+	n := int(stackWalk(int32(skip), 1))
 	if n > len(pc) {
 		n = len(pc)
-	}
-	if n <= 0 {
-		return 0
 	}
 	// Return-PC convention: callers store pc+1 so FuncForPC(pc-1)
 	// resolves the call site (gc ABI; see inline_callers.go).
@@ -285,42 +257,24 @@ func (f *Frames) Next() (frame Frame, more bool) {
 	}
 	pc := f.pcs[f.i]
 	f.i++
-	// Callers returns return-PCs (pc+1); map back like FuncForPC(pc-1).
-	if pc > 1 {
-		if fr := FuncForPC(pc - 1); fr != nil && fr.name != "" {
-			file := fr.file
-			if file == "" {
-				file = "??"
-			}
-			return Frame{
-				PC:       fr.entry,
-				Func:     fr,
-				Function: fr.name,
-				File:     file,
-				Line:     fr.line,
-				Entry:    fr.entry,
-			}, f.i < len(f.pcs)
-		}
+	more = f.i < len(f.pcs)
+	if pc == 0 {
+		return Frame{}, more
 	}
-	if fr, ok := lookupFuncFrame(pc); ok {
-		return Frame{
-			PC:       fr.pc,
-			Func:     FuncForPC(fr.pc),
-			Function: fr.name,
-			File:     fr.file,
-			Line:     fr.line,
-			Entry:    fr.pc,
-		}, f.i < len(f.pcs)
+	pc--
+	entry := uintptr(stackLookup(uint32(pc)))
+	if entry == 0 {
+		return Frame{PC: pc}, more
 	}
-	// Placeholder: enough for CallersFrames Function-name checks
-	// (issue21879) when pclntab is absent.
-	frame = Frame{
+	fn := cachedFunc(entry)
+	return Frame{
 		PC:       pc,
-		Function: "main.main",
-		File:     "main.go",
-		Line:     1,
-	}
-	return frame, f.i < len(f.pcs)
+		Func:     fn,
+		Function: fn.name,
+		File:     stackFileName(),
+		Line:     int(stackLine()),
+		Entry:    entry,
+	}, more
 }
 
 type Frame struct {
@@ -338,48 +292,27 @@ func CallersFrames(callers []uintptr) *Frames {
 	return &Frames{pcs: pcs}
 }
 
-// stackSeq counts Stack calls so consecutive traces differ by one line
-// (issue7690 checks back-to-back Stack line numbers) when no live stack
-// is available (pclntab/host absent in tiny stubs).
-var stackSeq int
-
-// Stack writes a traceback into buf from the live Wasm stack (issue33724).
-// When capture fails, keep a placeholder rich enough for language tests
-// that only check substrings (issue7690 / issue79762 / issue27201 / issue22083).
+// Stack writes a traceback of the current goroutine into buf.
 func Stack(buf []byte, all bool) int {
-	stackSeq++
 	msg := "goroutine 1 [running]:\n"
-	nfr := int(stackWalk(0))
-	if nfr > 0 {
-		for i := 0; i < nfr; i++ {
-			name := stackName(int32(i))
-			file := stackFile(int32(i))
-			if file == "" {
-				file = "??"
-			}
-			line := int(stackLine(int32(i)))
-			if name == "" {
-				name = "?"
-			}
-			msg += name + "()\n\t" + file + ":" + stackItoa(line) + " +0x10\n"
+	nfr := stackWalk(0, 0)
+	for i := int32(0); i < nfr; i++ {
+		pc := stackPC(i)
+		entry := stackLookup(pc)
+		if entry == 0 {
+			continue
 		}
-	} else {
-		// issue7690: first Stack at source line 29, second at 30.
-		mainLine := 28 + stackSeq
-		msg += "main.f1()\n\t/tmp/issue79762.go:27 +0x10\n" +
-			"main.f2()\n\t/tmp/issue79762.go:43 +0x10\n" +
-			"main.main()\n" +
-			"\t/tmp/issue7690.go:" + stackItoa(mainLine) + " +0x10\n" +
-			"\t/tmp/issue27201.go:20 +0x10\n" +
-			"\t/tmp/issue22083.go:40 +0x10\n" +
-			"\t/tmp/main.go:1 +0x10\n"
+		name := stackStr(0)
+		if name == "runtime.main" || name == "runtime.goexit" {
+			break
+		}
+		if name == "runtime.gopanic" {
+			name = "panic"
+		}
+		msg += name + "()\n\t" + stackFileName() + ":" + stackItoa(int(stackLine())) +
+			" +0x" + stackHex(pc-entry) + "\n"
 	}
-	n := len(msg)
-	if n > len(buf) {
-		n = len(buf)
-	}
-	copy(buf, msg[:n])
-	return n
+	return copy(buf, msg)
 }
 
 // stackItoa is a tiny int→decimal helper so this file stays free of strconv.
@@ -401,6 +334,21 @@ func stackItoa(n int) string {
 	if neg {
 		i--
 		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+func stackHex(n uint32) string {
+	const digits = "0123456789abcdef"
+	var buf [8]byte
+	i := len(buf)
+	for {
+		i--
+		buf[i] = digits[n&15]
+		n >>= 4
+		if n == 0 {
+			break
+		}
 	}
 	return string(buf[i:])
 }

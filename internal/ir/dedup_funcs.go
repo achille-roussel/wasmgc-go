@@ -35,8 +35,19 @@ func DedupIdenticalFuncs(m *Module) {
 func dedupFuncsOnce(m *Module) bool {
 	type sigKey string
 	groups := map[sigKey][]int{}
+	traced := m.LookupFunc("runtime.stackLookup") != nil
+	var refs map[string]bool
+	if traced && len(m.FuncPCRefs) > 0 {
+		refs = make(map[string]bool, len(m.FuncPCRefs))
+		for _, n := range m.FuncPCRefs {
+			refs[n] = true
+		}
+	}
 	for i, f := range m.Funcs {
 		if f == nil || f.Body == nil {
+			continue
+		}
+		if traced && stackObservable(f, refs) {
 			continue
 		}
 		if f.Export != "" {
@@ -116,6 +127,31 @@ func dedupFuncsOnce(m *Module) bool {
 	}
 	m.Funcs = out
 	return true
+}
+
+// stackObservable reports whether f's Go identity can be observed through
+// stack traces or function-value PCs, so it must not be merged away.
+func stackObservable(f *Func, refs map[string]bool) bool {
+	if f.GoName == "" {
+		return false
+	}
+	if refs[f.GoName] {
+		return true
+	}
+	if strings.HasPrefix(f.GoName, "runtime.") {
+		switch f.Name {
+		case "runtime.Caller", "runtime.Callers", "runtime.CallersFrames", "runtime.FuncForPC", "runtime.Stack":
+			return true
+		}
+		return false
+	}
+	calls := false
+	walkRegionVals(f.Body, func(e Expr) {
+		if in, ok := e.(*Instr); ok && (in.Op == OpCall || in.Op == OpCallRef) {
+			calls = true
+		}
+	})
+	return calls
 }
 
 // trivialDedupBody reports a body-less codegen/host placeholder (empty Seq).

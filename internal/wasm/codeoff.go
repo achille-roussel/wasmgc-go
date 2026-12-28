@@ -9,134 +9,84 @@ type CodeFuncRange struct {
 	InstrEnd   uint32 // exclusive; byte after the function-closing end
 }
 
-// CodeFuncRanges walks an encoded module and returns instruction ranges for
-// each defined function, plus the number of imported functions (so a Wasm
-// function index maps to ranges[idx-importedFuncs]).
+// CodeFuncRanges returns the instruction range of each defined function and
+// the number of imported functions.
 func CodeFuncRanges(module []byte) (ranges []CodeFuncRange, importedFuncs uint32, err error) {
-	if len(module) < 8 {
-		return nil, 0, fmt.Errorf("wasm: module too short")
+	secs, err := walkSections(module)
+	if err != nil {
+		return nil, 0, err
 	}
-	if string(module[:4]) != "\x00asm" {
-		return nil, 0, fmt.Errorf("wasm: bad magic")
-	}
-	i := 8
-	var codePayload []byte
-	var codePayloadStart int
-	for i < len(module) {
-		if i >= len(module) {
-			break
-		}
-		id := module[i]
-		i++
-		size, n, err := ReadU32(module[i:])
-		if err != nil {
-			return nil, 0, fmt.Errorf("wasm: bad section size: %w", err)
-		}
-		i += n
-		if i+int(size) > len(module) {
-			return nil, 0, fmt.Errorf("wasm: truncated section")
-		}
-		body := module[i : i+int(size)]
-		payloadStart := i
-		i += int(size)
-		switch id {
+	for _, s := range secs {
+		body := module[s.body:s.end]
+		switch s.id {
 		case SectionImport:
-			importedFuncs, err = countImportedFuncs(body)
-			if err != nil {
+			if importedFuncs, err = countImportedFuncs(body); err != nil {
 				return nil, 0, err
 			}
 		case SectionCode:
-			codePayload = body
-			codePayloadStart = payloadStart
+			if ranges, err = parseCodeFuncRanges(body, uint32(s.body)); err != nil {
+				return nil, 0, err
+			}
 		}
-	}
-	if codePayload == nil {
-		return nil, importedFuncs, nil
-	}
-	ranges, err = parseCodeFuncRanges(codePayload, uint32(codePayloadStart))
-	if err != nil {
-		return nil, 0, err
 	}
 	return ranges, importedFuncs, nil
 }
 
 func countImportedFuncs(body []byte) (uint32, error) {
-	count, n, err := ReadU32(body)
+	count, i, err := ReadU32(body)
 	if err != nil {
 		return 0, fmt.Errorf("wasm: import count: %w", err)
 	}
-	i := n
 	var nfunc uint32
 	for k := uint32(0); k < count; k++ {
-		_, n, err = readName(body[i:])
-		if err != nil {
-			return 0, err
+		for j := 0; j < 2; j++ {
+			_, n, err := readName(body[i:])
+			if err != nil {
+				return 0, err
+			}
+			i += n
 		}
-		i += n
-		_, n, err = readName(body[i:])
-		if err != nil {
-			return 0, err
-		}
-		i += n
 		if i >= len(body) {
 			return 0, fmt.Errorf("wasm: truncated import")
 		}
 		kind := body[i]
 		i++
+		var n int
 		switch kind {
-		case ExtFunc, ExtTag:
+		case ExtFunc:
+			nfunc++
 			_, n, err = ReadU32(body[i:])
-			if err != nil {
-				return 0, fmt.Errorf("wasm: import type: %w", err)
-			}
 			i += n
-			if kind == ExtFunc {
-				nfunc++
-			}
+		case ExtTag:
+			_, n, err = ReadU32(body[i+1:])
+			i += 1 + n
 		case ExtTable:
-			if i >= len(body) {
-				return 0, fmt.Errorf("wasm: truncated table import")
+			if n, err = skipValType(body[i:]); err == nil {
+				i += n
+				n, err = skipLimits(body[i:])
+				i += n
 			}
-			i++ // elem type / reftype start; skip conservatively via valtype
-			n, err = skipValType(body[i-1:])
-			if err != nil {
-				return 0, err
-			}
-			i += n - 1
-			n, err = skipLimits(body[i:])
-			if err != nil {
-				return 0, err
-			}
-			i += n
 		case ExtMem:
 			n, err = skipLimits(body[i:])
-			if err != nil {
-				return 0, err
-			}
 			i += n
 		case ExtGlobal:
 			n, err = skipValType(body[i:])
-			if err != nil {
-				return 0, err
-			}
-			i += n
-			if i >= len(body) {
-				return 0, fmt.Errorf("wasm: truncated global import")
-			}
-			i++ // mut
+			i += n + 1
 		default:
 			return 0, fmt.Errorf("wasm: unknown import kind %#x", kind)
+		}
+		if err != nil {
+			return 0, fmt.Errorf("wasm: import: %w", err)
 		}
 	}
 	return nfunc, nil
 }
 
 func parseCodeFuncRanges(payload []byte, payloadStart uint32) ([]CodeFuncRange, error) {
-	count, n, err := ReadU32(payload)
+	count, i, err := ReadU32(payload)
 	if err != nil {
 		return nil, fmt.Errorf("wasm: code count: %w", err)
 	}
-	i := n
 	out := make([]CodeFuncRange, 0, count)
 	for k := uint32(0); k < count; k++ {
 		bodySize, n, err := ReadU32(payload[i:])
@@ -152,28 +102,27 @@ func parseCodeFuncRanges(payload []byte, payloadStart uint32) ([]CodeFuncRange, 
 		if err != nil {
 			return nil, err
 		}
-		instrStart := payloadStart + uint32(i) + uint32(localsEnd)
-		instrEnd := payloadStart + uint32(i) + bodySize
-		out = append(out, CodeFuncRange{InstrStart: instrStart, InstrEnd: instrEnd})
+		out = append(out, CodeFuncRange{
+			InstrStart: payloadStart + uint32(i+localsEnd),
+			InstrEnd:   payloadStart + uint32(i) + bodySize,
+		})
 		i += int(bodySize)
 	}
 	return out, nil
 }
 
 func skipLocals(body []byte) (int, error) {
-	count, n, err := ReadU32(body)
+	count, i, err := ReadU32(body)
 	if err != nil {
 		return 0, fmt.Errorf("wasm: locals count: %w", err)
 	}
-	i := n
 	for k := uint32(0); k < count; k++ {
-		_, n, err = ReadU32(body[i:])
+		_, n, err := ReadU32(body[i:])
 		if err != nil {
 			return 0, fmt.Errorf("wasm: local run count: %w", err)
 		}
 		i += n
-		n, err = skipValType(body[i:])
-		if err != nil {
+		if n, err = skipValType(body[i:]); err != nil {
 			return 0, err
 		}
 		i += n
@@ -186,19 +135,14 @@ func skipValType(b []byte) (int, error) {
 		return 0, fmt.Errorf("wasm: truncated valtype")
 	}
 	switch b[0] {
-	case TypeI32, TypeI64, TypeF32, TypeF64, TypeV128,
-		0x70, 0x6F, 0x6E, 0x6D, 0x6C, 0x6B, 0x6A, 0x69,
-		0x71, 0x72, 0x73, 0x74:
-		return 1, nil
 	case TypeRef, TypeRefNull:
 		_, n, err := ReadS33(b[1:])
 		if err != nil {
 			return 0, fmt.Errorf("wasm: ref heap type: %w", err)
 		}
 		return 1 + n, nil
-	default:
-		return 0, fmt.Errorf("wasm: unknown valtype %#x", b[0])
 	}
+	return 1, nil
 }
 
 func skipLimits(b []byte) (int, error) {

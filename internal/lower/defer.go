@@ -1225,7 +1225,7 @@ func (fl *funcLower) applyDeferPass(body *ir.Seq) (*ir.Seq, error) {
 			fl.assignVar(fl.defersVar, &ir.Instr{Op: ir.OpRefNull, Type: &ir.Ref{Null: true, Named: deferTypeName}}),
 		)
 	}
-	runDefers = append(runDefers, &ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.deferRun", Args: []ir.Expr{fl.useVar(deferSnap)}}})
+	runDefers = append(runDefers, &ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.deferRun", Args: []ir.Expr{fl.useVar(deferSnap)}, Pos: fl.deferPos}})
 
 	// Rewrite returns to run defers first. With named results, re-read them
 	// after deferRun so mutations like `defer func(){ a++ }()` apply (bug293).
@@ -1317,7 +1317,7 @@ func (fl *funcLower) applyDeferPass(body *ir.Seq) (*ir.Seq, error) {
 	}
 	handlerStmts = append(handlerStmts, catchLoad...)
 	handlerStmts = append(handlerStmts,
-		&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.deferRun", Args: []ir.Expr{fl.useVar(catchDeferSnap)}}},
+		&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.deferRun", Args: []ir.Expr{fl.useVar(catchDeferSnap)}, Pos: fl.deferPos}},
 		// Read $g.panic after deferRun.
 		fl.assignVar(panicSlot, &ir.Instr{
 			Op: ir.OpStructGet, Type: gTy, Field: "panic",
@@ -1397,7 +1397,7 @@ func (fl *funcLower) applyDeferPass(body *ir.Seq) (*ir.Seq, error) {
 		}}
 		ghandler.Stmts = append(ghandler.Stmts, gload...)
 		ghandler.Stmts = append(ghandler.Stmts,
-			&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.deferRun", Args: []ir.Expr{fl.useVar(gsnap)}}},
+			&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.deferRun", Args: []ir.Expr{fl.useVar(gsnap)}, Pos: fl.deferPos}},
 			&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.goexit"}},
 			&ir.Unreachable{},
 		)
@@ -1486,6 +1486,16 @@ func (fl *funcLower) rewriteReturnStmt(s ir.Stmt, before []ir.Stmt) []ir.Stmt {
 	switch s := s.(type) {
 	case *ir.Return:
 		out := append([]ir.Stmt{}, before...)
+		if s.Pos.Line > 0 && len(out) > 0 {
+			// gc attributes deferred calls to the return statement.
+			if es, ok := out[len(out)-1].(*ir.ExprStmt); ok {
+				if in, ok := es.X.(*ir.Instr); ok && in.Func == "runtime.deferRun" {
+					c := *in
+					c.Pos = s.Pos
+					out[len(out)-1] = &ir.ExprStmt{X: &c}
+				}
+			}
+		}
 		// After defers run, named results (including cell-boxed ones) are the
 		// source of truth — drop pre-computed Return operands.
 		if fl != nil && len(fl.namedResults) > 0 {

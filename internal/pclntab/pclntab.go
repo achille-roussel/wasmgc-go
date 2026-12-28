@@ -1,8 +1,21 @@
-// Package pclntab encodes a compact PC/line table for wasmgc modules.
+// Package pclntab encodes the compact PC-to-line table that wasmgc modules
+// carry in the "wasmgc.pclntab" custom section. The JS host decodes it lazily
+// the first time a program inspects its call stack.
 //
-// The table is stored in a custom section named "wasmgc.pclntab". After
-// wasm-opt, the table is rebuilt from a Binaryen source map because unknown
-// custom sections may be dropped.
+// Encoding (all integers are unsigned LEB128):
+//
+//	"WPCL" version
+//	nstrings  (sharedPrefix len suffix)...
+//	nfuncs    (nameIdx zigzag(entryDelta) fileIdx line flags)...
+//	nrefs     (funcIdx)...
+//	nranges   (startDelta length)...
+//	npcs      (offDelta code [funcIdx] [fileIdx])...
+//
+// Strings are sorted and each shares sharedPrefix leading bytes with the
+// previous one.
+//
+// code = zigzag(line - prevLine)<<4 | bits. Bit 0: a new funcIdx follows.
+// Bit 1: a new fileIdx follows. Bits 2-3 hold the PC flags.
 package pclntab
 
 import (
@@ -13,324 +26,278 @@ import (
 )
 
 const (
-	magic0   = 'W'
-	magic1   = 'P'
-	magic2   = 'C'
-	magic3   = 'L'
-	version1 = 1
-
 	// SectionName is the Wasm custom-section name for an encoded Table.
 	SectionName = "wasmgc.pclntab"
+
+	magic   = "WPCL"
+	version = 1
+
+	// SyntheticBase is the first PC of synthetic frames that have no Wasm
+	// code of their own (runtime.main, runtime.goexit, ...).
+	SyntheticBase = 0x70000000
+	// FuncRefBase is the PC range used to look up a function-value reference.
+	FuncRefBase = 0x60000000
 )
 
-// PCEntry is one program-counter to source mapping.
-type PCEntry struct {
-	Offset   uint32 // module-relative Wasm byte offset
-	FuncName string
-	File     string
-	Line     int
+// Func flags.
+const (
+	FuncCallers = 1 << iota // runtime.Callers
+	FuncMain                // runtime.main
+	FuncGoexit              // runtime.goexit
+	FuncPanic               // runtime.gopanic
+	FuncKeep                // must not be inlined by wasm-opt
+	FuncHidden              // runtime frame omitted from tracebacks
+)
+
+// PC flags.
+const (
+	PCPanicDefer = 1 << iota // deferRun call from a panic catch handler
+	PCPanic                  // explicit panic() call
+)
+
+// Func is a Go function described by the table.
+type Func struct {
+	Name  string
+	Entry uint32 // entry PC
+	File  string
+	Line  int
+	Flags uint32
 }
 
-// FuncRange is the Wasm byte range of one function body.
-type FuncRange struct {
-	Name     string
-	EntryOff uint32 // first byte of function body instructions (module-relative)
-	EndOff   uint32 // exclusive
-	File     string
-	Line     int // entry / defer-return line (closing brace //line-aware)
+// Range is a half-open span of module bytes covered by the table.
+type Range struct {
+	Start, End uint32
+}
+
+// PCEntry maps a module-relative Wasm byte offset to a source position.
+// It applies until the next entry or the end of its Range.
+type PCEntry struct {
+	Offset uint32
+	Func   int // index into Table.Funcs
+	File   string
+	Line   int
+	Flags  uint32
 }
 
 // Table is a decoded pclntab.
 type Table struct {
-	Funcs []FuncRange
-	PCs   []PCEntry // sorted by Offset ascending; deterministic
+	Funcs  []Func
+	Refs   []int // function-value references: id -> index into Funcs
+	Ranges []Range
+	PCs    []PCEntry
 }
 
-// StackIntrospectionFuncs are runtime entry points that need a pclntab.
-// runtime.FuncForPC alone does not force pclntab (reflect uses synthetic PCs).
-// debug.Stack and PrintStack call runtime.Stack, so listing Stack is enough.
+// StackIntrospectionFuncs are the APIs whose reachability requires a pclntab.
 var StackIntrospectionFuncs = []string{
 	"runtime.Caller",
 	"runtime.Callers",
 	"runtime.CallersFrames",
+	"runtime.FuncForPC",
 	"runtime.Stack",
+	"runtime.debug.Stack",
+	"runtime.debug.PrintStack",
 }
 
-// ModuleNeedsPCLN reports whether a module that uses stack introspection
-// needs a pclntab custom section.
-func ModuleNeedsPCLN(hasCaller bool) bool {
-	return hasCaller
-}
-
-// AppendCustomSection appends a Wasm custom section to an already-encoded module.
-// Custom sections at the end do not shift code offsets.
-func AppendCustomSection(wasmBytes []byte, name string, payload []byte) []byte {
-	return wasm.AppendCustomSection(wasmBytes, name, payload)
-}
-
-// Encode serializes t into the wasmgc.pclntab custom-section payload.
-// Encoding is deterministic: strings, funcs, and PCs are sorted.
-func Encode(t *Table) []byte {
-	if t == nil {
-		t = &Table{}
+// AddSynthetic appends a synthetic function with its own one-byte range and
+// returns its index.
+func (t *Table) AddSynthetic(f Func) int {
+	pc := uint32(SyntheticBase)
+	for _, r := range t.Ranges {
+		if r.Start >= SyntheticBase && r.End+1 > pc {
+			pc = r.End + 1
+		}
 	}
-	funcs := append([]FuncRange(nil), t.Funcs...)
-	pcs := append([]PCEntry(nil), t.PCs...)
-	sortFuncs(funcs)
-	sortPCs(pcs)
+	f.Entry = pc
+	idx := len(t.Funcs)
+	t.Funcs = append(t.Funcs, f)
+	t.Ranges = append(t.Ranges, Range{pc, pc + 1})
+	t.PCs = append(t.PCs, PCEntry{Offset: pc, Func: idx, File: f.File, Line: f.Line})
+	return idx
+}
 
-	strs := collectStrings(funcs, pcs)
+// Encode serializes t deterministically.
+func Encode(t *Table) []byte {
+	seen := map[string]bool{}
+	var strs []string
+	add := func(s string) {
+		if !seen[s] {
+			seen[s] = true
+			strs = append(strs, s)
+		}
+	}
+	for _, f := range t.Funcs {
+		add(f.Name)
+		add(f.File)
+	}
+	for _, pc := range t.PCs {
+		add(pc.File)
+	}
+	sort.Strings(strs)
 	idx := make(map[string]uint32, len(strs))
 	for i, s := range strs {
 		idx[s] = uint32(i)
 	}
 
-	buf := []byte{magic0, magic1, magic2, magic3, version1}
-	buf = wasm.AppendU32(buf, uint32(len(strs)))
+	buf := append([]byte(magic), version)
+	u := func(v uint32) { buf = wasm.AppendU32(buf, v) }
+
+	u(uint32(len(strs)))
+	last := ""
 	for _, s := range strs {
-		buf = wasm.AppendU32(buf, uint32(len(s)))
-		buf = append(buf, s...)
-	}
-
-	buf = wasm.AppendU32(buf, uint32(len(funcs)))
-	for _, f := range funcs {
-		buf = wasm.AppendU32(buf, idx[f.Name])
-		buf = wasm.AppendU32(buf, f.EntryOff)
-		buf = wasm.AppendU32(buf, f.EndOff)
-		buf = wasm.AppendU32(buf, idx[f.File])
-		buf = wasm.AppendU32(buf, lineU32(f.Line))
-	}
-
-	buf = wasm.AppendU32(buf, uint32(len(pcs)))
-	var prev uint32
-	for i, pc := range pcs {
-		off := pc.Offset
-		if i == 0 {
-			buf = wasm.AppendU32(buf, off)
-		} else {
-			buf = wasm.AppendU32(buf, off-prev)
+		k := 0
+		for k < len(s) && k < len(last) && s[k] == last[k] {
+			k++
 		}
-		prev = off
-		buf = wasm.AppendU32(buf, idx[pc.File])
-		buf = wasm.AppendU32(buf, lineU32(pc.Line))
-		buf = wasm.AppendU32(buf, funcIndex(funcs, pc))
+		u(uint32(k))
+		u(uint32(len(s) - k))
+		buf = append(buf, s[k:]...)
+		last = s
+	}
+
+	u(uint32(len(t.Funcs)))
+	var prev uint32
+	for _, f := range t.Funcs {
+		u(idx[f.Name])
+		u(zigzag(int64(f.Entry) - int64(prev)))
+		prev = f.Entry
+		u(idx[f.File])
+		u(lineU32(f.Line))
+		u(f.Flags)
+	}
+
+	u(uint32(len(t.Refs)))
+	for _, r := range t.Refs {
+		u(uint32(r))
+	}
+
+	u(uint32(len(t.Ranges)))
+	prev = 0
+	for _, r := range t.Ranges {
+		u(r.Start - prev)
+		u(r.End - r.Start)
+		prev = r.End
+	}
+
+	u(uint32(len(t.PCs)))
+	prev = 0
+	prevFunc, prevFile, prevLine := -1, uint32(0xffffffff), int64(0)
+	for _, pc := range t.PCs {
+		u(pc.Offset - prev)
+		prev = pc.Offset
+		line := int64(lineU32(pc.Line))
+		file := idx[pc.File]
+		code := zigzag(line-prevLine)<<4 | (pc.Flags&3)<<2
+		if pc.Func != prevFunc {
+			code |= 1
+		}
+		if file != prevFile {
+			code |= 2
+		}
+		u(code)
+		if code&1 != 0 {
+			u(uint32(pc.Func))
+		}
+		if code&2 != 0 {
+			u(file)
+		}
+		prevFunc, prevFile, prevLine = pc.Func, file, line
 	}
 	return buf
 }
 
-// Decode parses a wasmgc.pclntab payload produced by Encode.
+// Decode parses a payload produced by Encode.
 func Decode(b []byte) (*Table, error) {
-	if len(b) < 5 {
-		return nil, fmt.Errorf("pclntab: truncated header")
+	if len(b) < 5 || string(b[:4]) != magic {
+		return nil, fmt.Errorf("pclntab: bad header")
 	}
-	if b[0] != magic0 || b[1] != magic1 || b[2] != magic2 || b[3] != magic3 {
-		return nil, fmt.Errorf("pclntab: bad magic")
-	}
-	if b[4] != version1 {
+	if b[4] != version {
 		return nil, fmt.Errorf("pclntab: unsupported version %d", b[4])
 	}
-	r := reader{b: b[5:]}
-
-	nstrings, err := r.uleb()
-	if err != nil {
-		return nil, err
-	}
-	strs := make([]string, nstrings)
+	r := &reader{b: b[5:]}
+	strs := make([]string, r.count())
+	last := ""
 	for i := range strs {
-		s, err := r.str()
-		if err != nil {
-			return nil, err
+		k := int(r.u())
+		if k > len(last) {
+			r.fail("bad string prefix")
+			k = 0
 		}
-		strs[i] = s
+		last = last[:k] + r.str()
+		strs[i] = last
+	}
+	str := func(i uint32) string {
+		if int(i) >= len(strs) {
+			r.fail("string index out of range")
+			return ""
+		}
+		return strs[i]
 	}
 
-	nfuncs, err := r.uleb()
-	if err != nil {
-		return nil, err
-	}
-	funcs := make([]FuncRange, nfuncs)
-	for i := range funcs {
-		nameIdx, err := r.uleb()
-		if err != nil {
-			return nil, err
-		}
-		entry, err := r.uleb()
-		if err != nil {
-			return nil, err
-		}
-		end, err := r.uleb()
-		if err != nil {
-			return nil, err
-		}
-		fileIdx, err := r.uleb()
-		if err != nil {
-			return nil, err
-		}
-		line, err := r.uleb()
-		if err != nil {
-			return nil, err
-		}
-		name, err := strAt(strs, nameIdx)
-		if err != nil {
-			return nil, err
-		}
-		file, err := strAt(strs, fileIdx)
-		if err != nil {
-			return nil, err
-		}
-		funcs[i] = FuncRange{
-			Name:     name,
-			EntryOff: entry,
-			EndOff:   end,
-			File:     file,
-			Line:     int(line),
-		}
-	}
-
-	npcs, err := r.uleb()
-	if err != nil {
-		return nil, err
-	}
-	pcs := make([]PCEntry, npcs)
+	t := &Table{}
+	t.Funcs = make([]Func, r.count())
 	var prev uint32
-	for i := range pcs {
-		delta, err := r.uleb()
-		if err != nil {
-			return nil, err
+	for i := range t.Funcs {
+		name := str(r.u())
+		prev = uint32(int64(prev) + unzigzag(r.u()))
+		file := str(r.u())
+		line := int(r.u())
+		t.Funcs[i] = Func{Name: name, Entry: prev, File: file, Line: line, Flags: r.u()}
+	}
+	fn := func(i uint32) int {
+		if int(i) >= len(t.Funcs) {
+			r.fail("func index out of range")
+			return 0
 		}
-		var off uint32
-		if i == 0 {
-			off = delta
-		} else {
-			off = prev + delta
-		}
-		prev = off
-		fileIdx, err := r.uleb()
-		if err != nil {
-			return nil, err
-		}
-		line, err := r.uleb()
-		if err != nil {
-			return nil, err
-		}
-		funcIdx, err := r.uleb()
-		if err != nil {
-			return nil, err
-		}
-		file, err := strAt(strs, fileIdx)
-		if err != nil {
-			return nil, err
-		}
-		var funcName string
-		if int(funcIdx) < len(funcs) {
-			funcName = funcs[funcIdx].Name
-		} else if nfuncs > 0 {
-			return nil, fmt.Errorf("pclntab: func index %d out of range", funcIdx)
-		}
-		pcs[i] = PCEntry{
-			Offset:   off,
-			FuncName: funcName,
-			File:     file,
-			Line:     int(line),
+		return int(i)
+	}
+	if n := r.count(); n > 0 {
+		t.Refs = make([]int, n)
+		for i := range t.Refs {
+			t.Refs[i] = fn(r.u())
 		}
 	}
-	if r.left() != 0 {
-		return nil, fmt.Errorf("pclntab: trailing %d bytes", r.left())
+	t.Ranges = make([]Range, r.count())
+	var off uint32
+	for i := range t.Ranges {
+		start := off + r.u()
+		off = start + r.u()
+		t.Ranges[i] = Range{start, off}
 	}
-	return &Table{Funcs: funcs, PCs: pcs}, nil
+	t.PCs = make([]PCEntry, r.count())
+	off = 0
+	f, file, line := 0, "", int64(0)
+	for i := range t.PCs {
+		off += r.u()
+		code := r.u()
+		line += unzigzag(code >> 4)
+		if code&1 != 0 {
+			f = fn(r.u())
+		}
+		if code&2 != 0 {
+			file = str(r.u())
+		}
+		t.PCs[i] = PCEntry{Offset: off, Func: f, File: file, Line: int(line), Flags: (code >> 2) & 3}
+	}
+	if r.err == nil && r.i != len(r.b) {
+		r.fail("trailing bytes")
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
+	return t, nil
 }
 
-// Lookup returns the PCEntry with the greatest Offset ≤ off.
-// FuncName is taken from the PC entry when set, otherwise from the owning FuncRange.
-func Lookup(t *Table, off uint32) (PCEntry, bool) {
-	if t == nil || len(t.PCs) == 0 {
+// Lookup returns the entry covering off.
+func (t *Table) Lookup(off uint32) (PCEntry, bool) {
+	ri := sort.Search(len(t.Ranges), func(i int) bool { return t.Ranges[i].End > off })
+	if ri == len(t.Ranges) || t.Ranges[ri].Start > off {
 		return PCEntry{}, false
 	}
-	i := sort.Search(len(t.PCs), func(i int) bool {
-		return t.PCs[i].Offset > off
-	})
-	if i == 0 {
+	i := sort.Search(len(t.PCs), func(i int) bool { return t.PCs[i].Offset > off }) - 1
+	if i < 0 || t.PCs[i].Offset < t.Ranges[ri].Start {
 		return PCEntry{}, false
 	}
-	pc := t.PCs[i-1]
-	if pc.FuncName == "" {
-		if fr, ok := owningFunc(t.Funcs, off); ok {
-			pc.FuncName = fr.Name
-		}
-	}
-	return pc, true
-}
-
-func owningFunc(funcs []FuncRange, off uint32) (FuncRange, bool) {
-	for _, f := range funcs {
-		if f.EntryOff <= off && off < f.EndOff {
-			return f, true
-		}
-	}
-	return FuncRange{}, false
-}
-
-func collectStrings(funcs []FuncRange, pcs []PCEntry) []string {
-	seen := map[string]struct{}{}
-	add := func(s string) {
-		seen[s] = struct{}{}
-	}
-	for _, f := range funcs {
-		add(f.Name)
-		add(f.File)
-	}
-	for _, pc := range pcs {
-		add(pc.FuncName)
-		add(pc.File)
-	}
-	out := make([]string, 0, len(seen))
-	for s := range seen {
-		out = append(out, s)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func sortFuncs(funcs []FuncRange) {
-	sort.Slice(funcs, func(i, j int) bool {
-		if funcs[i].EntryOff != funcs[j].EntryOff {
-			return funcs[i].EntryOff < funcs[j].EntryOff
-		}
-		return funcs[i].Name < funcs[j].Name
-	})
-}
-
-func sortPCs(pcs []PCEntry) {
-	sort.Slice(pcs, func(i, j int) bool {
-		if pcs[i].Offset != pcs[j].Offset {
-			return pcs[i].Offset < pcs[j].Offset
-		}
-		if pcs[i].FuncName != pcs[j].FuncName {
-			return pcs[i].FuncName < pcs[j].FuncName
-		}
-		if pcs[i].File != pcs[j].File {
-			return pcs[i].File < pcs[j].File
-		}
-		return pcs[i].Line < pcs[j].Line
-	})
-}
-
-func funcIndex(funcs []FuncRange, pc PCEntry) uint32 {
-	if pc.FuncName != "" {
-		for i, f := range funcs {
-			if f.Name == pc.FuncName {
-				return uint32(i)
-			}
-		}
-	}
-	if fr, ok := owningFunc(funcs, pc.Offset); ok {
-		for i, f := range funcs {
-			if f.Name == fr.Name && f.EntryOff == fr.EntryOff {
-				return uint32(i)
-			}
-		}
-	}
-	return 0
+	return t.PCs[i], true
 }
 
 func lineU32(line int) uint32 {
@@ -340,38 +307,51 @@ func lineU32(line int) uint32 {
 	return uint32(line)
 }
 
-func strAt(strs []string, idx uint32) (string, error) {
-	if int(idx) >= len(strs) {
-		return "", fmt.Errorf("pclntab: string index %d out of range", idx)
-	}
-	return strs[idx], nil
+func zigzag(v int64) uint32 {
+	return uint32((v << 1) ^ (v >> 63))
+}
+
+func unzigzag(v uint32) int64 {
+	return int64(v>>1) ^ -int64(v&1)
 }
 
 type reader struct {
-	b []byte
-	i int
+	b   []byte
+	i   int
+	err error
 }
 
-func (r *reader) left() int { return len(r.b) - r.i }
+func (r *reader) fail(msg string) {
+	if r.err == nil {
+		r.err = fmt.Errorf("pclntab: %s", msg)
+	}
+}
 
-func (r *reader) uleb() (uint32, error) {
+func (r *reader) u() uint32 {
+	if r.err != nil {
+		return 0
+	}
 	v, n, err := wasm.ReadU32(r.b[r.i:])
 	if err != nil {
-		return 0, fmt.Errorf("pclntab: %w", err)
+		r.fail(err.Error())
+		return 0
 	}
 	r.i += n
-	return v, nil
+	return v
 }
 
-func (r *reader) str() (string, error) {
-	n, err := r.uleb()
-	if err != nil {
-		return "", err
+func (r *reader) count() int {
+	n := int(r.u())
+	if n > len(r.b)-r.i {
+		r.fail("bad count")
+		return 0
 	}
-	if r.i+int(n) > len(r.b) {
-		return "", fmt.Errorf("pclntab: truncated string")
-	}
-	s := string(r.b[r.i : r.i+int(n)])
-	r.i += int(n)
-	return s, nil
+	return n
+}
+
+func (r *reader) str() string {
+	n := r.count()
+	s := string(r.b[r.i : r.i+n])
+	r.i += n
+	return s
 }

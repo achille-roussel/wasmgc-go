@@ -28,30 +28,24 @@ func (fl *funcLower) goFuncName() string {
 	return "main.main"
 }
 
-// funcPos returns ir.Pos for a named function's defer-return site.
+// funcPos returns the declaration position of a named function, which is
+// what its entry PC maps to.
 func (fl *funcLower) funcPos(fd *ast.FuncDecl) ir.Pos {
 	if fl == nil || fd == nil {
 		return ir.NoPos
 	}
-	if fd.Body != nil && fd.Body.Rbrace.IsValid() {
-		if p := fl.goPos(fd.Body.Rbrace); p.Line > 0 {
-			return p
-		}
-	}
 	return fl.goPos(fd.Pos())
 }
 
-// litFuncPos returns ir.Pos for a func literal's defer-return site.
-func (fl *funcLower) litFuncPos(lit *ast.FuncLit) ir.Pos {
-	if fl == nil || lit == nil {
-		return ir.NoPos
-	}
-	if lit.Body != nil && lit.Body.Rbrace.IsValid() {
-		if p := fl.goPos(lit.Body.Rbrace); p.Line > 0 {
+// endPos returns the position of a body's closing brace, where deferred
+// calls run when the function falls off its end.
+func (fl *funcLower) endPos(body *ast.BlockStmt, fallback token.Pos) ir.Pos {
+	if body != nil && body.Rbrace.IsValid() {
+		if p := fl.goPos(body.Rbrace); p.Line > 0 {
 			return p
 		}
 	}
-	return fl.goPos(lit.Pos())
+	return fl.goPos(fallback)
 }
 
 // stmtTopCall returns a call that is the whole statement / RHS / return, if any.
@@ -215,6 +209,9 @@ func attachPosStmt(s ir.Stmt, pos ir.Pos) {
 	case *ir.ExprStmt:
 		attachPosExpr(s.X, pos)
 	case *ir.Return:
+		if s.Pos.Line <= 0 {
+			s.Pos = pos
+		}
 		for _, r := range s.Results {
 			attachPosExpr(r, pos)
 		}

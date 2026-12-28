@@ -379,13 +379,21 @@ func rewriteStore(in *ir.Instr, addrs map[string]*addrInfo) ([]ir.Stmt, error) {
 		return nil, err
 	}
 	if addr, ok := nonEscapingAddr(ptr, addrs); ok {
-		return storeThrough(addr, val2), nil
+		out := storeThrough(addr, val2)
+		for _, st := range out {
+			if es, ok := st.(*ir.ExprStmt); ok {
+				if x, ok := es.X.(*ir.Instr); ok && x.Op == ir.OpStore {
+					x.Pos = in.Pos
+				}
+			}
+		}
+		return out, nil
 	}
 	ptr2, err := rewriteExpr(ptr, addrs)
 	if err != nil {
 		return nil, err
 	}
-	return []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{Op: ir.OpStore, Args: []ir.Expr{ptr2, val2}}}}, nil
+	return []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{Op: ir.OpStore, Args: []ir.Expr{ptr2, val2}, Pos: in.Pos}}}, nil
 }
 
 func rewriteExpr(e ir.Expr, addrs map[string]*addrInfo) (ir.Expr, error) {
@@ -398,7 +406,11 @@ func rewriteExpr(e ir.Expr, addrs map[string]*addrInfo) (ir.Expr, error) {
 	}
 	if in.Op == ir.OpDeref && len(in.Args) > 0 {
 		if addr, ok := nonEscapingAddr(in.Args[0], addrs); ok {
-			return loadThrough(addr, in.Type), nil
+			out := loadThrough(addr, in.Type)
+			if d, ok := out.(*ir.Instr); ok && d.Op == ir.OpDeref && d.Pos.Line <= 0 {
+				d.Pos = in.Pos
+			}
+			return out, nil
 		}
 	}
 	// Nested: call runtime.printint(deref p) — rewrite args

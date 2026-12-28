@@ -83,7 +83,16 @@ jobs:
           node std/src/runtime/testdata/run_m6.mjs
           node std/src/runtime/testdata/run_m7.mjs
 
+      - name: Install Binaryen (wasm-opt)
+        run: |
+          curl -fsSL \
+            "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin --strip-components=2 binaryen-version_134.a/bin/wasm-opt
+          wasm-opt --version
+
       - name: E2E programs + size corpus
+        env:
+          WASMGC_REQUIRE_WASM_OPT: "1"
         run: go test ./cmd/wasmgc-go/ -count=1 -skip 'TestBrowserE2E|TestSelfhost' -timeout 20m
 
   browser:

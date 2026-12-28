@@ -68,24 +68,12 @@ func (g *gen) ensurePrintStubs() error {
 	if f := g.m.LookupFunc("syscall.js.valueToString"); f != nil && emptyPrintBody(f) {
 		g.fillJSValueToString = true
 	}
-	if f := g.m.LookupFunc("runtime.stackName"); f != nil && emptyPrintBody(f) {
-		g.fillStackName = true
-	}
-	if f := g.m.LookupFunc("runtime.stackFile"); f != nil && emptyPrintBody(f) {
-		g.fillStackFile = true
-	}
-	if f := g.m.LookupFunc("runtime.stackLookupName"); f != nil && emptyPrintBody(f) {
-		g.fillStackLookupName = true
-	}
-	if f := g.m.LookupFunc("runtime.stackLookupFile"); f != nil && emptyPrintBody(f) {
-		g.fillStackLookupFile = true
-	}
 	if g.anyHostFSFill() {
 		g.fillHostFS = true
 	}
 	if !needString && !needInt && !needNL && !g.fillWriteHost && !g.fillGetArgString &&
 		!g.fillGetEnvString && !g.fillHostReadFile && !g.fillHostZoneYear && !g.fillJSValueOfString && !g.fillJSValueToString &&
-		!g.fillHostFS && !g.fillStackName && !g.fillStackFile && !g.fillStackLookupName && !g.fillStackLookupFile {
+		!g.fillHostFS {
 		return nil
 	}
 	if g.fillGetArgString && !g.hasMemory {
@@ -126,18 +114,6 @@ func (g *gen) ensurePrintStubs() error {
 	}
 	if g.fillJSValueToString && !g.hostImported["syscall.js.jsStringCopy"] {
 		return fmt.Errorf("codegen: valueToString requires go.js.stringCopy import")
-	}
-	if err := g.checkStackStringFill(g.fillStackName, "stackName", "runtime.stackNameBytes"); err != nil {
-		return err
-	}
-	if err := g.checkStackStringFill(g.fillStackFile, "stackFile", "runtime.stackFileBytes"); err != nil {
-		return err
-	}
-	if err := g.checkStackStringFill(g.fillStackLookupName, "stackLookupName", "runtime.stackLookupNameBytes"); err != nil {
-		return err
-	}
-	if err := g.checkStackStringFill(g.fillStackLookupFile, "stackLookupFile", "runtime.stackLookupFileBytes"); err != nil {
-		return err
 	}
 	if (needString || needInt || needNL || g.fillWriteHost) && (!g.hasWrite || !g.hasMemory) {
 		return fmt.Errorf("codegen: print stubs require memory and go.runtime.write")
@@ -186,19 +162,6 @@ func (g *gen) ensurePrintStubs() error {
 	return nil
 }
 
-func (g *gen) checkStackStringFill(fill bool, name, bytesImport string) error {
-	if !fill {
-		return nil
-	}
-	if !g.hasMemory {
-		return fmt.Errorf("codegen: %s requires linear memory", name)
-	}
-	if !g.hostImported[bytesImport] {
-		return fmt.Errorf("codegen: %s requires go.%s import", name, bytesImport)
-	}
-	return nil
-}
-
 func (g *gen) scanPrintCalls() (needString, needInt, needNL bool) {
 	for _, f := range g.m.Funcs {
 		walkExprs(f.Body, func(e ir.Expr) {
@@ -223,15 +186,12 @@ func (g *gen) emitPrintStubBodies() error {
 	// Stub funcs were AddFunc'd after IR funcs, so append codes in the
 	// same order as ensurePrintStubs added them.
 	if g.stubNeedString {
-		g.recordFuncEntry("runtime.printstring", ir.Pos{})
 		g.wm.AddCode(g.bodyPrintString())
 	}
 	if g.stubNeedInt {
-		g.recordFuncEntry("runtime.printint", ir.Pos{})
 		g.wm.AddCode(g.bodyPrintInt())
 	}
 	if g.stubNeedNL {
-		g.recordFuncEntry("runtime.printnl", ir.Pos{})
 		g.wm.AddCode(g.bodyPrintNL())
 	}
 	return nil

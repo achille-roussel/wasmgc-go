@@ -515,9 +515,12 @@ func (fe *funcEmitter) emitTry(r *ir.Try) error {
 	fe.enc.LocalSet(fe.localOf[exn.Name])
 	fe.enc.LocalSet(fe.localOf[payload.Name])
 	if r.Handler != nil {
+		prev := fe.inPanicHdl
+		fe.inPanicHdl = true
 		if err := fe.emitRegion(r.Handler); err != nil {
 			return err
 		}
+		fe.inPanicHdl = prev
 	}
 	fe.enc.End()
 	fe.labels = fe.labels[:len(fe.labels)-1]
@@ -593,9 +596,6 @@ func (g *gen) bodyGorecover() wasm.Code {
 	enc.LocalGet(1)
 	enc.I32Const(1)
 	enc.StructSet(panicObj, 1)
-	if idx, ok := g.funcs["runtime.clearPanicStack"]; ok {
-		enc.Call(idx)
-	}
 	enc.LocalGet(1)
 	enc.StructGet(panicObj, 0)
 	enc.Else()

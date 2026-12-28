@@ -214,7 +214,7 @@ func (fl *funcLower) valueStructsNeedingZero() map[types.Object]bool {
 		}
 	}
 	// Named results always keep a zero: a naked `return` reads them, and a
-	// deferred closure may observe them after the function "returns".
+// deferred closure may observe them after the function "returns".
 	namedResult := map[types.Object]bool{}
 	for _, v := range fl.namedResults {
 		if obj := fl.objectOfLocal(v); obj != nil && candidates[obj] {

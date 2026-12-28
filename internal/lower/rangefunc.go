@@ -440,6 +440,7 @@ func (fl *funcLower) emitRangeYieldBody(name string, s *ast.RangeStmt, yieldSig 
 		irName:       name,
 		callerGoName: fl.goFuncName(),
 		litSeq:       fl.litSeq,
+		deferPos:     fl.endPos(s.Body, s.Pos()),
 		vars:         map[types.Object]*ir.Var{},
 		labels:       map[string]*labelTargets{},
 		cells:        map[types.Object]*ir.Var{},

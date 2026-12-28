@@ -108,6 +108,12 @@ func TestBrowserE2E(t *testing.T) {
 			t.Fatalf("http client: %+v\nwant:\n%s", got, httpClientWant)
 		}
 	})
+	t.Run("stack_trace", func(t *testing.T) {
+		got := runBrowserProgram(t, chrome, exe, goroot, "stack_trace", "", nil)
+		if got.Code != 0 || got.Stdout != stackTraceWant {
+			t.Fatalf("stack trace: %+v\nwant:\n%s", got, stackTraceWant)
+		}
+	})
 	t.Run("os_env", func(t *testing.T) {
 		got := runBrowserProgram(t, chrome, exe, goroot, "browser_os_env", "", nil)
 		if got.Code != 0 || got.Stdout != "ok\n" {

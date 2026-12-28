@@ -2,130 +2,178 @@ package wasm
 
 import "fmt"
 
-// CustomSectionPayload returns the raw payload of the first custom section
-// named name, or nil if absent.
+type section struct {
+	id         byte
+	start, end int // whole section bytes
+	body       int // payload start
+}
+
+func walkSections(module []byte) ([]section, error) {
+	if len(module) < 8 || string(module[:4]) != "\x00asm" {
+		return nil, fmt.Errorf("wasm: not a Wasm binary")
+	}
+	var out []section
+	for i := 8; i < len(module); {
+		size, n, err := ReadU32(module[i+1:])
+		if err != nil {
+			return nil, fmt.Errorf("wasm: section size: %w", err)
+		}
+		body := i + 1 + n
+		end := body + int(size)
+		if end > len(module) {
+			return nil, fmt.Errorf("wasm: truncated section at %d", i)
+		}
+		out = append(out, section{id: module[i], start: i, end: end, body: body})
+		i = end
+	}
+	return out, nil
+}
+
+func customName(module []byte, s section) (string, int, error) {
+	return readName(module[s.body:s.end])
+}
+
+// AppendCustomSection returns module with a custom section appended.
+// Appending at the end does not shift code offsets.
+func AppendCustomSection(module []byte, name string, body []byte) []byte {
+	out := make([]byte, len(module), len(module)+len(name)+len(body)+16)
+	copy(out, module)
+	return appendCustomSection(out, name, body)
+}
+
+// CustomSectionPayload returns the payload of the first custom section named
+// name, or nil if absent.
 func CustomSectionPayload(module []byte, name string) ([]byte, error) {
-	secs, err := listCustomSections(module)
+	secs, err := walkSections(module)
 	if err != nil {
 		return nil, err
 	}
 	for _, s := range secs {
-		if s.name == name {
-			return append([]byte(nil), s.payload...), nil
+		if s.id != SectionCustom {
+			continue
+		}
+		cname, n, err := customName(module, s)
+		if err != nil {
+			return nil, err
+		}
+		if cname == name {
+			return module[s.body+n : s.end], nil
 		}
 	}
 	return nil, nil
 }
 
-// StripCustomSection returns a copy of module with every custom section named
-// name removed. Other sections are preserved in order.
+// StripCustomSection returns module without custom sections named name.
 func StripCustomSection(module []byte, name string) ([]byte, error) {
-	if len(module) < 8 {
-		return nil, fmt.Errorf("wasm: module too short")
-	}
-	if string(module[:4]) != "\x00asm" {
-		return nil, fmt.Errorf("wasm: bad magic")
+	secs, err := walkSections(module)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]byte, 0, len(module))
 	out = append(out, module[:8]...)
-	i := 8
-	for i < len(module) {
-		start := i
-		if i >= len(module) {
-			break
-		}
-		id := module[i]
-		i++
-		size, n := readULEB32(module[i:])
-		if n <= 0 {
-			return nil, fmt.Errorf("wasm: bad section size at %d", start)
-		}
-		i += n
-		if i+int(size) > len(module) {
-			return nil, fmt.Errorf("wasm: truncated section at %d", start)
-		}
-		body := module[i : i+int(size)]
-		i += int(size)
-		if id == SectionCustom {
-			secName, payload, err := splitCustom(body)
+	for _, s := range secs {
+		if s.id == SectionCustom {
+			cname, _, err := customName(module, s)
 			if err != nil {
 				return nil, err
 			}
-			if secName == name {
+			if cname == name {
 				continue
 			}
-			_ = payload
 		}
-		out = append(out, module[start:i]...)
+		out = append(out, module[s.start:s.end]...)
 	}
 	return out, nil
 }
 
-type customSec struct {
-	name    string
-	payload []byte
+type nameSub struct {
+	id   byte
+	raw  []byte
+	body []byte
 }
 
-func listCustomSections(module []byte) ([]customSec, error) {
-	if len(module) < 8 {
-		return nil, fmt.Errorf("wasm: module too short")
-	}
-	if string(module[:4]) != "\x00asm" {
-		return nil, fmt.Errorf("wasm: bad magic")
-	}
-	var out []customSec
-	i := 8
-	for i < len(module) {
-		if i >= len(module) {
-			break
-		}
-		id := module[i]
-		i++
-		size, n := readULEB32(module[i:])
-		if n <= 0 {
-			return nil, fmt.Errorf("wasm: bad section size")
-		}
-		i += n
-		if i+int(size) > len(module) {
-			return nil, fmt.Errorf("wasm: truncated section")
-		}
-		body := module[i : i+int(size)]
-		i += int(size)
-		if id != SectionCustom {
-			continue
-		}
-		name, payload, err := splitCustom(body)
+func nameSubs(body []byte) ([]nameSub, error) {
+	var out []nameSub
+	for i := 0; i < len(body); {
+		size, n, err := ReadU32(body[i+1:])
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, customSec{name: name, payload: payload})
+		start := i + 1 + n
+		end := start + int(size)
+		if end > len(body) {
+			return nil, fmt.Errorf("wasm: truncated name subsection")
+		}
+		out = append(out, nameSub{id: body[i], raw: body[i:end], body: body[start:end]})
+		i = end
 	}
 	return out, nil
 }
 
-func splitCustom(body []byte) (name string, payload []byte, err error) {
-	if len(body) == 0 {
-		return "", nil, fmt.Errorf("wasm: empty custom section")
+// FuncNames returns the function names of a module's name section.
+func FuncNames(module []byte) (map[uint32]string, error) {
+	body, err := CustomSectionPayload(module, "name")
+	if err != nil || body == nil {
+		return nil, err
 	}
-	nlen, n := readULEB32(body)
-	if n <= 0 || n+int(nlen) > len(body) {
-		return "", nil, fmt.Errorf("wasm: bad custom section name")
+	subs, err := nameSubs(body)
+	if err != nil {
+		return nil, err
 	}
-	name = string(body[n : n+int(nlen)])
-	payload = body[n+int(nlen):]
-	return name, payload, nil
+	out := map[uint32]string{}
+	for _, s := range subs {
+		if s.id != 0x01 {
+			continue
+		}
+		sub := s.body
+		count, k, err := ReadU32(sub)
+		if err != nil {
+			return nil, err
+		}
+		for c := uint32(0); c < count; c++ {
+			idx, m, err := ReadU32(sub[k:])
+			if err != nil {
+				return nil, err
+			}
+			k += m
+			name, m, err := readName(sub[k:])
+			if err != nil {
+				return nil, err
+			}
+			k += m
+			out[idx] = name
+		}
+	}
+	return out, nil
 }
 
-func readULEB32(b []byte) (uint32, int) {
-	var result uint32
-	var shift uint
-	for i := 0; i < len(b) && i < 5; i++ {
-		byte_ := b[i]
-		result |= uint32(byte_&0x7f) << shift
-		if byte_&0x80 == 0 {
-			return result, i + 1
-		}
-		shift += 7
+// WithFuncNames returns module with the function names of its name section
+// replaced, keeping the other name subsections. names must be sorted by Index.
+func WithFuncNames(module []byte, names []FuncName) ([]byte, error) {
+	body, err := CustomSectionPayload(module, "name")
+	if err != nil {
+		return nil, err
 	}
-	return 0, 0
+	subs, err := nameSubs(body)
+	if err != nil {
+		return nil, err
+	}
+	funcs := encodeNameSection(&NameSection{Functions: names})
+	var out []byte
+	for _, s := range subs {
+		if s.id == 0x01 {
+			continue
+		}
+		if s.id > 0x01 && funcs != nil {
+			out = append(out, funcs...)
+			funcs = nil
+		}
+		out = append(out, s.raw...)
+	}
+	out = append(out, funcs...)
+	mod, err := StripCustomSection(module, "name")
+	if err != nil {
+		return nil, err
+	}
+	return appendCustomSection(mod, "name", out), nil
 }

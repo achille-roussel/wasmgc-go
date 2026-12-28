@@ -185,19 +185,7 @@ func (m *Module) Encode() ([]byte, error) {
 		buf = appendCustomSection(buf, "name", nameBody)
 	}
 
-	for _, cs := range m.CustomSections {
-		buf = appendCustomSection(buf, cs.Name, cs.Data)
-	}
-
 	return buf, nil
-}
-
-// AppendCustomSection appends a Wasm custom section to an already-encoded module.
-// Custom sections at the end do not shift code offsets.
-func AppendCustomSection(module []byte, name string, body []byte) []byte {
-	out := make([]byte, len(module), len(module)+len(name)+len(body)+16)
-	copy(out, module)
-	return appendCustomSection(out, name, body)
 }
 
 func appendSection(buf []byte, id byte, body []byte) []byte {

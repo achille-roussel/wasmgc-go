@@ -4,131 +4,91 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/achille-roussel/wasmgc-go/internal/wasm"
 )
 
-const sourceSep = "\x1e" // ASCII record separator between func name and file
-
-// sourceMapV3 is a Source Map v3 document for Binaryen --input-source-map.
 type sourceMapV3 struct {
 	Version  int      `json:"version"`
-	File     string   `json:"file,omitempty"`
 	Sources  []string `json:"sources"`
 	Names    []string `json:"names"`
 	Mappings string   `json:"mappings"`
 }
 
-// SourceMap encodes t as a Source Map v3 JSON document.
-// The whole Wasm module is treated as one generated line; column = byte offset.
-// sources[i] is funcName + "\x1e" + file so Binaryen remapping preserves both.
+// SourceMap encodes the PC entries of t as a Source Map v3 document for
+// wasm-opt --input-source-map. Each entry's identity (function, file, flags)
+// is carried as an index in the sources array, and its line as the original
+// line, so Remap can rebuild the table from the optimized output.
 func SourceMap(t *Table) ([]byte, error) {
-	if t == nil {
-		t = &Table{}
+	type key struct {
+		fn    int
+		file  string
+		flags uint32
 	}
-
-	type mark struct {
-		off      uint32
-		funcName string
-		file     string
-		line     int
-	}
-	byOff := map[uint32]mark{}
-	put := func(m mark) {
-		if prev, ok := byOff[m.off]; ok {
-			// Prefer a PC-quality mark (non-empty func) over a bare range entry.
-			if prev.funcName != "" && m.funcName == "" {
-				return
-			}
-		}
-		byOff[m.off] = m
-	}
-	for _, f := range t.Funcs {
-		put(mark{off: f.EntryOff, funcName: f.Name, file: f.File, line: f.Line})
-	}
+	ids := map[key]int{}
+	var sources []string
+	var b strings.Builder
+	var prevCol, prevSrc, prevLine int
+	first := true
 	for _, pc := range t.PCs {
-		name := pc.FuncName
-		file := pc.File
-		line := pc.Line
-		if name == "" {
-			if fr, ok := owningFunc(t.Funcs, pc.Offset); ok {
-				name = fr.Name
-				if file == "" {
-					file = fr.File
-				}
-			}
+		if pc.Offset >= SyntheticBase {
+			continue
 		}
-		put(mark{off: pc.Offset, funcName: name, file: file, line: line})
-	}
-
-	marks := make([]mark, 0, len(byOff))
-	srcSet := map[string]struct{}{}
-	for _, m := range byOff {
-		marks = append(marks, m)
-		srcSet[m.funcName+sourceSep+m.file] = struct{}{}
-	}
-	sort.Slice(marks, func(i, j int) bool { return marks[i].off < marks[j].off })
-
-	sources := make([]string, 0, len(srcSet))
-	for s := range srcSet {
-		sources = append(sources, s)
-	}
-	sort.Strings(sources)
-	srcIdx := make(map[string]int, len(sources))
-	for i, s := range sources {
-		srcIdx[s] = i
-	}
-
-	var mapb strings.Builder
-	var prevCol, prevSrc, prevLine, prevColOrig int
-	for i, m := range marks {
-		if i > 0 {
-			mapb.WriteByte(',')
+		k := key{pc.Func, pc.File, pc.Flags}
+		src, ok := ids[k]
+		if !ok {
+			src = len(sources)
+			ids[k] = src
+			sources = append(sources, strconv.Itoa(pc.Func)+":"+strconv.Itoa(int(pc.Flags))+":"+pc.File)
 		}
-		col := int(m.off)
-		src := srcIdx[m.funcName+sourceSep+m.file]
-		origLine := m.line - 1
-		origCol := 0
-		mapb.WriteString(encodeVLQ(col - prevCol))
-		mapb.WriteString(encodeVLQ(src - prevSrc))
-		mapb.WriteString(encodeVLQ(origLine - prevLine))
-		mapb.WriteString(encodeVLQ(origCol - prevColOrig))
-		prevCol, prevSrc, prevLine, prevColOrig = col, src, origLine, origCol
+		col, line := int(pc.Offset), int(lineU32(pc.Line))
+		if !first {
+			b.WriteByte(',')
+		}
+		first = false
+		encodeVLQ(&b, col-prevCol)
+		encodeVLQ(&b, src-prevSrc)
+		encodeVLQ(&b, line-prevLine)
+		encodeVLQ(&b, 0)
+		prevCol, prevSrc, prevLine = col, src, line
 	}
-
-	doc := sourceMapV3{
-		Version:  3,
-		Sources:  sources,
-		Names:    []string{},
-		Mappings: mapb.String(),
+	if sources == nil {
+		sources = []string{}
 	}
-	if doc.Sources == nil {
-		doc.Sources = []string{}
-	}
-	return json.Marshal(doc)
+	return json.Marshal(sourceMapV3{Version: 3, Sources: sources, Names: []string{}, Mappings: b.String()})
 }
 
-// TableFromSourceMap rebuilds a Table from a (possibly wasm-opt remapped) source map.
-func TableFromSourceMap(jsonBytes []byte) (*Table, error) {
+// Remap rebuilds orig for an optimized module using the source map wasm-opt
+// wrote with --output-source-map.
+func Remap(orig *Table, outMap, module []byte) (*Table, error) {
 	var doc sourceMapV3
-	if err := json.Unmarshal(jsonBytes, &doc); err != nil {
+	if err := json.Unmarshal(outMap, &doc); err != nil {
 		return nil, fmt.Errorf("pclntab: source map json: %w", err)
 	}
-	if doc.Version != 0 && doc.Version != 3 {
-		return nil, fmt.Errorf("pclntab: source map version %d", doc.Version)
+	type ident struct {
+		fn    int
+		file  string
+		flags uint32
+	}
+	idents := make([]ident, len(doc.Sources))
+	for i, s := range doc.Sources {
+		a, rest, ok1 := strings.Cut(s, ":")
+		fl, file, ok2 := strings.Cut(rest, ":")
+		fn, err1 := strconv.Atoi(a)
+		flags, err2 := strconv.Atoi(fl)
+		if !ok1 || !ok2 || err1 != nil || err2 != nil || fn < 0 || fn >= len(orig.Funcs) {
+			return nil, fmt.Errorf("pclntab: bad source %q", s)
+		}
+		idents[i] = ident{fn, file, uint32(flags)}
 	}
 
-	type hit struct {
-		off      uint32
-		funcName string
-		file     string
-		line     int
-	}
-	var hits []hit
-	col, src, line, origCol := 0, 0, 0, 0
-	mappings := doc.Mappings
-	i := 0
-	for i < len(mappings) {
-		switch mappings[i] {
+	var hits []PCEntry
+	col, src, line := 0, 0, 0
+	m := doc.Mappings
+	for i := 0; i < len(m); {
+		switch m[i] {
 		case ',':
 			i++
 			continue
@@ -137,175 +97,146 @@ func TableFromSourceMap(jsonBytes []byte) (*Table, error) {
 			col = 0
 			continue
 		}
-		fields, n, err := decodeVLQSeq(mappings[i:])
-		if err != nil {
-			return nil, err
+		var f [5]int
+		n := 0
+		for i < len(m) && m[i] != ',' && m[i] != ';' {
+			v, k, err := decodeVLQ(m[i:])
+			if err != nil {
+				return nil, err
+			}
+			if n < len(f) {
+				f[n] = v
+			}
+			n++
+			i += k
 		}
-		i += n
-		if len(fields) == 0 {
+		col += f[0]
+		if n < 4 {
 			continue
 		}
-		col += fields[0]
-		if len(fields) < 4 {
-			continue
-		}
-		src += fields[1]
-		line += fields[2]
-		origCol += fields[3]
-		_ = origCol
-		if src < 0 || src >= len(doc.Sources) {
+		src += f[1]
+		line += f[2]
+		if src < 0 || src >= len(idents) {
 			return nil, fmt.Errorf("pclntab: source index %d out of range", src)
 		}
-		funcName, file := splitSource(doc.Sources[src])
-		hits = append(hits, hit{
-			off:      uint32(col),
-			funcName: funcName,
-			file:     file,
-			line:     line + 1,
-		})
+		id := idents[src]
+		hits = append(hits, PCEntry{Offset: uint32(col), Func: id.fn, File: id.file, Line: line, Flags: id.flags})
+	}
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].Offset < hits[j].Offset })
+
+	code, _, err := wasm.CodeFuncRanges(module)
+	if err != nil {
+		return nil, err
 	}
 
-	sort.Slice(hits, func(i, j int) bool {
-		if hits[i].off != hits[j].off {
-			return hits[i].off < hits[j].off
+	t := &Table{
+		Funcs: append([]Func(nil), orig.Funcs...),
+		Refs:  append([]int(nil), orig.Refs...),
+	}
+	entry := make([]uint32, len(t.Funcs))
+	h := 0
+	for _, c := range code {
+		for h < len(hits) && hits[h].Offset < c.InstrStart {
+			h++
 		}
-		if hits[i].funcName != hits[j].funcName {
-			return hits[i].funcName < hits[j].funcName
+		start := h
+		for h < len(hits) && hits[h].Offset < c.InstrEnd {
+			h++
 		}
-		return hits[i].file < hits[j].file
-	})
-
-	// Deduplicate identical offsets, keeping the first after sort.
-	uniq := hits[:0]
-	for _, h := range hits {
-		if len(uniq) > 0 && uniq[len(uniq)-1].off == h.off {
+		if start == h {
 			continue
 		}
-		uniq = append(uniq, h)
-	}
-	hits = uniq
-
-	pcs := make([]PCEntry, len(hits))
-	for i, h := range hits {
-		pcs[i] = PCEntry{
-			Offset:   h.off,
-			FuncName: h.funcName,
-			File:     h.file,
-			Line:     h.line,
+		t.Ranges = append(t.Ranges, Range{c.InstrStart, c.InstrEnd})
+		// The function owning most of this body gets the body's start as entry.
+		counts := map[int]int{}
+		owner := hits[start].Func
+		for _, pc := range hits[start:h] {
+			counts[pc.Func]++
+			if counts[pc.Func] > counts[owner] {
+				owner = pc.Func
+			}
+		}
+		if entry[owner] == 0 || entry[owner]&0x80000000 != 0 {
+			entry[owner] = c.InstrStart
+		}
+		last := len(t.PCs)
+		if head := hits[start]; head.Offset > c.InstrStart {
+			f := t.Funcs[head.Func]
+			t.PCs = append(t.PCs, PCEntry{Offset: c.InstrStart, Func: head.Func, File: f.File, Line: f.Line})
+		}
+		for _, pc := range hits[start:h] {
+			if entry[pc.Func] == 0 {
+				entry[pc.Func] = pc.Offset | 0x80000000
+			}
+			if n := len(t.PCs); n > last {
+				p := &t.PCs[n-1]
+				if p.Offset == pc.Offset {
+					*p = pc
+					continue
+				}
+				if p.Func == pc.Func && p.File == pc.File && p.Line == pc.Line && p.Flags == pc.Flags {
+					continue
+				}
+			}
+			t.PCs = append(t.PCs, pc)
 		}
 	}
 
-	type acc struct {
-		name   string
-		entry  uint32
-		maxOff uint32
-		file   string
-		line   int
-	}
-	byName := map[string]*acc{}
-	for _, h := range hits {
-		a, ok := byName[h.funcName]
-		if !ok {
-			a = &acc{name: h.funcName, entry: h.off, maxOff: h.off, file: h.file, line: h.line}
-			byName[h.funcName] = a
+	synth := uint32(SyntheticBase)
+	for i := range t.Funcs {
+		f := &t.Funcs[i]
+		if e := entry[i] &^ 0x80000000; e != 0 {
+			f.Entry = e
 			continue
 		}
-		if h.off < a.entry {
-			a.entry = h.off
-			a.file = h.file
-			a.line = h.line
-		}
-		if h.off > a.maxOff {
-			a.maxOff = h.off
-		}
+		// Synthetic frames and functions with no remaining code keep a
+		// resolvable entry PC.
+		f.Entry = synth
+		t.Ranges = append(t.Ranges, Range{synth, synth + 1})
+		t.PCs = append(t.PCs, PCEntry{Offset: synth, Func: i, File: f.File, Line: f.Line})
+		synth += 2
 	}
-
-	funcs := make([]FuncRange, 0, len(byName))
-	for _, a := range byName {
-		funcs = append(funcs, FuncRange{
-			Name:     a.name,
-			EntryOff: a.entry,
-			EndOff:   a.maxOff + 1,
-			File:     a.file,
-			Line:     a.line,
-		})
-	}
-	sortFuncs(funcs)
-	for i := range funcs {
-		if i+1 < len(funcs) && funcs[i+1].EntryOff > funcs[i].EntryOff {
-			funcs[i].EndOff = funcs[i+1].EntryOff
-		}
-	}
-
-	return &Table{Funcs: funcs, PCs: pcs}, nil
-}
-
-func splitSource(s string) (funcName, file string) {
-	name, file, ok := strings.Cut(s, sourceSep)
-	if !ok {
-		return s, ""
-	}
-	return name, file
+	return t, nil
 }
 
 const vlqAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-func encodeVLQ(n int) string {
-	// Source Map VLQ: sign bit in the least-significant bit of the first digit.
+func encodeVLQ(b *strings.Builder, n int) {
 	var u uint
 	if n < 0 {
 		u = uint((-n)<<1) | 1
 	} else {
 		u = uint(n) << 1
 	}
-	var b strings.Builder
 	for {
-		digit := u & 31
+		d := u & 31
 		u >>= 5
 		if u != 0 {
-			digit |= 32
+			d |= 32
 		}
-		b.WriteByte(vlqAlphabet[digit])
+		b.WriteByte(vlqAlphabet[d])
 		if u == 0 {
-			break
+			return
 		}
 	}
-	return b.String()
-}
-
-func decodeVLQSeq(s string) ([]int, int, error) {
-	var out []int
-	i := 0
-	for i < len(s) && s[i] != ',' && s[i] != ';' {
-		v, n, err := decodeVLQ(s[i:])
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, v)
-		i += n
-	}
-	return out, i, nil
 }
 
 func decodeVLQ(s string) (int, int, error) {
 	var n uint
 	var shift uint
-	i := 0
-	for i < len(s) {
-		c := s[i]
-		i++
-		d := strings.IndexByte(vlqAlphabet, c)
+	for i := 0; i < len(s); i++ {
+		d := strings.IndexByte(vlqAlphabet, s[i])
 		if d < 0 {
-			return 0, 0, fmt.Errorf("pclntab: invalid VLQ digit %q", c)
+			return 0, 0, fmt.Errorf("pclntab: invalid VLQ digit %q", s[i])
 		}
 		n |= uint(d&31) << shift
 		shift += 5
 		if d&32 == 0 {
-			val := int(n >> 1)
+			v := int(n >> 1)
 			if n&1 != 0 {
-				val = -val
+				v = -v
 			}
-			return val, i, nil
+			return v, i + 1, nil
 		}
 		if shift > 30 {
 			return 0, 0, fmt.Errorf("pclntab: VLQ overflow")

@@ -241,6 +241,7 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 		seq.Stmts = append(preamble, seq.Stmts...)
 	}
 	if fl.hasDefer {
+		fl.deferPos = fl.endPos(fd.Body, fd.Pos())
 		seq, err = fl.applyDeferPass(seq)
 		if err != nil {
 			return nil, err

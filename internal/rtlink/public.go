@@ -26,22 +26,6 @@ var publicStubSyms = []string{
 	"runtime.Callers",
 	"runtime.CallersFrames",
 	"runtime.Stack",
-	"runtime.stackWalk",
-	"runtime.stackPC",
-	"runtime.stackLine",
-	"runtime.stackEntry",
-	"runtime.stackNameBytes",
-	"runtime.stackFileBytes",
-	"runtime.stackName",
-	"runtime.stackFile",
-	"runtime.stackLookupLine",
-	"runtime.stackLookupEntry",
-	"runtime.stackLookupNameBytes",
-	"runtime.stackLookupFileBytes",
-	"runtime.stackLookupName",
-	"runtime.stackLookupFile",
-	"runtime.notePanicStack",
-	"runtime.clearPanicStack",
 	"runtime.NumCPU",
 	"runtime.Breakpoint",
 	"runtime.ReadMemStats",
@@ -89,12 +73,6 @@ func EnsurePublic(mod *ir.Module, rewriteDir string) error {
 	srcText := string(src)
 	filenames := []string{path}
 	srcs := []string{srcText}
-	// stack_host.go declares Error.stack / pclntab host imports used by Caller.
-	stackPath := filepath.Join(rewriteDir, "runtime", "stack_host.go")
-	if stackSrc, err := os.ReadFile(stackPath); err == nil {
-		filenames = append(filenames, stackPath)
-		srcs = append(srcs, string(stackSrc))
-	}
 	if needFin {
 		// Drop no-op fin root stubs; real bodies come from finroots.go.
 		srcText = stripFinRootStubs(srcText)

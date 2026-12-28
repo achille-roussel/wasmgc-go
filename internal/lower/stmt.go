@@ -874,6 +874,7 @@ func (fl *funcLower) assignStmt(s *ast.AssignStmt) ([]ir.Stmt, error) {
 				return nil, berr
 			}
 			rhs = boxed
+			attachPosExpr(rhs, fl.goPos(callAttrPos(call)))
 		}
 		dstGo := fl.typeOf(s.Lhs[i])
 		if dstGo == nil {

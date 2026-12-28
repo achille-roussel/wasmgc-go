@@ -93,10 +93,10 @@ type Element struct {
 
 // Data is a data segment.
 type Data struct {
-	Passive bool
-	MemIdx  uint32
-	Offset  []byte // active
-	Bytes   []byte
+	Passive  bool
+	MemIdx   uint32
+	Offset   []byte // active
+	Bytes    []byte
 }
 
 // Code is a function body.
@@ -138,12 +138,6 @@ type TypeName struct {
 	Name  string
 }
 
-// CustomSection is an optional Wasm custom section written at the end of the module.
-type CustomSection struct {
-	Name string
-	Data []byte
-}
-
 // Module is a Wasm module under construction.
 type Module struct {
 	Types    []RecGroup
@@ -159,9 +153,6 @@ type Module struct {
 	Codes    []Code
 	Datas    []Data
 	Names    *NameSection
-	// CustomSections are appended after the name section so they do not
-	// shift code-section offsets.
-	CustomSections []CustomSection
 
 	// EmitDataCount controls whether a DataCount section is written.
 	// Default true when Datas is non-empty (required when code uses data indexes).

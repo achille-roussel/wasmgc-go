@@ -72,7 +72,7 @@ func main() {
 		t.Fatal("main.main missing")
 	}
 	if !mainFn.Pos.IsValid() || mainFn.Pos.Line <= 0 {
-		t.Fatalf("main.main Func.Pos = %+v, want a valid defer-return position", mainFn.Pos)
+		t.Fatalf("main.main Func.Pos = %+v, want a valid declaration position", mainFn.Pos)
 	}
 
 	addFn := m.LookupFunc("main.add")
@@ -80,7 +80,7 @@ func main() {
 		t.Fatal("main.add missing")
 	}
 	if addFn.Pos.Line != 3 {
-		t.Fatalf("main.add Func.Pos.Line = %d, want 3 (body rbrace)", addFn.Pos.Line)
+		t.Fatalf("main.add Func.Pos.Line = %d, want 3 (declaration)", addFn.Pos.Line)
 	}
 
 	var addCall, methodCall, indexCheck, throwPanic *ir.Instr

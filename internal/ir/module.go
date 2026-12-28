@@ -18,6 +18,9 @@ type Module struct {
 	// desc.Populate passes. The first pass may stub them before RuntimeOps
 	// makes SliceOf/PointerTo reachable; a later pass restores the bodies.
 	DynHelperBodies map[string]*Func
+	// FuncPCRefs maps function-value PC ids (runtime.registerFuncPC) to
+	// Go function names.
+	FuncPCRefs []string
 }
 
 // Global is a module-level mutable or immutable value.

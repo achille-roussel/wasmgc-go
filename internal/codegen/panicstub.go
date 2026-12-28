@@ -98,7 +98,6 @@ func (g *gen) scanPanicCalls() (needIndex, needSliceB, needRange, needNil bool) 
 
 func (g *gen) emitPanicStubBodies() {
 	if g.stubNeedPanicIndex {
-		g.recordFuncEntry("runtime.panicIndex", ir.Pos{})
 		if g.hasEH {
 			g.wm.AddCode(g.bodyThrowNullPanic())
 		} else {
@@ -106,7 +105,6 @@ func (g *gen) emitPanicStubBodies() {
 		}
 	}
 	if g.stubNeedPanicSliceB {
-		g.recordFuncEntry("runtime.panicSliceB", ir.Pos{})
 		if g.hasEH {
 			g.wm.AddCode(g.bodyThrowNullPanic())
 		} else {
@@ -114,7 +112,6 @@ func (g *gen) emitPanicStubBodies() {
 		}
 	}
 	if g.stubNeedPanicRange {
-		g.recordFuncEntry("runtime.panicrangestate", ir.Pos{})
 		if g.hasEH {
 			g.wm.AddCode(g.bodyThrowNullPanic())
 		} else {
@@ -122,7 +119,6 @@ func (g *gen) emitPanicStubBodies() {
 		}
 	}
 	if g.stubNeedPanicNil {
-		g.recordFuncEntry("runtime.panicNil", ir.Pos{})
 		if g.hasEH {
 			g.wm.AddCode(g.bodyThrowNullPanic())
 		} else {

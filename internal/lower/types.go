@@ -309,9 +309,9 @@ func (l *pkgLower) ensureGType() {
 	td := l.mod.LookupType("$go.g")
 	if td == nil {
 		l.mod.InternType(&ir.TypeDef{
-			Name:   "$go.g",
-			Kind:   ir.TypeStruct,
-			Super:  "$go.object",
+			Name:  "$go.g",
+			Kind:  ir.TypeStruct,
+			Super: "$go.object",
 			Fields: gFields(),
 		})
 		return

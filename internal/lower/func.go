@@ -42,6 +42,8 @@ type funcLower struct {
 	// callerGoName.funcN (devirtualization_nil_panics).
 	callerGoName string
 	litSeq       int
+	// deferPos is the closing-brace position reported for deferred calls.
+	deferPos ir.Pos
 
 	params       []*ir.Var
 	results      []ir.Type

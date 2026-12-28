@@ -9,9 +9,12 @@ import (
 //
 // Params: 0=i. Locals: 1=n, 2=j, 3=arr
 func (g *gen) bodyGetArgString() wasm.Code {
+	return g.bodyHostString(g.funcs["runtime.getArg"])
+}
+
+func (g *gen) bodyHostString(getArg uint32) wasm.Code {
 	strIdx := g.types.ByName["$go.string"]
 	bytesIdx := g.types.ByName["$go.bytes"]
-	getArg := g.funcs["runtime.getArg"]
 	enc := wasm.NewEncoder()
 
 	const (

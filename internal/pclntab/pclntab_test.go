@@ -1,187 +1,150 @@
-package pclntab
+package pclntab_test
 
 import (
 	"bytes"
+	"encoding/json"
+	"reflect"
 	"testing"
+
+	"github.com/achille-roussel/wasmgc-go/internal/pclntab"
+	"github.com/achille-roussel/wasmgc-go/internal/wasm"
 )
 
-func sampleTable() *Table {
-	return &Table{
-		Funcs: []FuncRange{
-			{Name: "main.bar", EntryOff: 40, EndOff: 80, File: "bar.go", Line: 10},
-			{Name: "main.foo", EntryOff: 10, EndOff: 40, File: "foo.go", Line: 3},
+func sample() *pclntab.Table {
+	t := &pclntab.Table{
+		Funcs: []pclntab.Func{
+			{Name: "main.main", Entry: 100, File: "/src/main.go", Line: 10, Flags: pclntab.FuncKeep},
+			{Name: "main.helper", Entry: 50, File: "/src/main.go", Line: 3},
 		},
-		PCs: []PCEntry{
-			{Offset: 50, FuncName: "main.bar", File: "bar.go", Line: 12},
-			{Offset: 10, FuncName: "main.foo", File: "foo.go", Line: 3},
-			{Offset: 22, FuncName: "main.foo", File: "foo.go", Line: 5},
-			{Offset: 40, FuncName: "main.bar", File: "bar.go", Line: 10},
+		Refs:   []int{1, 0},
+		Ranges: []pclntab.Range{{Start: 50, End: 80}, {Start: 100, End: 140}},
+		PCs: []pclntab.PCEntry{
+			{Offset: 50, Func: 1, File: "/src/main.go", Line: 3},
+			{Offset: 60, Func: 1, File: "/src/main.go", Line: 4, Flags: pclntab.PCPanic},
+			{Offset: 100, Func: 0, File: "/src/main.go", Line: 10},
+			{Offset: 110, Func: 0, File: "", Line: 700},
+			{Offset: 120, Func: 0, File: "/src/main.go", Line: 2, Flags: pclntab.PCPanicDefer},
 		},
 	}
+	t.AddSynthetic(pclntab.Func{Name: "runtime.goexit", File: "runtime/asm_wasm.s", Line: 1, Flags: pclntab.FuncGoexit})
+	t.AddSynthetic(pclntab.Func{Name: "runtime.main", File: "runtime/proc.go", Line: 1, Flags: pclntab.FuncMain})
+	return t
 }
 
-func TestEncodeDecodeRoundTrip(t *testing.T) {
-	in := sampleTable()
-	enc := Encode(in)
-	if len(enc) < 5 || string(enc[:4]) != "WPCL" || enc[4] != 1 {
-		t.Fatalf("bad header: %x", enc[:min(5, len(enc))])
+func TestRoundTrip(t *testing.T) {
+	in := sample()
+	b := pclntab.Encode(in)
+	if !bytes.Equal(b, pclntab.Encode(sample())) {
+		t.Fatal("encoding is not deterministic")
 	}
-	got, err := Decode(enc)
+	out, err := pclntab.Decode(b)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Funcs) != 2 {
-		t.Fatalf("nfuncs=%d", len(got.Funcs))
+	if !reflect.DeepEqual(in, out) {
+		t.Fatalf("round trip mismatch:\n got %+v\nwant %+v", out, in)
 	}
-	if got.Funcs[0].Name != "main.foo" || got.Funcs[0].EntryOff != 10 {
-		t.Fatalf("funcs not sorted by EntryOff: %+v", got.Funcs)
+	if out.Funcs[2].Entry != pclntab.SyntheticBase || out.Funcs[3].Entry != pclntab.SyntheticBase+2 {
+		t.Fatalf("synthetic entries: %x %x", out.Funcs[2].Entry, out.Funcs[3].Entry)
 	}
-	if got.Funcs[1].Name != "main.bar" || got.Funcs[1].EndOff != 80 {
-		t.Fatalf("second func: %+v", got.Funcs[1])
-	}
-	if len(got.PCs) != 4 {
-		t.Fatalf("npcs=%d", len(got.PCs))
-	}
-	for i := 1; i < len(got.PCs); i++ {
-		if got.PCs[i].Offset < got.PCs[i-1].Offset {
-			t.Fatalf("PCs not sorted: %+v", got.PCs)
+}
+
+func TestDecodeRejectsGarbage(t *testing.T) {
+	b := pclntab.Encode(sample())
+	for _, bad := range [][]byte{nil, []byte("nope!"), b[:len(b)-1], append(append([]byte(nil), b...), 0)} {
+		if _, err := pclntab.Decode(bad); err == nil {
+			t.Fatalf("Decode(%x) succeeded", bad)
 		}
-	}
-	if got.PCs[0].Offset != 10 || got.PCs[0].Line != 3 || got.PCs[0].FuncName != "main.foo" {
-		t.Fatalf("first pc: %+v", got.PCs[0])
-	}
-	if got.PCs[2].Offset != 40 || got.PCs[2].File != "bar.go" {
-		t.Fatalf("bar entry pc: %+v", got.PCs[2])
-	}
-}
-
-func TestEncodeDeterministic(t *testing.T) {
-	a := Encode(sampleTable())
-	shuffled := &Table{
-		Funcs: []FuncRange{
-			{Name: "main.foo", EntryOff: 10, EndOff: 40, File: "foo.go", Line: 3},
-			{Name: "main.bar", EntryOff: 40, EndOff: 80, File: "bar.go", Line: 10},
-		},
-		PCs: []PCEntry{
-			{Offset: 40, FuncName: "main.bar", File: "bar.go", Line: 10},
-			{Offset: 10, FuncName: "main.foo", File: "foo.go", Line: 3},
-			{Offset: 50, FuncName: "main.bar", File: "bar.go", Line: 12},
-			{Offset: 22, FuncName: "main.foo", File: "foo.go", Line: 5},
-		},
-	}
-	b := Encode(shuffled)
-	if !bytes.Equal(a, b) {
-		t.Fatalf("encode not deterministic:\n%x\n%x", a, b)
-	}
-	// Encoding twice is identical.
-	if !bytes.Equal(a, Encode(sampleTable())) {
-		t.Fatal("second encode differed")
-	}
-}
-
-func TestDecodeErrors(t *testing.T) {
-	if _, err := Decode(nil); err == nil {
-		t.Fatal("want truncated error")
-	}
-	if _, err := Decode([]byte("XXXX\x01")); err == nil {
-		t.Fatal("want bad magic")
-	}
-	if _, err := Decode([]byte("WPCL\x02")); err == nil {
-		t.Fatal("want bad version")
-	}
-	good := Encode(sampleTable())
-	if _, err := Decode(append(append([]byte{}, good...), 0x00)); err == nil {
-		t.Fatal("want trailing bytes error")
-	}
-	if _, err := Decode(good[:len(good)-1]); err == nil {
-		t.Fatal("want truncated payload error")
 	}
 }
 
 func TestLookup(t *testing.T) {
-	tab, err := Decode(Encode(sampleTable()))
-	if err != nil {
-		t.Fatal(err)
+	tab := sample()
+	cases := []struct {
+		off  uint32
+		line int
+		ok   bool
+	}{
+		{49, 0, false},
+		{50, 3, true},
+		{79, 4, true},
+		{80, 0, false},
+		{115, 700, true},
+		{139, 2, true},
+		{140, 0, false},
+		{pclntab.SyntheticBase, 1, true},
+		{pclntab.SyntheticBase + 1, 0, false},
 	}
-	pc, ok := Lookup(tab, 10)
-	if !ok || pc.Line != 3 || pc.FuncName != "main.foo" {
-		t.Fatalf("lookup 10: %+v ok=%v", pc, ok)
-	}
-	pc, ok = Lookup(tab, 21)
-	if !ok || pc.Offset != 10 || pc.Line != 3 {
-		t.Fatalf("lookup 21 should snap to 10: %+v ok=%v", pc, ok)
-	}
-	pc, ok = Lookup(tab, 22)
-	if !ok || pc.Line != 5 {
-		t.Fatalf("lookup 22: %+v ok=%v", pc, ok)
-	}
-	pc, ok = Lookup(tab, 79)
-	if !ok || pc.FuncName != "main.bar" || pc.Line != 12 {
-		t.Fatalf("lookup 79: %+v ok=%v", pc, ok)
-	}
-	if _, ok := Lookup(tab, 9); ok {
-		t.Fatal("offset before first PC should miss")
-	}
-	if _, ok := Lookup(nil, 10); ok {
-		t.Fatal("nil table")
-	}
-
-	// Empty FuncName on the PC is filled from the owning FuncRange.
-	bare := &Table{
-		Funcs: []FuncRange{{Name: "main.foo", EntryOff: 10, EndOff: 40, File: "foo.go", Line: 3}},
-		PCs:   []PCEntry{{Offset: 10, File: "foo.go", Line: 3}},
-	}
-	pc, ok = Lookup(bare, 15)
-	if !ok || pc.FuncName != "main.foo" {
-		t.Fatalf("fill FuncName: %+v ok=%v", pc, ok)
-	}
-}
-
-func TestEmptyTable(t *testing.T) {
-	enc := Encode(&Table{})
-	got, err := Decode(enc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Funcs) != 0 || len(got.PCs) != 0 {
-		t.Fatalf("empty: %+v", got)
-	}
-	if Encode(nil) == nil {
-		t.Fatal("Encode(nil) should still emit a header")
-	}
-}
-
-func TestModuleNeedsPCLN(t *testing.T) {
-	if ModuleNeedsPCLN(false) {
-		t.Fatal("no caller => no pclntab")
-	}
-	if !ModuleNeedsPCLN(true) {
-		t.Fatal("caller => pclntab")
-	}
-	want := map[string]bool{
-		"runtime.Caller":        true,
-		"runtime.Callers":       true,
-		"runtime.CallersFrames": true,
-		"runtime.Stack":         true,
-	}
-	if len(StackIntrospectionFuncs) != len(want) {
-		t.Fatalf("StackIntrospectionFuncs=%v", StackIntrospectionFuncs)
-	}
-	for _, n := range StackIntrospectionFuncs {
-		if !want[n] {
-			t.Fatalf("unexpected %q", n)
+	for _, c := range cases {
+		pc, ok := tab.Lookup(c.off)
+		if ok != c.ok || pc.Line != c.line {
+			t.Errorf("Lookup(%d) = %+v, %v; want line %d, %v", c.off, pc, ok, c.line, c.ok)
 		}
 	}
 }
 
-func TestAppendCustomSectionDoesNotShiftPrefix(t *testing.T) {
-	mod := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
-	payload := Encode(sampleTable())
-	out := AppendCustomSection(mod, SectionName, payload)
-	if !bytes.Equal(out[:len(mod)], mod) {
-		t.Fatal("custom section shifted module prefix")
+func TestSourceMapRemap(t *testing.T) {
+	m := wasm.NewModule()
+	ft := m.AddFuncType(nil, nil)
+	imp := m.ImportFunc("go", "f", ft)
+	for i := 0; i < 2; i++ {
+		enc := wasm.NewEncoder()
+		enc.Nop()
+		enc.Call(imp)
+		m.DefineFunc(ft, wasm.CodeFrom(nil, enc))
 	}
-	if len(out) <= len(mod) {
-		t.Fatal("section not appended")
+	bin, err := m.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranges, _, err := wasm.CodeFuncRanges(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tab := &pclntab.Table{}
+	for i, r := range ranges {
+		name := []string{"main.a", "main.b"}[i]
+		tab.Funcs = append(tab.Funcs, pclntab.Func{Name: name, Entry: r.InstrStart, File: "c:/x.go", Line: 1 + 10*i})
+		tab.Ranges = append(tab.Ranges, pclntab.Range{Start: r.InstrStart, End: r.InstrEnd})
+		tab.PCs = append(tab.PCs,
+			pclntab.PCEntry{Offset: r.InstrStart, Func: i, File: "c:/x.go", Line: 1 + 10*i},
+			pclntab.PCEntry{Offset: r.InstrStart + 1, Func: i, File: "", Line: 5 + 10*i, Flags: pclntab.PCPanic})
+	}
+	tab.Refs = []int{1}
+	tab.AddSynthetic(pclntab.Func{Name: "runtime.goexit", File: "r", Line: 1, Flags: pclntab.FuncGoexit})
+
+	sm, err := pclntab.SourceMap(tab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sm2, _ := pclntab.SourceMap(tab)
+	if !bytes.Equal(sm, sm2) {
+		t.Fatal("source map is not deterministic")
+	}
+	var doc struct {
+		Version int      `json:"version"`
+		Sources []string `json:"sources"`
+	}
+	if err := json.Unmarshal(sm, &doc); err != nil || doc.Version != 3 || len(doc.Sources) != 4 {
+		t.Fatalf("bad source map %s", sm)
+	}
+	out, err := pclntab.Remap(tab, sm, bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(tab, out) {
+		t.Fatalf("identity remap:\n got %+v\nwant %+v", out, tab)
+	}
+
+	// Functions without remaining code keep a resolvable entry.
+	out, err = pclntab.Remap(tab, []byte(`{"version":3,"sources":[],"names":[],"mappings":"A"}`), bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, f := range out.Funcs {
+		pc, ok := out.Lookup(f.Entry)
+		if !ok || pc.Func != i || pc.Line != f.Line {
+			t.Fatalf("entry of %s unresolved: %+v", f.Name, pc)
+		}
 	}
 }
