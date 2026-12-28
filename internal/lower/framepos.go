@@ -17,32 +17,15 @@ func (fl *funcLower) goPos(pos token.Pos) ir.Pos {
 	return ir.Pos{File: p.Filename, Off: p.Offset, Line: p.Line, Col: p.Column}
 }
 
-// funcSourceMeta returns the Go-style function name and defer-return
-// file/line (body Rbrace) for a named function. Used for Func.Pos and
-// closure name prefixes (main.main.func1).
-func (fl *funcLower) funcSourceMeta(fd *ast.FuncDecl) (file string, line int, name string) {
-	name = fl.irName
-	if name == "" && fl.obj != nil {
-		name = fl.obj.FullName()
+// goFuncName returns the gc-style name of the function being lowered.
+func (fl *funcLower) goFuncName() string {
+	if fl.callerGoName != "" {
+		return fl.callerGoName
 	}
-	if fl.obj != nil {
-		name = simplifyFuncName(fl.obj)
+	if name := simplifyFuncName(fl.obj); name != "" {
+		return name
 	}
-	if name == "" {
-		name = "?"
-	}
-	if fl.fset == nil || fd == nil {
-		return "", 0, name
-	}
-	posPos := fd.Pos()
-	if fd.Body != nil && fd.Body.Rbrace.IsValid() {
-		posPos = fd.Body.Rbrace
-	}
-	p := fl.goPos(posPos)
-	if p.Line <= 0 {
-		p = fl.goPos(fd.Pos())
-	}
-	return p.File, p.Line, name
+	return "main.main"
 }
 
 // funcPos returns ir.Pos for a named function's defer-return site.
@@ -195,83 +178,84 @@ func exprAttrPos(e ast.Expr) token.Pos {
 }
 
 func instrNeedsPos(in *ir.Instr) bool {
-	if in == nil {
-		return false
-	}
 	switch in.Op {
-	case ir.OpCall, ir.OpCallRef, ir.OpIfaceCall, ir.OpIfaceAssert,
-		ir.OpChanSend, ir.OpChanRecv, ir.OpDeref, ir.OpGo:
+	case ir.OpCall, ir.OpCallRef, ir.OpConv, ir.OpRefAsNonNull:
 		return true
-	case ir.OpConv:
-		return in.Str == "iface.eq"
 	}
-	return false
+	return in.Op.IsHigh()
 }
 
-func (fl *funcLower) attachPosExpr(e ir.Expr, pos ir.Pos) {
-	if e == nil || !pos.IsValid() {
+func (fl *funcLower) attachPosExpr(e ir.Expr, pos ir.Pos) { attachPosExpr(e, pos) }
+
+func (fl *funcLower) attachPosStmts(stmts []ir.Stmt, pos ir.Pos) { attachPosStmts(stmts, pos) }
+
+// attachPosExpr records pos on every call or high-level op in e that has no
+// position yet. Inner expressions are attributed first, so the most specific
+// source position wins.
+func attachPosExpr(e ir.Expr, pos ir.Pos) {
+	if e == nil || pos.Line <= 0 {
 		return
 	}
 	in, ok := e.(*ir.Instr)
-	if !ok {
+	if !ok || in == nil {
 		return
 	}
-	if instrNeedsPos(in) && !in.Pos.IsValid() {
+	if in.Pos.Line <= 0 && instrNeedsPos(in) {
 		in.Pos = pos
 	}
 	for _, a := range in.Args {
-		fl.attachPosExpr(a, pos)
+		attachPosExpr(a, pos)
 	}
 }
 
-func (fl *funcLower) attachPosStmt(s ir.Stmt, pos ir.Pos) {
-	if s == nil || !pos.IsValid() {
-		return
-	}
+func attachPosStmt(s ir.Stmt, pos ir.Pos) {
 	switch s := s.(type) {
 	case *ir.Assign:
-		fl.attachPosExpr(s.Rhs, pos)
+		attachPosExpr(s.Rhs, pos)
 	case *ir.ExprStmt:
-		fl.attachPosExpr(s.X, pos)
+		attachPosExpr(s.X, pos)
 	case *ir.Return:
 		for _, r := range s.Results {
-			fl.attachPosExpr(r, pos)
+			attachPosExpr(r, pos)
 		}
 	case *ir.Br:
-		fl.attachPosExpr(s.Cond, pos)
+		attachPosExpr(s.Cond, pos)
 		for _, a := range s.Args {
-			fl.attachPosExpr(a, pos)
+			attachPosExpr(a, pos)
 		}
 	case *ir.Seq:
-		for _, st := range s.Stmts {
-			fl.attachPosStmt(st, pos)
+		if s != nil {
+			attachPosStmts(s.Stmts, pos)
 		}
 	case *ir.Block:
-		fl.attachPosStmt(s.Body, pos)
+		attachPosStmt(s.Body, pos)
 	case *ir.Loop:
-		fl.attachPosStmt(s.Body, pos)
+		attachPosStmt(s.Body, pos)
 	case *ir.If:
-		fl.attachPosExpr(s.Cond, pos)
-		fl.attachPosStmt(s.Then, pos)
-		fl.attachPosStmt(s.Else, pos)
+		attachPosExpr(s.Cond, pos)
+		attachPosStmt(s.Then, pos)
+		attachPosStmt(s.Else, pos)
 	case *ir.Switch:
-		fl.attachPosExpr(s.Tag, pos)
+		attachPosExpr(s.Tag, pos)
 		for _, c := range s.Cases {
-			fl.attachPosStmt(c.Body, pos)
+			attachPosStmt(c.Body, pos)
 		}
-		fl.attachPosStmt(s.Default, pos)
+		attachPosStmt(s.Default, pos)
 	case *ir.Try:
-		fl.attachPosStmt(s.Body, pos)
-		fl.attachPosStmt(s.Handler, pos)
+		attachPosStmt(s.Body, pos)
+		attachPosStmt(s.Handler, pos)
 	case *ir.Dispatch:
 		for _, arm := range s.Arms {
-			fl.attachPosStmt(arm, pos)
+			attachPosStmt(arm, pos)
 		}
 	}
 }
 
-func (fl *funcLower) attachPosStmts(stmts []ir.Stmt, pos ir.Pos) {
+func attachPosStmts(stmts []ir.Stmt, pos ir.Pos) {
+	if pos.Line <= 0 {
+		return
+	}
 	for _, s := range stmts {
-		fl.attachPosStmt(s, pos)
+		attachPosStmt(s, pos)
 	}
 }

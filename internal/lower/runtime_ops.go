@@ -507,6 +507,13 @@ func (rt *runtimeLower) rewriteExpr(e ir.Expr, n *int) (ir.Expr, []ir.Stmt, erro
 }
 
 func (rt *runtimeLower) expandHighAssign(s *ir.Assign, in *ir.Instr, n *int) ([]ir.Stmt, error) {
+	pos := in.Pos
+	stmts, err := rt.expandHighAssignOp(s, in, n)
+	attachPosStmts(stmts, pos)
+	return stmts, err
+}
+
+func (rt *runtimeLower) expandHighAssignOp(s *ir.Assign, in *ir.Instr, n *int) ([]ir.Stmt, error) {
 	switch in.Op {
 	case ir.OpMakeSlice:
 		return rt.expandMakeSlice(s, in, n)
@@ -565,6 +572,13 @@ func (rt *runtimeLower) expandHighAssign(s *ir.Assign, in *ir.Instr, n *int) ([]
 }
 
 func (rt *runtimeLower) expandHighExpr(in *ir.Instr, n *int) ([]ir.Stmt, error) {
+	pos := in.Pos
+	stmts, err := rt.expandHighExprOp(in, n)
+	attachPosStmts(stmts, pos)
+	return stmts, err
+}
+
+func (rt *runtimeLower) expandHighExprOp(in *ir.Instr, n *int) ([]ir.Stmt, error) {
 	switch in.Op {
 	case ir.OpStore:
 		return rt.expandStore(in, n)

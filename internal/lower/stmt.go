@@ -1971,6 +1971,7 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 			}
 		}
 		panicThen := func(call ir.Stmt) []ir.Stmt {
+			attachPosStmt(call, fl.goPos(lhs.Lbrack))
 			return []ir.Stmt{call, &ir.Unreachable{}}
 		}
 		if isSlice(xt) {
@@ -1978,21 +1979,9 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 			if err != nil {
 				return nil, err
 			}
-			// Recoverable OOB attributed to '[' (issue29504).
-			sv := fl.newVar("sl", st)
-			stmts = append(stmts, fl.assignVar(sv, base))
-			base = fl.useVar(sv)
-			lenV := fl.newVar("slen", ir.TypeI32)
-			stmts = append(stmts,
-				fl.assignVar(lenV, &ir.Instr{Op: ir.OpLen, Args: []ir.Expr{base}}),
-				&ir.If{
-					Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, fl.useVar(lenV)}},
-					Then: &ir.Seq{Stmts: panicThen(&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicIndex", Args: []ir.Expr{
-						&ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}, fl.useVar(lenV),
-					}}})},
-				},
-				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}}},
-			)
+			// OOB panics report the '[' token's //line (issue29504).
+			set := &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}, Pos: fl.goPos(lhs.Lbrack)}
+			stmts = append(stmts, &ir.ExprStmt{X: set})
 			return stmts, nil
 		}
 		if isArray(xt) || isPtrToArray(xt) {

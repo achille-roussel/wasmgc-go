@@ -435,13 +435,7 @@ func freeVars(body *ast.BlockStmt, info *types.Info, outer map[types.Object]*ir.
 
 func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Signature, closName string, caps []captureInfo) error {
 	fl.litSeq++
-	parent := fl.callerGoName
-	if parent == "" {
-		parent = simplifyFuncName(fl.obj)
-	}
-	if parent == "" {
-		parent = "main.main"
-	}
+	parent := fl.goFuncName()
 	goName := parent + ".func" + strconv.Itoa(fl.litSeq)
 	child := &funcLower{
 		pkg:          fl.pkg,
@@ -650,6 +644,7 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		Body:    seq,
 		Locals:  append(child.namedResults, child.extraLocals...),
 		Pos:     child.litFuncPos(lit),
+		GoName:  goName,
 	}
 	if child.allowVar != nil {
 		fn.Locals = append(fn.Locals, child.allowVar)
@@ -743,10 +738,7 @@ func goRuntimeFuncName(fn *types.Func) string {
 	if fn.Pkg() == nil {
 		return fn.Name()
 	}
-	if fn.Type().(*types.Signature).Recv() != nil {
-		return methodIRName(fn)
-	}
-	return fn.Pkg().Name() + "." + fn.Name()
+	return simplifyFuncName(fn)
 }
 
 // topLevelFuncValue builds an empty-capture closure for a known function.

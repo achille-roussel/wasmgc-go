@@ -264,6 +264,7 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 		Body:    seq,
 		Locals:  locals,
 		Pos:     fl.funcPos(fd),
+		GoName:  fl.goFuncName(),
 	}, nil
 }
 
@@ -276,15 +277,16 @@ func (l *pkgLower) newFuncLowerInst(fd *ast.FuncDecl, inst *mono.Instance) (*fun
 	}
 
 	fl := &funcLower{
-		pkg:    l,
-		fset:   l.fset,
-		info:   l.info,
-		mod:    l.mod,
-		obj:    origin,
-		sig:    sig,
-		irName: inst.IRName,
-		vars:   map[types.Object]*ir.Var{},
-		labels: map[string]*labelTargets{},
+		pkg:          l,
+		fset:         l.fset,
+		info:         l.info,
+		mod:          l.mod,
+		obj:          origin,
+		sig:          sig,
+		irName:       inst.IRName,
+		callerGoName: simplifyFuncName(origin),
+		vars:         map[types.Object]*ir.Var{},
+		labels:       map[string]*labelTargets{},
 	}
 
 	if recv := originSig.Recv(); recv != nil {

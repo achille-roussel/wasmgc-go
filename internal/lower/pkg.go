@@ -322,7 +322,7 @@ func (l *pkgLower) lower() error {
 		if l.initLower != nil {
 			locals = l.initLower.extraLocals
 		}
-		initFn := &ir.Func{Name: name, Locals: locals, Body: body}
+		initFn := &ir.Func{Name: name, Locals: locals, Body: body, GoName: goPkgPath(l.pkg) + ".init"}
 		if l.fset != nil && len(l.files) > 0 {
 			p := l.fset.Position(l.files[0].Pos())
 			initFn.Pos = ir.Pos{File: p.Filename, Off: p.Offset, Line: p.Line, Col: p.Column}
@@ -371,13 +371,14 @@ func (l *pkgLower) lower() error {
 
 func (l *pkgLower) newInitLower() *funcLower {
 	return &funcLower{
-		pkg:    l,
-		fset:   l.fset,
-		info:   l.info,
-		mod:    l.mod,
-		irName: pkgIRPrefix(l.pkg) + ".init",
-		vars:   map[types.Object]*ir.Var{},
-		labels: map[string]*labelTargets{},
+		pkg:          l,
+		fset:         l.fset,
+		info:         l.info,
+		mod:          l.mod,
+		irName:       pkgIRPrefix(l.pkg) + ".init",
+		callerGoName: goPkgPath(l.pkg) + ".init",
+		vars:         map[types.Object]*ir.Var{},
+		labels:       map[string]*labelTargets{},
 	}
 }
 
@@ -804,6 +805,7 @@ func (l *pkgLower) lowerFunc(fd *ast.FuncDecl, irName string) (*ir.Func, error) 
 		Body:    seq,
 		Locals:  locals,
 		Pos:     fl.funcPos(fd),
+		GoName:  fl.goFuncName(),
 	}, nil
 }
 
@@ -942,6 +944,7 @@ func (l *pkgLower) lowerBodyless(fd *ast.FuncDecl, irName string) (*ir.Func, err
 		Results: fl.results,
 		Body:    body,
 		Pos:     fl.funcPos(fd),
+		GoName:  fl.goFuncName(),
 	}, nil
 }
 
@@ -1497,17 +1500,21 @@ func packageUsesValuePointer(info *types.Info, files []*ast.File) bool {
 	return false
 }
 
+func goPkgPath(pkg *types.Package) string {
+	if pkg == nil || pkg.Name() == "main" {
+		return "main"
+	}
+	if p := pkg.Path(); p != "" {
+		return p
+	}
+	return pkg.Name()
+}
+
 func simplifyFuncName(obj *types.Func) string {
 	if obj == nil {
 		return ""
 	}
-	pkg := "main"
-	if obj.Pkg() != nil {
-		pkg = obj.Pkg().Name()
-		if obj.Pkg().Path() == "main" {
-			pkg = "main"
-		}
-	}
+	pkg := goPkgPath(obj.Pkg())
 	sig := obj.Type().(*types.Signature)
 	if recv := sig.Recv(); recv != nil {
 		rt := recv.Type()

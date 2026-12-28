@@ -432,17 +432,19 @@ func (fl *funcLower) callIterator(x ast.Expr, iterSig *types.Signature, yieldClo
 
 func (fl *funcLower) emitRangeYieldBody(name string, s *ast.RangeStmt, yieldSig *types.Signature, closName string, caps []captureInfo, rf *rangeFrame) error {
 	child := &funcLower{
-		pkg:         fl.pkg,
-		fset:        fl.fset,
-		info:        fl.info,
-		mod:         fl.mod,
-		sig:         yieldSig,
-		irName:      name,
-		vars:        map[types.Object]*ir.Var{},
-		labels:      map[string]*labelTargets{},
-		cells:       map[types.Object]*ir.Var{},
-		rangeYield:  true,
-		rangeFrames: append([]*rangeFrame(nil), fl.rangeFrames...),
+		pkg:          fl.pkg,
+		fset:         fl.fset,
+		info:         fl.info,
+		mod:          fl.mod,
+		sig:          yieldSig,
+		irName:       name,
+		callerGoName: fl.goFuncName(),
+		litSeq:       fl.litSeq,
+		vars:         map[types.Object]*ir.Var{},
+		labels:       map[string]*labelTargets{},
+		cells:        map[types.Object]*ir.Var{},
+		rangeYield:   true,
+		rangeFrames:  append([]*rangeFrame(nil), fl.rangeFrames...),
 	}
 
 	closParam := &ir.Var{Name: "clos", Typ: &ir.Ref{Named: closBaseName}}
@@ -686,7 +688,9 @@ func (fl *funcLower) emitRangeYieldBody(name string, s *ast.RangeStmt, yieldSig 
 		Body:    bodySeq,
 		Locals:  append(child.namedResults, child.extraLocals...),
 		Pos:     child.goPos(s.Pos()),
+		GoName:  child.callerGoName,
 	}
+	fl.litSeq = child.litSeq
 	if child.allowVar != nil {
 		fn.Locals = append(fn.Locals, child.allowVar)
 	}

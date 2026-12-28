@@ -20,6 +20,12 @@ func (fl *funcLower) expr(e ast.Expr, want ir.Type) (ir.Expr, []ir.Stmt, error) 
 	if err != nil {
 		return ex, stmts, err
 	}
+	if _, isName := ex.(*ir.Name); isName && len(stmts) == 0 {
+		return ex, stmts, nil
+	}
+	if _, isConst := ex.(*ir.Const); isConst && len(stmts) == 0 {
+		return ex, stmts, nil
+	}
 	p := fl.goPos(exprAttrPos(e))
 	fl.attachPosExpr(ex, p)
 	fl.attachPosStmts(stmts, p)
