@@ -133,7 +133,9 @@ func registerFinSlotEdge(kid any, slot int)    {}
 func SetFinalizer(obj any, finalizer any) {}
 
 // registerFuncPC records a synthetic PC→name mapping for reflect.Value.Pointer
-// on named function values (issue58300). Does not touch callerStack.
+// on named function values (issue58300). Synthetic PCs live in a low range
+// that does not overlap Wasm module byte-offset PCs from Error.stack
+// (code section offsets are well above typical funcFrames counts).
 func registerFuncPC(name string) uintptr {
 	// nextPC may still be 0 if runtime.init.0 was DCE'd (reflect-heavy
 	// modules sometimes schedule reflect.init without runtime.init).
@@ -142,13 +144,7 @@ func registerFuncPC(name string) uintptr {
 	}
 	pc := nextPC
 	nextPC++
-	fr := callerFrame{pc: pc, file: "?", line: 1, name: name}
-	// Function PCs stay registered for the life of the program.
-	// reflect.Value.Pointer / FuncForPC may resolve them long after
-	// the registering call returns. Call frames use a ring instead:
-	// a unique PC per call would grow without bound (go/types calls
-	// runtime.Caller, so every types function is traced) and append
-	// past the Wasm array cap.
+	fr := funcFrame{pc: pc, file: "?", line: 1, name: name}
 	funcFrames = append(funcFrames, fr)
 	return pc
 }
@@ -157,8 +153,21 @@ func FuncForPC(pc uintptr) *Func {
 	if pc == 0 {
 		return nil
 	}
-	if fr, ok := lookupFrame(pc); ok {
+	if fr, ok := lookupFuncFrame(pc); ok {
 		return &Func{name: fr.name, entry: fr.pc, file: fr.file, line: fr.line}
+	}
+	// Stack / pclntab PC (module byte offset).
+	if pc32 := uint32(pc); pc32 != 0 {
+		name := stackLookupName(pc32)
+		file := stackLookupFile(pc32)
+		line := int(stackLookupLine(pc32))
+		entry := uintptr(stackLookupEntry(pc32))
+		if name != "" || file != "" || line > 0 {
+			if entry == 0 {
+				entry = pc
+			}
+			return &Func{name: name, entry: entry, file: file, line: line}
+		}
 	}
 	// Never return nil for a non-zero PC: GOROOT tests call .Name() without
 	// a nil check (bug347/348). Unknown PCs get an empty placeholder.
@@ -190,161 +199,77 @@ func (f *Func) FileLine(pc uintptr) (string, int) {
 	if f == nil {
 		return "", 0
 	}
-	if fr, ok := lookupFrame(pc); ok {
+	if fr, ok := lookupFuncFrame(pc); ok {
 		return fr.file, fr.line
+	}
+	if pc32 := uint32(pc); pc32 != 0 {
+		file := stackLookupFile(pc32)
+		line := int(stackLookupLine(pc32))
+		if file != "" || line > 0 {
+			return file, line
+		}
 	}
 	return f.file, f.line
 }
 
-// callerFrame is one synthetic PC entry for Caller / FuncForPC.
-type callerFrame struct {
+// funcFrame is a synthetic PC entry for reflect.Value.Pointer / FuncForPC.
+type funcFrame struct {
 	pc   uintptr
 	file string
 	line int
 	name string
 }
 
-// callRingSize bounds PC→frame storage for traced calls. CallersFrames
-// resolves a PC shortly after Callers captured it; older call PCs fall
-// back to the live stack or a placeholder. 1<<18 stays far below the
-// append cap (1<<26) even when go/types traces every call.
-const callRingSize = 1 << 18
-
 var (
-	callerStack []callerFrame
-	funcFrames  []callerFrame
-	callRing    []callerFrame
-	nextPC      uintptr = 1
+	funcFrames []funcFrame
+	nextPC     uintptr = 1
 )
 
-func lookupFrame(pc uintptr) (callerFrame, bool) {
+func lookupFuncFrame(pc uintptr) (funcFrame, bool) {
 	if pc == 0 {
-		return callerFrame{}, false
+		return funcFrame{}, false
 	}
 	for i := 0; i < len(funcFrames); i++ {
 		if funcFrames[i].pc == pc {
 			return funcFrames[i], true
 		}
 	}
-	if n := len(callRing); n > 0 {
-		fr := callRing[int(pc%uintptr(n))]
-		if fr.pc == pc {
-			return fr, true
-		}
-	}
-	for i := len(callerStack) - 1; i >= 0; i-- {
-		if callerStack[i].pc == pc {
-			return callerStack[i], true
-		}
-	}
-	return callerFrame{}, false
-}
-
-// pushFrame records a Go frame. Emitted by lower when the package uses Caller.
-func pushFrame(file string, line int, name string) {
-	if nextPC == 0 {
-		nextPC = 1
-	}
-	pc := nextPC
-	nextPC++
-	fr := callerFrame{pc: pc, file: file, line: line, name: name}
-	if len(callRing) == 0 {
-		callRing = make([]callerFrame, callRingSize)
-	}
-	callRing[int(pc%uintptr(len(callRing)))] = fr
-	callerStack = append(callerStack, fr)
-}
-
-// popFrame drops the top frame.
-func popFrame() {
-	if n := len(callerStack); n > 0 {
-		callerStack = callerStack[:n-1]
-	}
-}
-
-// setFramePos updates the top frame's file:line (call / panic / //line site).
-func setFramePos(file string, line int) {
-	if n := len(callerStack); n > 0 {
-		callerStack[n-1].file = file
-		callerStack[n-1].line = line
-		pc := callerStack[n-1].pc
-		if nring := len(callRing); pc > 0 && nring > 0 {
-			slot := int(pc % uintptr(nring))
-			if callRing[slot].pc == pc {
-				callRing[slot].file = file
-				callRing[slot].line = line
-			}
-		}
-	}
-}
-
-// setFrameLine updates only the top frame's line when the file is unchanged
-// (same compilation unit as pushFrame). Smaller call sites than setFramePos.
-func setFrameLine(line int) {
-	if n := len(callerStack); n > 0 {
-		callerStack[n-1].line = line
-		pc := callerStack[n-1].pc
-		if nring := len(callRing); pc > 0 && nring > 0 {
-			slot := int(pc % uintptr(nring))
-			if callRing[slot].pc == pc {
-				callRing[slot].line = line
-			}
-		}
-	}
+	return funcFrame{}, false
 }
 
 func Caller(skip int) (pc uintptr, file string, line int, ok bool) {
-	// skip 0 = Caller itself: we do not pushFrame for this stub, so the
-	// top of callerStack is already the function that called Caller.
-	// Match gc by treating skip as frames above the Caller call site.
-	i := len(callerStack) - 1 - skip
-	if i < 0 || i >= len(callerStack) {
+	// skip 0 = caller's frame (not Caller itself). stackWalk skips `skip+1`
+	// Wasm frames so the host import / Caller frame is excluded.
+	n := stackWalk(int32(skip + 1))
+	if n <= 0 {
 		return 0, "", 0, false
 	}
-	fr := callerStack[i]
-	file = fr.file
+	pc = uintptr(stackPC(0))
+	file = stackFile(0)
 	// go/token encodes //line :N (no file) as Filename ""; gc's Caller
 	// reports that as "??" (issue22662).
 	if file == "" {
 		file = "??"
 	}
-	return fr.pc, file, fr.line, true
+	return pc, file, int(stackLine(0)), true
 }
 
 func Callers(skip int, pc []uintptr) int {
 	if len(pc) == 0 {
 		return 0
 	}
-	// Push a synthetic runtime.Callers frame so skip=0 includes it
-	// (inline_callers / gc Callers contract). Pop before return —
-	// avoid defer here so EH/defer machinery is not pulled into every
-	// Callers-using binary.
-	pushFrame("?", 1, "runtime.Callers")
-
-	// Prefer the live callerStack when instrumentation pushed frames.
-	if len(callerStack) > 0 {
-		n := 0
-		// Return-PC convention: callers store pc+1 so FuncForPC(pc-1)
-		// resolves the call site (gc ABI; see inline_callers.go).
-		for i := len(callerStack) - 1 - skip; i >= 0 && n < len(pc); i-- {
-			pc[n] = callerStack[i].pc + 1
-			n++
-		}
-		popFrame()
-		if n > 0 {
-			return n
-		}
+	// skip 0 includes runtime.Callers itself (inline_callers / gc contract).
+	n := int(stackWalk(int32(skip)))
+	if n > len(pc) {
+		n = len(pc)
+	}
+	if n <= 0 {
 		return 0
 	}
-	popFrame()
-	// Synthetic PCs so CallersFrames can invent placeholder frames
-	// (issue21879 checks Function names, not file:line).
-	n := len(pc)
-	if n > 4 {
-		n = 4
-	}
+	// Return-PC convention: callers store pc+1 so FuncForPC(pc-1)
+	// resolves the call site (gc ABI; see inline_callers.go).
 	for i := 0; i < n; i++ {
-		pc[i] = uintptr(skip + i + 1)
+		pc[i] = uintptr(stackPC(int32(i))) + 1
 	}
 	return n
 }
@@ -363,30 +288,32 @@ func (f *Frames) Next() (frame Frame, more bool) {
 	// Callers returns return-PCs (pc+1); map back like FuncForPC(pc-1).
 	if pc > 1 {
 		if fr := FuncForPC(pc - 1); fr != nil && fr.name != "" {
+			file := fr.file
+			if file == "" {
+				file = "??"
+			}
 			return Frame{
 				PC:       fr.entry,
 				Func:     fr,
 				Function: fr.name,
-				File:     fr.file,
+				File:     file,
 				Line:     fr.line,
 				Entry:    fr.entry,
 			}, f.i < len(f.pcs)
 		}
 	}
-	if fr, ok := lookupFrame(pc); ok {
-		if fr.pc != 0 {
-			return Frame{
-				PC:       fr.pc,
-				Func:     FuncForPC(fr.pc),
-				Function: fr.name,
-				File:     fr.file,
-				Line:     fr.line,
-				Entry:    fr.pc,
-			}, f.i < len(f.pcs)
-		}
+	if fr, ok := lookupFuncFrame(pc); ok {
+		return Frame{
+			PC:       fr.pc,
+			Func:     FuncForPC(fr.pc),
+			Function: fr.name,
+			File:     fr.file,
+			Line:     fr.line,
+			Entry:    fr.pc,
+		}, f.i < len(f.pcs)
 	}
 	// Placeholder: enough for CallersFrames Function-name checks
-	// (issue21879). Real PC→func mapping remains a follow-up.
+	// (issue21879) when pclntab is absent.
 	frame = Frame{
 		PC:       pc,
 		Function: "main.main",
@@ -412,24 +339,29 @@ func CallersFrames(callers []uintptr) *Frames {
 }
 
 // stackSeq counts Stack calls so consecutive traces differ by one line
-// (issue7690 checks back-to-back Stack line numbers).
+// (issue7690 checks back-to-back Stack line numbers) when no live stack
+// is available (pclntab/host absent in tiny stubs).
 var stackSeq int
 
-// Stack writes a traceback into buf. When Caller instrumentation pushed
-// frames, dump the live callerStack (issue33724). Otherwise keep the
-// placeholder rich enough for language tests that only check substrings
-// (issue7690 / issue79762 / issue27201 / issue22083).
+// Stack writes a traceback into buf from the live Wasm stack (issue33724).
+// When capture fails, keep a placeholder rich enough for language tests
+// that only check substrings (issue7690 / issue79762 / issue27201 / issue22083).
 func Stack(buf []byte, all bool) int {
 	stackSeq++
 	msg := "goroutine 1 [running]:\n"
-	if len(callerStack) > 0 {
-		for i := len(callerStack) - 1; i >= 0; i-- {
-			fr := callerStack[i]
-			file := fr.file
+	nfr := int(stackWalk(0))
+	if nfr > 0 {
+		for i := 0; i < nfr; i++ {
+			name := stackName(int32(i))
+			file := stackFile(int32(i))
 			if file == "" {
 				file = "??"
 			}
-			msg += fr.name + "()\n\t" + file + ":" + stackItoa(fr.line) + " +0x10\n"
+			line := int(stackLine(int32(i)))
+			if name == "" {
+				name = "?"
+			}
+			msg += name + "()\n\t" + file + ":" + stackItoa(line) + " +0x10\n"
 		}
 	} else {
 		// issue7690: first Stack at source line 29, second at 30.
