@@ -115,6 +115,20 @@ func AnalyzeInstantiatedTypes(m *Module) *InstantiatedSet {
 	scanAll := len(liveFn) == 0
 	testPkgs := packagesWithGoTests(m)
 
+	// TypeFor holder globals are a property of the IR, not of Instantiated.
+	// Compute once over the full module (same as the old per-round
+	// typeForGlobalHolders(m)) and share across rounds / escape collection.
+	// The pre-index also covers every function so later seedFn growth still
+	// finds TypeFor sites; per-round escapeFn filters which funcs are scanned.
+	glHolders := typeForGlobalHolders(m)
+	typeForIdx := buildTypeForFuncIndex(m, nil, true)
+
+	// collectInstantiatedFromFunc only writes Instantiated (does not read it),
+	// so each function body needs at most one scan per AnalyzeInstantiatedTypes
+	// call. Functions previously skipped by skipFoldableSeedFunc are retried
+	// when Instantiated grows and the skip condition lifts.
+	scannedFn := map[string]bool{}
+
 	var seedFn map[string]bool
 	var seedGl map[string]bool
 	for round := 0; round < 16; round++ {
@@ -148,6 +162,9 @@ func AnalyzeInstantiatedTypes(m *Module) *InstantiatedSet {
 			if f == nil || f.Body == nil {
 				continue
 			}
+			if scannedFn[f.Name] {
+				continue
+			}
 			if !scanAll && !seedFn[f.Name] {
 				continue
 			}
@@ -166,9 +183,9 @@ func AnalyzeInstantiatedTypes(m *Module) *InstantiatedSet {
 			}
 			byteIR := funcInPackages(f.Name, testPkgs) || isGoTestFuncName(f.Name)
 			collectInstantiatedFromFunc(f, s.Instantiated, byteIR)
+			scannedFn[f.Name] = true
 		}
 		seedLiveGlobalTypes(m, seedGl, scanAll, s.Instantiated, testPkgs)
-		glHolders := typeForGlobalHolders(m)
 		seedTypeForEscapesFromGlobals(m, seedGl, scanAll, s.Instantiated, glHolders)
 		escapeFn := map[string]bool{}
 		considerEscape := func(name string) {
@@ -194,7 +211,9 @@ func AnalyzeInstantiatedTypes(m *Module) *InstantiatedSet {
 				considerEscape(name)
 			}
 		}
-		markEscapedTypeForKeys(s.Instantiated, TypeForEscapedKeys(m, escapeFn, false))
+		escaped := map[string]bool{}
+		typeForEscapedKeysWith(m, escapeFn, false, glHolders, typeForIdx, escaped)
+		markEscapedTypeForKeys(s.Instantiated, escaped)
 		closeInstantiated(m, s.Instantiated, testPkgs)
 		if round > 0 && len(s.Instantiated) == before {
 			break

@@ -90,11 +90,13 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 		app     bool
 	}
 	var infos []fnInfo
+	infoIdx := map[string]int{} // func name → index in infos
 	for _, f := range m.Funcs {
 		if f == nil || f.Body == nil || !live(f.Name) {
 			continue
 		}
 		params := paramNameIndex(f)
+		infoIdx[f.Name] = len(infos)
 		infos = append(infos, fnInfo{
 			f:       f,
 			holders: ifaceLocalHolders(f, globalIface),
@@ -104,148 +106,220 @@ func analyzeIfaceCanReachAny(m *Module, liveFn map[string]bool, scanAll bool) ma
 		})
 	}
 
-	for round := 0; round < 16; round++ {
-		changed := false
-		markParam := func(fn string, i int) {
-			bits := paramAny[fn]
-			if i < 0 || i >= len(bits) || bits[i] {
+	// Reverse call graph: callers[callee] → info indices that OpCall callee.
+	// Used to dirty-enqueue callers when paramAny[callee] gains a bit.
+	callers := map[string][]int{}
+	callerSeen := map[string]map[int]bool{}
+	// assertDst[iface] → info indices with OpIfaceAssert to iface (non-any).
+	// Dirty-enqueued when can[iface] flips true.
+	assertDst := map[string][]int{}
+	assertSeen := map[string]map[int]bool{}
+	for i, info := range infos {
+		walkRegionVals(info.f.Body, func(e Expr) {
+			in, ok := e.(*Instr)
+			if !ok {
 				return
 			}
-			bits[i] = true
-			changed = true
+			switch in.Op {
+			case OpCall:
+				if in.Func == "" {
+					return
+				}
+				seen := callerSeen[in.Func]
+				if seen == nil {
+					seen = map[int]bool{}
+					callerSeen[in.Func] = seen
+				}
+				if seen[i] {
+					return
+				}
+				seen[i] = true
+				callers[in.Func] = append(callers[in.Func], i)
+			case OpIfaceAssert:
+				dst := strings.TrimPrefix(in.Global, "$go.type.")
+				if dst == "" {
+					dst = in.Str
+				}
+				if dst == "" || ifaceIsAny(dst) {
+					return
+				}
+				seen := assertSeen[dst]
+				if seen == nil {
+					seen = map[int]bool{}
+					assertSeen[dst] = seen
+				}
+				if seen[i] {
+					return
+				}
+				seen[i] = true
+				assertDst[dst] = append(assertDst[dst], i)
+			}
+		})
+	}
+
+	// Dirty-function worklist: seed with every info, then only re-process
+	// infos whose cross-function inputs (paramAny / resultAny / can) changed.
+	// Sets only grow, so the queue drains at the unique least fixed point —
+	// the same result the old "16 full rounds" loop converged to in practice.
+	dirty := make([]bool, len(infos))
+	var q []int
+	enqueue := func(i int) {
+		if i < 0 || i >= len(infos) || dirty[i] {
+			return
 		}
-		markResult := func(fn string) {
-			if fn == "" || resultAny[fn] {
+		dirty[i] = true
+		q = append(q, i)
+	}
+	for i := range infos {
+		enqueue(i)
+	}
+
+	markParam := func(fn string, pi int) {
+		bits := paramAny[fn]
+		if pi < 0 || pi >= len(bits) || bits[pi] {
+			return
+		}
+		bits[pi] = true
+		for _, ci := range callers[fn] {
+			enqueue(ci)
+		}
+	}
+	markResult := func(fn string) {
+		if fn == "" || resultAny[fn] {
+			return
+		}
+		resultAny[fn] = true
+		if i, ok := infoIdx[fn]; ok {
+			enqueue(i)
+		}
+	}
+	markCan := func(iface string) {
+		if iface == "" || ifaceIsAny(iface) || can[iface] {
+			return
+		}
+		can[iface] = true
+		for _, ai := range assertDst[iface] {
+			enqueue(ai)
+		}
+	}
+
+	for len(q) > 0 {
+		i := q[0]
+		q = q[1:]
+		dirty[i] = false
+
+		info := infos[i]
+		f := info.f
+		consumed := namesConsumedAsAny(f, paramAny, resultAny)
+
+		// allowFailSafe: unresolved iface→any (not error→panic) in app code.
+		consumeAny := func(e Expr, allowFailSafe bool) {
+			keys := ifaceKeysHeld(e, info.holders, globalIface)
+			if len(keys) == 0 {
+				if allowFailSafe && info.app && exprMayHoldIface(e) {
+					failSafe = true
+				}
 				return
 			}
-			resultAny[fn] = true
-			changed = true
+			for iface := range keys {
+				markCan(iface)
+			}
 		}
-		markCan := func(iface string) {
-			if iface == "" || ifaceIsAny(iface) || can[iface] {
+		markParamsOf := func(e Expr) {
+			for _, pi := range paramIndexesHeldCached(e, info.params, info.copies) {
+				markParam(f.Name, pi)
+			}
+		}
+
+		walkRegionStmts(f.Body, func(s Stmt) {
+			if ret, ok := s.(*Return); ok && resultAny[f.Name] {
+				for _, e := range ret.Results {
+					consumeAny(e, true)
+					markParamsOf(e)
+				}
+			}
+			as, ok := s.(*Assign)
+			if !ok || as.Rhs == nil {
 				return
 			}
-			can[iface] = true
-			changed = true
-		}
-
-		for _, info := range infos {
-			f := info.f
-			consumed := namesConsumedAsAny(f, paramAny, resultAny)
-
-			// allowFailSafe: unresolved iface→any (not error→panic) in app code.
-			consumeAny := func(e Expr, allowFailSafe bool) {
-				keys := ifaceKeysHeld(e, info.holders, globalIface)
-				if len(keys) == 0 {
-					if allowFailSafe && info.app && exprMayHoldIface(e) {
-						failSafe = true
-					}
+			in, ok := as.Rhs.(*Instr)
+			if !ok {
+				return
+			}
+			switch in.Op {
+			case OpCall:
+				if resultAny[in.Func] || isAnySinkCall(in.Func) {
 					return
 				}
-				for iface := range keys {
-					markCan(iface)
+				for _, d := range as.Lhs {
+					if consumed[destKey(d)] {
+						markResult(in.Func)
+						return
+					}
+				}
+			case OpCallRef:
+				// Closure call_ref whose result flows into any: markResult
+				// every RefFunc packed into closures in this function so
+				// their returns (capture cell TypeKeys) are consumeAny'd.
+				for _, d := range as.Lhs {
+					if !consumed[destKey(d)] {
+						continue
+					}
+					for _, name := range refFuncsInRegion(f.Body) {
+						markResult(name)
+					}
+					return
 				}
 			}
-			markParamsOf := func(e Expr) {
-				for _, pi := range paramIndexesHeldCached(e, info.params, info.copies) {
-					markParam(f.Name, pi)
-				}
+		})
+
+		walkRegionVals(f.Body, func(e Expr) {
+			in, ok := e.(*Instr)
+			if !ok {
+				return
 			}
-
-			walkRegionStmts(f.Body, func(s Stmt) {
-				if ret, ok := s.(*Return); ok && resultAny[f.Name] {
-					for _, e := range ret.Results {
-						consumeAny(e, true)
-						markParamsOf(e)
-					}
-				}
-				as, ok := s.(*Assign)
-				if !ok || as.Rhs == nil {
+			switch in.Op {
+			case OpIfaceMake:
+				iface := ifaceKeyFromItab(in.Global)
+				if !ifaceIsAny(iface) {
 					return
 				}
-				in, ok := as.Rhs.(*Instr)
-				if !ok {
-					return
+				for _, a := range in.Args {
+					consumeAny(a, true)
 				}
-				switch in.Op {
-				case OpCall:
-					if resultAny[in.Func] || isAnySinkCall(in.Func) {
-						return
-					}
-					for _, d := range as.Lhs {
-						if consumed[destKey(d)] {
-							markResult(in.Func)
-							return
-						}
-					}
-				case OpCallRef:
-					// Closure call_ref whose result flows into any: markResult
-					// every RefFunc packed into closures in this function so
-					// their returns (capture cell TypeKeys) are consumeAny'd.
-					for _, d := range as.Lhs {
-						if !consumed[destKey(d)] {
-							continue
-						}
-						for _, name := range refFuncsInRegion(f.Body) {
-							markResult(name)
-						}
-						return
-					}
+			case OpIfaceAssert:
+				dst := strings.TrimPrefix(in.Global, "$go.type.")
+				if dst == "" {
+					dst = in.Str
 				}
-			})
-
-			walkRegionVals(f.Body, func(e Expr) {
-				in, ok := e.(*Instr)
-				if !ok {
-					return
-				}
-				switch in.Op {
-				case OpIfaceMake:
-					iface := ifaceKeyFromItab(in.Global)
-					if !ifaceIsAny(iface) {
-						return
-					}
+				if ifaceIsAny(dst) || can[dst] {
 					for _, a := range in.Args {
-						consumeAny(a, true)
-					}
-				case OpIfaceAssert:
-					dst := strings.TrimPrefix(in.Global, "$go.type.")
-					if dst == "" {
-						dst = in.Str
-					}
-					if ifaceIsAny(dst) || can[dst] {
-						for _, a := range in.Args {
-							consumeAny(a, true)
-							markParamsOf(a)
-						}
-					}
-				case OpCall:
-					// panic(err) / throwPanic: do not fail-safe — unresolved
-					// error values must not mark every interface in the module.
-					if isPanicAnySink(in.Func) {
-						for _, a := range in.Args {
-							consumeAny(a, false)
-							markParamsOf(a)
-						}
-						return
-					}
-					calleeAny := isAnySinkCall(in.Func)
-					cparams := paramAny[in.Func]
-					for i, a := range in.Args {
-						argReaches := calleeAny || (i < len(cparams) && cparams[i])
-						if !argReaches {
-							continue
-						}
 						consumeAny(a, true)
 						markParamsOf(a)
 					}
 				}
-			})
-		}
-
-		if !changed {
-			break
-		}
+			case OpCall:
+				// panic(err) / throwPanic: do not fail-safe — unresolved
+				// error values must not mark every interface in the module.
+				if isPanicAnySink(in.Func) {
+					for _, a := range in.Args {
+						consumeAny(a, false)
+						markParamsOf(a)
+					}
+					return
+				}
+				calleeAny := isAnySinkCall(in.Func)
+				cparams := paramAny[in.Func]
+				for i, a := range in.Args {
+					argReaches := calleeAny || (i < len(cparams) && cparams[i])
+					if !argReaches {
+						continue
+					}
+					consumeAny(a, true)
+					markParamsOf(a)
+				}
+			}
+		})
 	}
 	if failSafe {
 		for iface := range allIfaces {
@@ -270,7 +344,6 @@ func refFuncsInRegion(r Region) []string {
 	})
 	return out
 }
-
 
 // nonEmptyIfaceKeysFromItabs collects interface TypeKeys from $go.itab.I.@.C
 // globals (excluding any / interface{}).
@@ -887,30 +960,6 @@ func isReflectValueInterface(name string) bool {
 		strings.HasSuffix(name, ".Interface") && strings.Contains(name, "reflect.Value")
 }
 
-// TypeForInspectedKeys returns TypeFor[T] keys whose token flows into a
-// read-only Type inspection (NumField, Field, Name, String, Kind, Elem, …).
-// Pure equality comparison does not count.
-func TypeForInspectedKeys(m *Module, liveFn map[string]bool, scanAll bool) map[string]bool {
-	inspected := map[string]bool{}
-	if m == nil {
-		return inspected
-	}
-	globals := typeForGlobalHolders(m)
-	for _, f := range m.Funcs {
-		if f == nil || f.Body == nil {
-			continue
-		}
-		if strings.HasPrefix(f.Name, "reflect.TypeFor$") {
-			continue
-		}
-		if !scanAll && liveFn != nil && !liveFn[f.Name] {
-			continue
-		}
-		collectTypeForInspected(f.Body, globals, inspected)
-	}
-	return inspected
-}
-
 func collectTypeForInspected(r Region, globals typeForKeySet, inspected map[string]bool) {
 	if r == nil || inspected == nil {
 		return
@@ -1135,7 +1184,7 @@ func (s *InstantiatedSet) computeReflectReachable(m *Module, liveFn map[string]b
 		collectReflectFromExpr(g.Init, can, conservativeAllIface, rr, vrr)
 	}
 
-	escaped := TypeForEscapedKeys(m, liveFn, scanAll)
+	escaped, inspected := typeForEscapedAndInspectedKeys(m, liveFn, scanAll)
 	for key := range escaped {
 		if key == "" {
 			continue
@@ -1146,7 +1195,6 @@ func (s *InstantiatedSet) computeReflectReachable(m *Module, liveFn map[string]b
 		rr[key] = true
 		rr["*"+strings.TrimPrefix(key, "*")] = true
 	}
-	inspected := TypeForInspectedKeys(m, liveFn, scanAll)
 	s.TypeForInspectedKeys = map[string]bool{}
 	for key := range inspected {
 		if key == "" {
