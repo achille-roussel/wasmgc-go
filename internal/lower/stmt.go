@@ -1971,8 +1971,10 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 				idx = &ir.Instr{Op: ir.OpI32WrapI64, Args: []ir.Expr{idx}}
 			}
 		}
+		// OOB panics report the '[' token's //line (issue29504).
+		lbrack := fl.goPos(lhs.Lbrack)
 		panicThen := func(call ir.Stmt) []ir.Stmt {
-			attachPosStmt(call, fl.goPos(lhs.Lbrack))
+			attachPosStmt(call, lbrack)
 			return []ir.Stmt{call, &ir.Unreachable{}}
 		}
 		if isSlice(xt) {
@@ -1980,8 +1982,7 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 			if err != nil {
 				return nil, err
 			}
-			// OOB panics report the '[' token's //line (issue29504).
-			set := &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}, Pos: fl.goPos(lhs.Lbrack)}
+			set := &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}, Pos: lbrack}
 			stmts = append(stmts, &ir.ExprStmt{X: set})
 			return stmts, nil
 		}
