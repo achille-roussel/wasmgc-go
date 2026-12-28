@@ -32,7 +32,7 @@ func TypeForEscapedKeys(m *Module, liveFn map[string]bool, scanAll bool) map[str
 	// Holders are computed over the full module (historical behavior); liveFn
 	// only restricts which functions are scanned for escapes.
 	idx := buildTypeForFuncIndex(m, nil, true)
-	globals := typeForGlobalHoldersIndexed(m, idx)
+	globals := typeForGlobalHoldersWith(m, idx)
 	typeForEscapedKeysWith(m, liveFn, scanAll, globals, idx, escaped)
 	return escaped
 }
@@ -46,7 +46,7 @@ func TypeForInspectedKeys(m *Module, liveFn map[string]bool, scanAll bool) map[s
 		return inspected
 	}
 	idx := buildTypeForFuncIndex(m, nil, true)
-	globals := typeForGlobalHoldersIndexed(m, idx)
+	globals := typeForGlobalHoldersWith(m, idx)
 	typeForInspectedKeysWith(m, liveFn, scanAll, globals, idx, inspected)
 	return inspected
 }
@@ -54,13 +54,19 @@ func TypeForInspectedKeys(m *Module, liveFn map[string]bool, scanAll bool) map[s
 // typeForEscapedAndInspectedKeys computes escaped and inspected TypeFor keys
 // sharing one typeForGlobalHolders pass (and one pre-index).
 func typeForEscapedAndInspectedKeys(m *Module, liveFn map[string]bool, scanAll bool) (escaped, inspected map[string]bool) {
+	idx := buildTypeForFuncIndex(m, nil, true)
+	globals := typeForGlobalHoldersWith(m, idx)
+	return typeForEscapedAndInspectedKeysWith(m, liveFn, scanAll, globals, idx)
+}
+
+// typeForEscapedAndInspectedKeysWith is typeForEscapedAndInspectedKeys using a
+// shared full-module TypeFor index and holder set (no rebuild).
+func typeForEscapedAndInspectedKeysWith(m *Module, liveFn map[string]bool, scanAll bool, globals typeForKeySet, idx *typeForFuncIndex) (escaped, inspected map[string]bool) {
 	escaped = map[string]bool{}
 	inspected = map[string]bool{}
 	if m == nil {
 		return escaped, inspected
 	}
-	idx := buildTypeForFuncIndex(m, nil, true)
-	globals := typeForGlobalHoldersIndexed(m, idx)
 	typeForEscapedKeysWith(m, liveFn, scanAll, globals, idx, escaped)
 	typeForInspectedKeysWith(m, liveFn, scanAll, globals, idx, inspected)
 	return escaped, inspected
@@ -192,7 +198,16 @@ func buildTypeForFuncIndex(m *Module, liveFn map[string]bool, scanAll bool) *typ
 // Scans every non-TypeFor$ function (historical behavior of the exported
 // helpers when called with scanAll / nil liveFn).
 func typeForGlobalHolders(m *Module) typeForKeySet {
-	return typeForGlobalHoldersLive(m, nil, true)
+	return typeForGlobalHoldersWith(m, nil)
+}
+
+// typeForGlobalHoldersWith derives holders from a shared TypeFor index. When
+// idx is nil it builds a full-module index (same as typeForGlobalHolders).
+func typeForGlobalHoldersWith(m *Module, idx *typeForFuncIndex) typeForKeySet {
+	if idx == nil {
+		idx = buildTypeForFuncIndex(m, nil, true)
+	}
+	return typeForGlobalHoldersIndexed(m, idx)
 }
 
 // typeForGlobalHoldersLive is typeForGlobalHolders restricted to liveFn when
@@ -639,12 +654,24 @@ func markEscapedTypeForKeys(inst map[string]bool, escaped map[string]bool) {
 // deep-walk the call expression for TypeFor$ sites, and promote TypeFor keys
 // held in locals that feed a construct call.
 func TypeForValueConstructedKeys(m *Module, liveFn map[string]bool, scanAll bool) map[string]bool {
+	idx := buildTypeForFuncIndex(m, nil, true)
+	globals := typeForGlobalHoldersWith(m, idx)
+	return TypeForValueConstructedKeysWith(m, liveFn, scanAll, globals, idx)
+}
+
+// TypeForValueConstructedKeysWith is TypeForValueConstructedKeys using a
+// shared full-module TypeFor index and holder set (no rebuild).
+func TypeForValueConstructedKeysWith(m *Module, liveFn map[string]bool, scanAll bool, globals typeForKeySet, idx *typeForFuncIndex) map[string]bool {
 	out := map[string]bool{}
 	if m == nil {
 		return out
 	}
-	idx := buildTypeForFuncIndex(m, nil, true)
-	globals := typeForGlobalHoldersIndexed(m, idx)
+	if idx == nil {
+		idx = buildTypeForFuncIndex(m, nil, true)
+	}
+	if globals == nil {
+		globals = typeForGlobalHoldersWith(m, idx)
+	}
 	testPkgs := packagesWithGoTests(m)
 	touch := funcsTouchingTypeForTokens(idx, globals)
 	for _, f := range idx.funcs {

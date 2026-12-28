@@ -2,6 +2,14 @@ package ir
 
 import "strings"
 
+// pruneInstRoundsForTest records how many outer fixed-point rounds the last
+// PruneNonInstantiatedTypes call executed (1-based). Tests assert early exit.
+var pruneInstRoundsForTest int
+
+// LastPruneNonInstantiatedRounds returns the outer fixed-point round count from
+// the most recent PruneNonInstantiatedTypes call (1-based; 0 if never called).
+func LastPruneNonInstantiatedRounds() int { return pruneInstRoundsForTest }
+
 // PruneNonInstantiatedTypes is Round 9's closed-world instantiated-type pass,
 // extended in Round 11 with ReflectReachable gating. It folds reflect.Type
 // token equality and Kind checks that are unreachable given the concrete
@@ -13,10 +21,12 @@ import "strings"
 // Fixed-point with reachability: folding can kill calls, which drops more
 // Instantiated / ReflectReachable seeds on the next round.
 func PruneNonInstantiatedTypes(m *Module) {
+	pruneInstRoundsForTest = 0
 	if m == nil {
 		return
 	}
 	for round := 0; round < 8; round++ {
+		pruneInstRoundsForTest = round + 1
 		s := AnalyzeInstantiatedTypes(m)
 		changed := FoldNonInstantiatedReflect(m, s)
 		// TypeAssert arm pruning stays deferred: Instantiated seeding still
@@ -116,12 +126,12 @@ func AnalyzeInstantiatedTypes(m *Module) *InstantiatedSet {
 	testPkgs := packagesWithGoTests(m)
 
 	// TypeFor holder globals are a property of the IR, not of Instantiated.
-	// Compute once over the full module (same as the old per-round
-	// typeForGlobalHolders(m)) and share across rounds / escape collection.
-	// The pre-index also covers every function so later seedFn growth still
-	// finds TypeFor sites; per-round escapeFn filters which funcs are scanned.
-	glHolders := typeForGlobalHolders(m)
+	// Compute the full-module TypeFor index once and derive holders from it;
+	// share both across escape collection and computeReflectReachable.
+	// The pre-index covers every function so later seedFn growth still finds
+	// TypeFor sites; per-round escapeFn filters which funcs are scanned.
 	typeForIdx := buildTypeForFuncIndex(m, nil, true)
+	glHolders := typeForGlobalHoldersWith(m, typeForIdx)
 
 	// collectInstantiatedFromFunc only writes Instantiated (does not read it),
 	// so each function body needs at most one scan per AnalyzeInstantiatedTypes
@@ -251,7 +261,7 @@ func AnalyzeInstantiatedTypes(m *Module) *InstantiatedSet {
 	}
 	// Round 11: ReflectReachable / IfaceCanReachAny — gate folds & descriptor
 	// pruning on types that can actually be observed via reflect/any.
-	s.computeReflectReachable(m, seedFn, scanAll, false)
+	s.computeReflectReachable(m, seedFn, scanAll, false, glHolders, typeForIdx)
 	s.HasReflectUint8Elem = hasReflectUint8Elem(s, m)
 	return s
 }

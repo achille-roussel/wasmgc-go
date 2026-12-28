@@ -34,6 +34,9 @@ func foldMakeTimeArshaler(m *Module, s *InstantiatedSet) bool {
 		if fncs == nil {
 			continue
 		}
+		if isIdentityParamReturn(f.Body, fncs) && len(f.Locals) == 0 {
+			continue
+		}
 		f.Body = &Seq{Stmts: []Stmt{
 			&Return{Results: []Expr{&Name{Raw: fncs.Name, Var: fncs}}},
 		}}
@@ -337,6 +340,9 @@ func blankDeadPackageInits(m *Module, s *InstantiatedSet) bool {
 		if !deadPkgs[pkg] {
 			continue
 		}
+		if isEmptyRegion(f.Body) && len(f.Locals) == 0 {
+			continue
+		}
 		f.Body = &Seq{}
 		f.Locals = nil
 		changed = true
@@ -626,6 +632,9 @@ func stubDeadFieldTypeHelpers(m *Module, s *InstantiatedSet) bool {
 		if fieldHelperTypeReachable(s, enc) {
 			continue
 		}
+		if isGlobalGetReturn(f.Body, stubGlobal) && len(f.Locals) == 0 {
+			continue
+		}
 		f.Body = &Seq{Stmts: []Stmt{
 			&Return{Results: []Expr{&Instr{Op: OpGlobalGet, Global: stubGlobal}}},
 		}}
@@ -801,6 +810,13 @@ func pruneReflectArmsInRegion(r Region, inst map[string]bool, idToKey map[int64]
 			&Return{Results: []Expr{&Instr{Op: OpRefNull, Type: nullTy}}},
 		}}
 	}
+	stubIfNeeded := func(body *Region) bool {
+		if isRefNullReturn(*body, nullTy) {
+			return false
+		}
+		*body = nullRet()
+		return true
+	}
 	switch r := r.(type) {
 	case *Seq:
 		for _, s := range r.Stmts {
@@ -818,8 +834,9 @@ func pruneReflectArmsInRegion(r Region, inst map[string]bool, idToKey map[int64]
 		// ReflectSliceOf / ReflectMapOfEmpty use nested
 		// `if i32.eq id, N { return global.get $go.type.KEY }` chains.
 		if key, ok := typeKeyFromRegionGlobalGet(r.Then); ok && reflectArmDead(inst, kinds, key) {
-			r.Then = nullRet()
-			changed = true
+			if stubIfNeeded(&r.Then) {
+				changed = true
+			}
 		} else if pruneReflectArmsInRegion(r.Then, inst, idToKey, kinds, byGlobalGet, nullTy) {
 			changed = true
 		}
@@ -837,8 +854,9 @@ func pruneReflectArmsInRegion(r Region, inst map[string]bool, idToKey map[int64]
 				key, ok = typeKeyFromRegionGlobalGet(c.Body)
 			}
 			if ok && reflectArmDead(inst, kinds, key) {
-				c.Body = nullRet()
-				changed = true
+				if stubIfNeeded(&c.Body) {
+					changed = true
+				}
 			} else if pruneReflectArmsInRegion(c.Body, inst, idToKey, kinds, byGlobalGet, nullTy) {
 				changed = true
 			}
@@ -855,6 +873,72 @@ func pruneReflectArmsInRegion(r Region, inst map[string]bool, idToKey map[int64]
 		}
 	}
 	return changed
+}
+
+// isRefNullReturn reports whether r is already `return (ref.null ty)`.
+func isRefNullReturn(r Region, nullTy Type) bool {
+	seq, ok := r.(*Seq)
+	if !ok || len(seq.Stmts) != 1 {
+		return false
+	}
+	ret, ok := seq.Stmts[0].(*Return)
+	if !ok || len(ret.Results) != 1 {
+		return false
+	}
+	in, ok := ret.Results[0].(*Instr)
+	if !ok || in.Op != OpRefNull {
+		return false
+	}
+	if nullTy == nil {
+		return in.Type == nil
+	}
+	return in.Type != nil && in.Type.Equal(nullTy)
+}
+
+// isGlobalGetReturn reports whether r is already `return (global.get name)`.
+func isGlobalGetReturn(r Region, global string) bool {
+	seq, ok := r.(*Seq)
+	if !ok || len(seq.Stmts) != 1 {
+		return false
+	}
+	ret, ok := seq.Stmts[0].(*Return)
+	if !ok || len(ret.Results) != 1 {
+		return false
+	}
+	in, ok := ret.Results[0].(*Instr)
+	return ok && in.Op == OpGlobalGet && in.Global == global
+}
+
+// isEmptyRegion reports whether r is nil or an empty Seq (already blanked).
+func isEmptyRegion(r Region) bool {
+	if r == nil {
+		return true
+	}
+	seq, ok := r.(*Seq)
+	return ok && len(seq.Stmts) == 0
+}
+
+// isIdentityParamReturn reports whether r is already `return %param`.
+func isIdentityParamReturn(r Region, param *Var) bool {
+	if param == nil {
+		return false
+	}
+	seq, ok := r.(*Seq)
+	if !ok || len(seq.Stmts) != 1 {
+		return false
+	}
+	ret, ok := seq.Stmts[0].(*Return)
+	if !ok || len(ret.Results) != 1 {
+		return false
+	}
+	nm, ok := ret.Results[0].(*Name)
+	if !ok {
+		return false
+	}
+	if nm.Var == param {
+		return true
+	}
+	return nm.Raw == param.Name && (nm.Var == nil || nm.Var == param)
 }
 
 // reflect.Kind Func — keep TypeAt arms (Implements / TypeFor tokens).
@@ -961,6 +1045,9 @@ func stubMakeBytesArshaler(f *Func) bool {
 		}
 	}
 	if fncs == nil {
+		return false
+	}
+	if isIdentityParamReturn(f.Body, fncs) && len(f.Locals) == 0 {
 		return false
 	}
 	f.Body = &Seq{Stmts: []Stmt{
@@ -1073,6 +1160,9 @@ func stubMakeArshalerIdentity(f *Func) bool {
 		fncs = f.Params[0]
 	}
 	if fncs == nil || !typesEqual(fncs.Typ, resTy) {
+		return false
+	}
+	if isIdentityParamReturn(f.Body, fncs) && len(f.Locals) == 0 {
 		return false
 	}
 	f.Body = &Seq{Stmts: []Stmt{

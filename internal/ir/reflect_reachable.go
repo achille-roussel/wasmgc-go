@@ -1057,7 +1057,9 @@ func collectTypeForInspected(r Region, globals typeForKeySet, inspected map[stri
 // computeReflectReachable fills s.ReflectReachable and s.IfaceCanReachAny.
 // conservativeAllIface, when true, seeds every OpIfaceMake concrete (for
 // measurement); the default false path only seeds any-boxes and any-sink itabs.
-func (s *InstantiatedSet) computeReflectReachable(m *Module, liveFn map[string]bool, scanAll bool, conservativeAllIface bool) {
+// glHolders / typeForIdx, when non-nil, reuse the caller's full-module TypeFor
+// index instead of rebuilding it for escaped/inspected/constructed keys.
+func (s *InstantiatedSet) computeReflectReachable(m *Module, liveFn map[string]bool, scanAll bool, conservativeAllIface bool, glHolders typeForKeySet, typeForIdx *typeForFuncIndex) {
 	if s == nil {
 		return
 	}
@@ -1184,7 +1186,13 @@ func (s *InstantiatedSet) computeReflectReachable(m *Module, liveFn map[string]b
 		collectReflectFromExpr(g.Init, can, conservativeAllIface, rr, vrr)
 	}
 
-	escaped, inspected := typeForEscapedAndInspectedKeys(m, liveFn, scanAll)
+	if typeForIdx == nil {
+		typeForIdx = buildTypeForFuncIndex(m, nil, true)
+	}
+	if glHolders == nil {
+		glHolders = typeForGlobalHoldersWith(m, typeForIdx)
+	}
+	escaped, inspected := typeForEscapedAndInspectedKeysWith(m, liveFn, scanAll, glHolders, typeForIdx)
 	for key := range escaped {
 		if key == "" {
 			continue
@@ -1206,7 +1214,7 @@ func (s *InstantiatedSet) computeReflectReachable(m *Module, liveFn map[string]b
 	}
 	// TypeFor flowing into New / MakeSlice / MapOf / StructOf constructs a
 	// reflected value — seed VRR so Kind folds stay sound for those apps.
-	for key := range TypeForValueConstructedKeys(m, liveFn, scanAll) {
+	for key := range TypeForValueConstructedKeysWith(m, liveFn, scanAll, glHolders, typeForIdx) {
 		if key == "" {
 			continue
 		}
