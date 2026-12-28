@@ -555,6 +555,9 @@ func (g *gen) bodyThrowPanic() wasm.Code {
 	enc.GlobalGet(g.globals["$g"])
 	enc.LocalGet(1)
 	enc.StructSet(gTy, 2)
+	if idx, ok := g.funcs["runtime.notePanicStack"]; ok {
+		enc.Call(idx)
+	}
 	enc.LocalGet(1)
 	enc.Throw(g.panicTagIdx)
 	enc.Unreachable()
@@ -590,6 +593,9 @@ func (g *gen) bodyGorecover() wasm.Code {
 	enc.LocalGet(1)
 	enc.I32Const(1)
 	enc.StructSet(panicObj, 1)
+	if idx, ok := g.funcs["runtime.clearPanicStack"]; ok {
+		enc.Call(idx)
+	}
 	enc.LocalGet(1)
 	enc.StructGet(panicObj, 0)
 	enc.Else()

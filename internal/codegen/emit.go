@@ -902,6 +902,14 @@ func (fe *funcEmitter) emitInstr(in *ir.Instr) error {
 		}
 	}
 	switch in.Op {
+	case ir.OpCall, ir.OpCallRef:
+		if fe.fn != nil {
+			if idx, ok := fe.g.funcs[fe.fn.Name]; ok {
+				fe.g.recordCallMark(idx, fe.fn.Name, in.Pos, uint32(len(fe.enc.Bytes())))
+			}
+		}
+	}
+	switch in.Op {
 	case ir.OpI32Const:
 		fe.enc.I32Const(in.I32)
 	case ir.OpI64Const:
