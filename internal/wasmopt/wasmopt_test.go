@@ -48,19 +48,22 @@ func TestParseLevel(t *testing.T) {
 
 func TestOptimizeNonePassthrough(t *testing.T) {
 	in := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
-	out, err := wasmopt.Optimize(in, wasmopt.Options{Level: wasmopt.None})
+	out, outMap, err := wasmopt.Optimize(in, wasmopt.Options{Level: wasmopt.None})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(in, out) {
 		t.Fatal("none should return input unchanged")
 	}
+	if outMap != nil {
+		t.Fatal("none without SourceMap should return nil map")
+	}
 }
 
 func TestOptimizeAutoMissingBinary(t *testing.T) {
 	in := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
 	t.Setenv("WASM_OPT", "")
-	out, err := wasmopt.Optimize(in, wasmopt.Options{
+	out, _, err := wasmopt.Optimize(in, wasmopt.Options{
 		Level:   wasmopt.Auto,
 		BinPath: filepath.Join(t.TempDir(), "no-such-wasm-opt"),
 	})
@@ -75,7 +78,7 @@ func TestOptimizeAutoMissingBinary(t *testing.T) {
 func TestOptimizeRequiredMissingBinary(t *testing.T) {
 	in := []byte{0x00, 0x61, 0x73, 0x6d}
 	for _, level := range []wasmopt.Level{wasmopt.Z, wasmopt.S} {
-		_, err := wasmopt.Optimize(in, wasmopt.Options{
+		_, _, err := wasmopt.Optimize(in, wasmopt.Options{
 			Level:   level,
 			BinPath: filepath.Join(t.TempDir(), "missing"),
 		})
@@ -143,6 +146,24 @@ func TestArgsForTestFeatureFlags(t *testing.T) {
 	if strings.Contains(joined, "--gufa-optimizing") {
 		t.Fatalf("s must not use --gufa-optimizing: %v", args)
 	}
+
+	args = wasmopt.ArgsForTest("in.wasm", "out.wasm", wasmopt.Options{
+		Level:     wasmopt.Z,
+		SourceMap: []byte(`{"version":3}`),
+	})
+	joined = strings.Join(args, " ")
+	if !strings.Contains(joined, "-ism") || !strings.Contains(joined, "-osm") {
+		t.Fatalf("want -ism/-osm when SourceMap is set: %v", args)
+	}
+	if !strings.Contains(joined, "in.map") || !strings.Contains(joined, "out.map") {
+		t.Fatalf("want in.map/out.map paths: %v", args)
+	}
+
+	args = wasmopt.ArgsForTest("in.wasm", "out.wasm", wasmopt.Options{Level: wasmopt.Z})
+	joined = strings.Join(args, " ")
+	if strings.Contains(joined, "-ism") || strings.Contains(joined, "-osm") {
+		t.Fatalf("source map flags should be off by default: %v", args)
+	}
 }
 
 func TestOptimizeMockBinary(t *testing.T) {
@@ -155,15 +176,18 @@ func TestOptimizeMockBinary(t *testing.T) {
 	logPath := filepath.Join(dir, "argv.log")
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$@\" > " + logPath + "\n" +
-		"in=\"\"; out=\"\"\n" +
+		"in=\"\"; out=\"\"; ism=\"\"; osm=\"\"\n" +
 		"while [ $# -gt 0 ]; do\n" +
 		"  if [ \"$1\" = \"-o\" ]; then out=$2; shift 2; continue; fi\n" +
+		"  if [ \"$1\" = \"-ism\" ]; then ism=$2; shift 2; continue; fi\n" +
+		"  if [ \"$1\" = \"-osm\" ]; then osm=$2; shift 2; continue; fi\n" +
 		"  case \"$1\" in\n" +
 		"    *.wasm) in=$1 ;;\n" +
 		"  esac\n" +
 		"  shift\n" +
 		"done\n" +
-		"cp \"$in\" \"$out\"\n"
+		"cp \"$in\" \"$out\"\n" +
+		"if [ -n \"$osm\" ] && [ -n \"$ism\" ]; then cp \"$ism\" \"$osm\"; fi\n"
 	if err := os.WriteFile(mock, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +197,7 @@ func TestOptimizeMockBinary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := wasmopt.Optimize(in, wasmopt.Options{
+	out, _, err := wasmopt.Optimize(in, wasmopt.Options{
 		Level:   wasmopt.Z,
 		BinPath: mock,
 	})
@@ -210,7 +234,7 @@ func TestOptimizeMockBinary(t *testing.T) {
 		t.Fatalf("want --gufa-optimizing before -Oz:\n%s", argv)
 	}
 
-	_, err = wasmopt.Optimize(in, wasmopt.Options{
+	_, _, err = wasmopt.Optimize(in, wasmopt.Options{
 		Level:     wasmopt.S,
 		BinPath:   mock,
 		KeepDebug: true,
@@ -226,6 +250,24 @@ func TestOptimizeMockBinary(t *testing.T) {
 	if strings.Contains(argv, "--gufa-optimizing") {
 		t.Fatalf("s must not use --gufa-optimizing:\n%s", argv)
 	}
+
+	smap := []byte(`{"version":3,"sources":["main.run\u001emain.go"],"names":[],"mappings":""}`)
+	_, outMap, err := wasmopt.Optimize(in, wasmopt.Options{
+		Level:     wasmopt.Z,
+		BinPath:   mock,
+		SourceMap: smap,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(outMap, smap) {
+		t.Fatalf("mock should copy source map; got %q", outMap)
+	}
+	log, _ = os.ReadFile(logPath)
+	argv = string(log)
+	if !strings.Contains(argv, "-ism") || !strings.Contains(argv, "-osm") {
+		t.Fatalf("want -ism/-osm in mock argv:\n%s", argv)
+	}
 }
 
 func TestOptimizeIntegration(t *testing.T) {
@@ -237,7 +279,7 @@ func TestOptimizeIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := wasmopt.Optimize(in, wasmopt.Options{Level: wasmopt.Z})
+	out, _, err := wasmopt.Optimize(in, wasmopt.Options{Level: wasmopt.Z})
 	if err != nil {
 		t.Fatal(err)
 	}

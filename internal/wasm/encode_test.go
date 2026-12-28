@@ -78,8 +78,8 @@ func TestTryTableThrow(t *testing.T) {
 
 	runTy := m.AddFuncType(nil, []wasm.ValType{wasm.I32()})
 	enc := wasm.NewEncoder()
-	enc.Block(wasm.BlockVal(wasm.I32()))          // $return
-	enc.Block(wasm.BlockTypeIndex(handlerTy))     // $handler
+	enc.Block(wasm.BlockVal(wasm.I32()))      // $return
+	enc.Block(wasm.BlockTypeIndex(handlerTy)) // $handler
 	enc.TryTable(wasm.BlockEmpty(), []wasm.CatchClause{{
 		Kind:     wasm.CatchRef,
 		TagIdx:   tag,
@@ -91,7 +91,7 @@ func TestTryTableThrow(t *testing.T) {
 	enc.Br(2)
 	enc.End() // try_table
 	enc.Unreachable()
-	enc.End() // $handler — leaves (ref panic) exnref on stack
+	enc.End()  // $handler — leaves (ref panic) exnref on stack
 	enc.Drop() // exnref
 	enc.StructGet(panicObj, 0)
 	enc.I32Const(1)
@@ -154,6 +154,65 @@ func TestNameSection(t *testing.T) {
 		t.Fatal(err)
 	}
 	validateWithWasmTools(t, path)
+}
+
+func TestCustomSectionsAfterName(t *testing.T) {
+	m := wasm.EmptyRunModule()
+	m.Names = &wasm.NameSection{
+		ModuleName: "m0",
+		Functions:  []wasm.FuncName{{Index: 0, Name: "run"}},
+	}
+	plain, err := m.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.CustomSections = []wasm.CustomSection{
+		{Name: "wasmgc.pclntab", Data: []byte("WPCL\x01")},
+	}
+	with, err := m.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(with) <= len(plain) {
+		t.Fatal("custom section not encoded")
+	}
+	if string(with[:len(plain)]) != string(plain) {
+		t.Fatal("custom section shifted earlier bytes")
+	}
+	secs, err := wasm.SectionSizes(with)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secs[len(secs)-2].Name != "custom:name" {
+		t.Fatalf("name section not before custom: %+v", secs)
+	}
+	if secs[len(secs)-1].Name != "custom:wasmgc.pclntab" {
+		t.Fatalf("last section %q", secs[len(secs)-1].Name)
+	}
+	path := filepath.Join(t.TempDir(), "custom.wasm")
+	if err := os.WriteFile(path, with, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	validateWithWasmTools(t, path)
+}
+
+func TestAppendCustomSection(t *testing.T) {
+	m := wasm.EmptyRunModule()
+	bin, err := m.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := wasm.AppendCustomSection(bin, "wasmgc.pclntab", []byte{1, 2, 3})
+	if string(out[:len(bin)]) != string(bin) {
+		t.Fatal("AppendCustomSection shifted prefix")
+	}
+	secs, err := wasm.SectionSizes(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secs[len(secs)-1].Name != "custom:wasmgc.pclntab" {
+		t.Fatalf("last section %q", secs[len(secs)-1].Name)
+	}
 }
 
 func TestMemoryAndImport(t *testing.T) {

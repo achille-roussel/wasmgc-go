@@ -43,6 +43,9 @@ type Options struct {
 	Level     Level
 	BinPath   string // explicit binary; empty → LookPath / WASM_OPT
 	KeepDebug bool   // preserve names / debuginfo when -names was set
+	// SourceMap, if non-nil, is passed as --input-source-map; Optimize
+	// reads --output-source-map and returns the remapped JSON.
+	SourceMap []byte
 }
 
 // featureFlags are required for wasmgc-go's Wasm GC + EH output.
@@ -78,34 +81,43 @@ func InstallHint() string {
 // Optimize runs wasm-opt on in according to opts.
 // Returns in unchanged when Level is None, or Auto and the binary is missing.
 // Required levels (s/z) error with InstallHint when the binary is missing.
-func Optimize(in []byte, opts Options) ([]byte, error) {
+// When opts.SourceMap is nil, outMap is nil. When optimization is skipped,
+// outMap is opts.SourceMap unchanged.
+func Optimize(in []byte, opts Options) (out []byte, outMap []byte, err error) {
+	passthroughMap := opts.SourceMap
 	if opts.Level == None || opts.Level == "" {
-		return in, nil
+		return in, passthroughMap, nil
 	}
 	bin, err := ResolveBin(opts)
 	if err != nil {
 		if opts.Level == Auto {
-			return in, nil
+			return in, passthroughMap, nil
 		}
-		return nil, fmt.Errorf("wasm-opt not found on PATH\n%s", InstallHint())
+		return nil, nil, fmt.Errorf("wasm-opt not found on PATH\n%s", InstallHint())
 	}
 	if _, err := os.Stat(bin); err != nil {
 		if opts.Level == Auto {
-			return in, nil
+			return in, passthroughMap, nil
 		}
-		return nil, fmt.Errorf("wasm-opt %q: %v\n%s", bin, err, InstallHint())
+		return nil, nil, fmt.Errorf("wasm-opt %q: %v\n%s", bin, err, InstallHint())
 	}
 
 	dir, err := os.MkdirTemp("", "wasmgc-opt-*")
 	if err != nil {
-		return nil, fmt.Errorf("wasm-opt temp dir: %w", err)
+		return nil, nil, fmt.Errorf("wasm-opt temp dir: %w", err)
 	}
 	defer os.RemoveAll(dir)
 
 	inPath := filepath.Join(dir, "in.wasm")
 	outPath := filepath.Join(dir, "out.wasm")
 	if err := os.WriteFile(inPath, in, 0o644); err != nil {
-		return nil, fmt.Errorf("wasm-opt write input: %w", err)
+		return nil, nil, fmt.Errorf("wasm-opt write input: %w", err)
+	}
+	if opts.SourceMap != nil {
+		inMap, _ := sourceMapPaths(inPath, outPath)
+		if err := os.WriteFile(inMap, opts.SourceMap, 0o644); err != nil {
+			return nil, nil, fmt.Errorf("wasm-opt write source map: %w", err)
+		}
 	}
 
 	args := ArgsForTest(inPath, outPath, opts)
@@ -118,16 +130,29 @@ func Optimize(in []byte, opts Options) ([]byte, error) {
 		if msg == "" {
 			msg = err.Error()
 		}
-		return nil, fmt.Errorf("wasm-opt failed: %s", msg)
+		return nil, nil, fmt.Errorf("wasm-opt failed: %s", msg)
 	}
-	out, err := os.ReadFile(outPath)
+	out, err = os.ReadFile(outPath)
 	if err != nil {
-		return nil, fmt.Errorf("wasm-opt read output: %w", err)
+		return nil, nil, fmt.Errorf("wasm-opt read output: %w", err)
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("wasm-opt produced empty output")
+		return nil, nil, fmt.Errorf("wasm-opt produced empty output")
 	}
-	return out, nil
+	if opts.SourceMap != nil {
+		_, outMapPath := sourceMapPaths(inPath, outPath)
+		outMap, err = os.ReadFile(outMapPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("wasm-opt read source map: %w", err)
+		}
+	}
+	return out, outMap, nil
+}
+
+func sourceMapPaths(inPath, outPath string) (inMap, outMap string) {
+	inMap = strings.TrimSuffix(inPath, filepath.Ext(inPath)) + ".map"
+	outMap = strings.TrimSuffix(outPath, filepath.Ext(outPath)) + ".map"
+	return inMap, outMap
 }
 
 // ArgsForTest returns the argv wasm-opt would receive (without the binary),
@@ -146,6 +171,10 @@ func ArgsForTest(inPath, outPath string, opts Options) []string {
 	}
 	if opts.KeepDebug {
 		args = append(args, "--debuginfo")
+	}
+	if opts.SourceMap != nil {
+		inMap, outMap := sourceMapPaths(inPath, outPath)
+		args = append(args, "-ism", inMap, "-osm", outMap)
 	}
 	return append(args, inPath, "-o", outPath)
 }
