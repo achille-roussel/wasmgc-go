@@ -6,15 +6,15 @@
 //
 //	"WPCL" version
 //	nstrings  (sharedPrefix len suffix)...
-//	nfuncs    (nameIdx zigzag(entryDelta) fileIdx line flags)...
+//	nfuncs    (zigzag(nameDelta) zigzag(entryDelta) zigzag(fileDelta) zigzag(lineDelta) flags)...
 //	nrefs     (funcIdx)...
 //	nranges   (startDelta length)...
-//	npcs      (offDelta code [funcIdx] [fileIdx])...
+//	npcs      (offDelta code [zigzag(funcDelta)] [fileIdx])...
 //
 // Strings are sorted and each shares sharedPrefix leading bytes with the
 // previous one.
 //
-// code = zigzag(line - prevLine)<<4 | bits. Bit 0: a new funcIdx follows.
+// code = zigzag(line - prevLine)<<4 | bits. Bit 0: a funcIdx delta follows.
 // Bit 1: a new fileIdx follows. Bits 2-3 hold the PC flags.
 package pclntab
 
@@ -155,13 +155,13 @@ func Encode(t *Table) []byte {
 	}
 
 	u(uint32(len(t.Funcs)))
-	var prev uint32
+	var prev [4]int64
 	for _, f := range t.Funcs {
-		u(idx[f.Name])
-		u(zigzag(int64(f.Entry) - int64(prev)))
-		prev = f.Entry
-		u(idx[f.File])
-		u(lineU32(f.Line))
+		cur := [4]int64{int64(idx[f.Name]), int64(f.Entry), int64(idx[f.File]), int64(lineU32(f.Line))}
+		for k := range cur {
+			u(zigzag(cur[k] - prev[k]))
+		}
+		prev = cur
 		u(f.Flags)
 	}
 
@@ -171,19 +171,19 @@ func Encode(t *Table) []byte {
 	}
 
 	u(uint32(len(t.Ranges)))
-	prev = 0
+	var off uint32
 	for _, r := range t.Ranges {
-		u(r.Start - prev)
+		u(r.Start - off)
 		u(r.End - r.Start)
-		prev = r.End
+		off = r.End
 	}
 
 	u(uint32(len(t.PCs)))
-	prev = 0
+	off = 0
 	prevFunc, prevFile, prevLine := -1, uint32(0xffffffff), int64(0)
 	for _, pc := range t.PCs {
-		u(pc.Offset - prev)
-		prev = pc.Offset
+		u(pc.Offset - off)
+		off = pc.Offset
 		line := int64(lineU32(pc.Line))
 		file := idx[pc.File]
 		code := zigzag(line-prevLine)<<4 | (pc.Flags&3)<<2
@@ -195,7 +195,7 @@ func Encode(t *Table) []byte {
 		}
 		u(code)
 		if code&1 != 0 {
-			u(uint32(pc.Func))
+			u(zigzag(int64(pc.Func - max(prevFunc, 0))))
 		}
 		if code&2 != 0 {
 			u(file)
@@ -235,13 +235,12 @@ func Decode(b []byte) (*Table, error) {
 
 	t := &Table{}
 	t.Funcs = make([]Func, r.count())
-	var prev uint32
+	var prev [4]int64
 	for i := range t.Funcs {
-		name := str(r.u())
-		prev = uint32(int64(prev) + unzigzag(r.u()))
-		file := str(r.u())
-		line := int(r.u())
-		t.Funcs[i] = Func{Name: name, Entry: prev, File: file, Line: line, Flags: r.u()}
+		for k := range prev {
+			prev[k] += unzigzag(r.u())
+		}
+		t.Funcs[i] = Func{Name: str(uint32(prev[0])), Entry: uint32(prev[1]), File: str(uint32(prev[2])), Line: int(prev[3]), Flags: r.u()}
 	}
 	fn := func(i uint32) int {
 		if int(i) >= len(t.Funcs) {
@@ -271,7 +270,7 @@ func Decode(b []byte) (*Table, error) {
 		code := r.u()
 		line += unzigzag(code >> 4)
 		if code&1 != 0 {
-			f = fn(r.u())
+			f = fn(uint32(int64(f) + unzigzag(r.u())))
 		}
 		if code&2 != 0 {
 			file = str(r.u())

@@ -148,3 +148,36 @@ func TestSourceMapRemap(t *testing.T) {
 		}
 	}
 }
+
+func TestExpandCalls(t *testing.T) {
+	m := wasm.NewModule()
+	ft := m.AddFuncType(nil, nil)
+	imp := m.ImportFunc("go", "f", ft)
+	enc := wasm.NewEncoder()
+	enc.Call(imp)
+	enc.I32Const(0x10).Drop()
+	enc.Call(imp)
+	m.DefineFunc(ft, wasm.CodeFrom(nil, enc))
+	bin, err := m.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranges, _, err := wasm.CodeFuncRanges(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := ranges[0]
+	tab := &pclntab.Table{
+		Funcs:  []pclntab.Func{{Name: "main.a", Entry: r.InstrStart - 1, File: "a.go", Line: 1}},
+		Ranges: []pclntab.Range{{Start: r.InstrStart - 1, End: r.InstrEnd}},
+		PCs:    []pclntab.PCEntry{{Offset: r.InstrStart - 1, File: "a.go", Line: 1}},
+	}
+	tab.AddSynthetic(pclntab.Func{Name: "runtime.goexit", File: "r", Line: 1})
+	out, err := pclntab.ExpandCalls(tab, bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.PCs) != 4 || out.PCs[1].Offset != r.InstrStart || bin[out.PCs[2].Offset] != 0x10 || out.PCs[3] != tab.PCs[1] {
+		t.Fatalf("expanded = %+v", out.PCs)
+	}
+}

@@ -22,9 +22,10 @@ type pcFunc struct {
 }
 
 type pcMark struct {
-	off   uint32 // relative to the first instruction
-	pos   ir.Pos
-	flags uint32
+	off    uint32 // relative to the first instruction
+	pos    ir.Pos
+	flags  uint32
+	callee string // empty for indirect calls
 }
 
 func (g *gen) detectPCLN() {
@@ -124,7 +125,11 @@ func (fe *funcEmitter) markCall(in *ir.Instr) {
 	if pos.Line <= 0 {
 		pos = fe.fn.Pos
 	}
-	fe.pc.marks = append(fe.pc.marks, pcMark{off: uint32(len(fe.enc.Bytes())), pos: pos, flags: flags})
+	m := pcMark{off: uint32(len(fe.enc.Bytes())), pos: pos, flags: flags}
+	if in.Op == ir.OpCall {
+		m.callee = in.Func
+	}
+	fe.pc.marks = append(fe.pc.marks, m)
 }
 
 func (g *gen) appendPCLN(raw []byte) ([]byte, error) {
@@ -133,6 +138,23 @@ func (g *gen) appendPCLN(raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("codegen: pclntab: %w", err)
 	}
 	keep := g.stackObservingFuncs()
+	// Only calls that can lead to a stack capture are ever observed.
+	leaf := map[string]bool{}
+	for _, f := range g.m.Funcs {
+		if !keep[f.Name] && !emptyPrintBody(f) && !g.hostImported[f.Name] {
+			leaf[f.Name] = true
+		}
+	}
+	for _, pf := range g.pcln.funcs {
+		marks := pf.marks[:0]
+		for _, m := range pf.marks {
+			if m.flags == 0 && m.callee != "" && leaf[m.callee] {
+				continue
+			}
+			marks = append(marks, m)
+		}
+		pf.marks = marks
+	}
 	t := &pclntab.Table{}
 	byName := map[string]int{}
 	refs := make(map[string]bool, len(g.m.FuncPCRefs))
@@ -180,7 +202,11 @@ func (g *gen) appendPCLN(raw []byte) ([]byte, error) {
 		t.Ranges = append(t.Ranges, pclntab.Range{Start: entry, End: r.InstrEnd})
 		t.PCs = append(t.PCs, pclntab.PCEntry{Offset: entry, Func: fi, File: pos.File, Line: pos.Line})
 		for _, m := range pf.marks {
-			t.PCs = append(t.PCs, pclntab.PCEntry{Offset: r.InstrStart + m.off, Func: fi, File: m.pos.File, Line: m.pos.Line, Flags: m.flags})
+			e := pclntab.PCEntry{Offset: r.InstrStart + m.off, Func: fi, File: m.pos.File, Line: m.pos.Line, Flags: m.flags}
+			if last := t.PCs[len(t.PCs)-1]; last.File == e.File && last.Line == e.Line && last.Flags == e.Flags {
+				continue
+			}
+			t.PCs = append(t.PCs, e)
 		}
 	}
 
@@ -238,8 +264,13 @@ func (g *gen) stackObservingFuncs() map[string]bool {
 			})
 		}
 	}
+	// Codegen-filled bodies have no IR call edges.
+	for _, name := range []string{"runtime.panicIndex", "runtime.panicSliceB", "runtime.panicrangestate", "runtime.panicNil"} {
+		callers["runtime.throwPanic"] = append(callers["runtime.throwPanic"], name)
+	}
+	callers["runtime.panicmakeslicelen"] = append(callers["runtime.panicmakeslicelen"], "runtime.concatstrings")
 	seen := map[string]bool{}
-	work := []string{"runtime.stackWalk", "runtime.throwPanic"}
+	work := append([]string{"runtime.stackWalk", "runtime.throwPanic"}, pclntab.StackIntrospectionFuncs...)
 	isRef := map[string]bool{}
 	for _, r := range refs {
 		isRef[r] = true

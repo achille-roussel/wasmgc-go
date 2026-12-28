@@ -68,6 +68,48 @@ func SourceMap(t *Table) ([]byte, error) {
 	return json.Marshal(sourceMapV3{Version: 3, Sources: sources, Names: []string{}, Mappings: b.String()})
 }
 
+// ExpandCalls returns a copy of t with an entry on every call instruction of
+// module's recorded functions. wasm-opt only carries locations attached to
+// instructions, so collapsed runs must be spelled out before optimization.
+func ExpandCalls(t *Table, module []byte) (*Table, error) {
+	code, _, err := wasm.CodeFuncRanges(module)
+	if err != nil {
+		return nil, err
+	}
+	out := *t
+	out.PCs = make([]PCEntry, 0, len(t.PCs)*2)
+	i := 0
+	for _, c := range code {
+		for i < len(t.PCs) && t.PCs[i].Offset < c.InstrStart-1 {
+			out.PCs = append(out.PCs, t.PCs[i])
+			i++
+		}
+		if i == len(t.PCs) || t.PCs[i].Offset >= c.InstrEnd {
+			continue
+		}
+		calls, err := wasm.CallOffsets(module, c)
+		if err != nil {
+			return nil, err
+		}
+		for _, off := range calls {
+			for i < len(t.PCs) && t.PCs[i].Offset <= off {
+				out.PCs = append(out.PCs, t.PCs[i])
+				i++
+			}
+			if len(out.PCs) == 0 || out.PCs[len(out.PCs)-1].Offset < c.InstrStart-1 {
+				continue
+			}
+			last := out.PCs[len(out.PCs)-1]
+			if last.Offset != off {
+				last.Offset = off
+				out.PCs = append(out.PCs, last)
+			}
+		}
+	}
+	out.PCs = append(out.PCs, t.PCs[i:]...)
+	return &out, nil
+}
+
 // Remap rebuilds orig for an optimized module using the source map wasm-opt
 // wrote with --output-source-map.
 func Remap(orig *Table, outMap, module []byte) (*Table, error) {

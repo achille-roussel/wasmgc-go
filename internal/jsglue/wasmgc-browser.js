@@ -845,14 +845,14 @@ function decodePclntab(buf) {
   }
   const funcs = [];
   const synth = {};
-  let entry = 0;
+  let ni = 0, entry = 0, fi = 0, fl = 0;
   for (let n = u(); n > 0; n--) {
-    const name = strs[u()];
+    ni += zz(u());
     entry += zz(u());
-    const file = strs[u()];
-    const line = u();
+    fi += zz(u());
+    fl += zz(u());
     const flags = u();
-    funcs.push({ name, entry, file, line, flags });
+    funcs.push({ name: strs[ni], entry, file: strs[fi], line: fl, flags });
     for (let bit = 1; bit <= 8; bit <<= 1) {
       if (flags & bit) synth[bit] = entry;
     }
@@ -874,7 +874,7 @@ function decodePclntab(buf) {
     off += u();
     const code = u();
     line += zz(Math.floor(code / 16));
-    if (code & 1) fn = u();
+    if (code & 1) fn += zz(u());
     if (code & 2) file = u();
     offs.push(off);
     fns.push(fn);

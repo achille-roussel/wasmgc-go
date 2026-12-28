@@ -34,7 +34,11 @@ func prepareRemap(in []byte, dir string, opts Options) (*remap, error) {
 	if err != nil {
 		return nil, err
 	}
-	sm, err := pclntab.SourceMap(tab)
+	expanded, err := pclntab.ExpandCalls(tab, in)
+	if err != nil {
+		return nil, err
+	}
+	sm, err := pclntab.SourceMap(expanded)
 	if err != nil {
 		return nil, err
 	}
