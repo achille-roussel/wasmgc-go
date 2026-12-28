@@ -35,7 +35,11 @@ func Module(m *ir.Module, opts Options) ([]byte, error) {
 	if err := g.build(); err != nil {
 		return nil, err
 	}
-	return g.wm.Encode()
+	raw, err := g.wm.Encode()
+	if err != nil {
+		return nil, err
+	}
+	return g.appendPCLN(raw)
 }
 
 // TypeTable is the deterministic intern table of Wasm type indices.
@@ -120,6 +124,15 @@ type gen struct {
 	// syscall/js string bridge fills (Go string ↔ JS string via linear memory).
 	fillJSValueOfString bool
 	fillJSValueToString bool
+	// runtime.stackName / stackFile / stackLookup*: host bytes → Go string.
+	fillStackName       bool
+	fillStackFile       bool
+	fillStackLookupName bool
+	fillStackLookupFile bool
+
+	needPCLN bool
+	pcMarks  []pcMark
+	funcMeta map[uint32]funcMeta
 
 	// Slice/index panic stubs (legacy trap fill; M5 uses EH fills).
 	panicIndexIdx       uint32
@@ -158,6 +171,7 @@ type gen struct {
 func (g *gen) build() error {
 	g.ehFill = map[string]bool{}
 	g.hostImported = map[string]bool{}
+	g.needPCLN = g.detectPCLN()
 	g.scanNeeds()
 	g.scanEHNeeds() // before imports so exit can be imported
 	g.emitPrelude()
@@ -239,7 +253,11 @@ func (g *gen) scanNeeds() {
 						"runtime.HostWrite", "runtime.HostStdinRead", "runtime.HostEnvList",
 						"runtime.fsHas", "runtime.fsOpen", "runtime.envList",
 						"syscall.js.valueOfString", "syscall.js.valueToString",
-						"syscall.js.jsValue", "syscall.js.jsStringCopy":
+						"syscall.js.jsValue", "syscall.js.jsStringCopy",
+						"runtime.stackName", "runtime.stackFile",
+						"runtime.stackLookupName", "runtime.stackLookupFile",
+						"runtime.stackNameBytes", "runtime.stackFileBytes",
+						"runtime.stackLookupNameBytes", "runtime.stackLookupFileBytes":
 						g.needsMemory = true
 						g.needsStringTypes = true
 					}
@@ -278,11 +296,17 @@ func (g *gen) scanNeeds() {
 		"syscall.writeHost", "runtime.getArgString", "runtime.getEnvString",
 		"runtime.HostReadFile", "runtime.HostZoneYear",
 		"syscall.js.valueOfString", "syscall.js.valueToString",
+		"runtime.stackName", "runtime.stackFile",
+		"runtime.stackLookupName", "runtime.stackLookupFile",
 	} {
 		if f := g.m.LookupFunc(name); f != nil && emptyPrintBody(f) {
 			g.needsMemory = true
 			g.needsStringTypes = true
 		}
+	}
+	if g.needPCLN {
+		g.needsMemory = true
+		g.needsStringTypes = true
 	}
 	for _, name := range hostFSFillNames {
 		if f := g.m.LookupFunc(name); f != nil && emptyPrintBody(f) {

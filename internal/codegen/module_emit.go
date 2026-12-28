@@ -92,6 +92,19 @@ var hostImportIR = []struct {
 	{"syscall.js.jsEqual", "js.equal", false},
 	{"syscall.js.jsInstanceOf", "js.instanceOf", false},
 	{"syscall.js.jsMakeFunc", "js.makeFunc", false},
+	// Lazy Error.stack + pclntab traceback (reachability-gated).
+	{"runtime.stackWalk", "runtime.stackWalk", false},
+	{"runtime.stackPC", "runtime.stackPC", false},
+	{"runtime.stackLine", "runtime.stackLine", false},
+	{"runtime.stackEntry", "runtime.stackEntry", false},
+	{"runtime.stackNameBytes", "runtime.stackNameBytes", false},
+	{"runtime.stackFileBytes", "runtime.stackFileBytes", false},
+	{"runtime.stackLookupLine", "runtime.stackLookupLine", false},
+	{"runtime.stackLookupEntry", "runtime.stackLookupEntry", false},
+	{"runtime.stackLookupNameBytes", "runtime.stackLookupNameBytes", false},
+	{"runtime.stackLookupFileBytes", "runtime.stackLookupFileBytes", false},
+	{"runtime.notePanicStack", "runtime.notePanicStack", false},
+	{"runtime.clearPanicStack", "runtime.clearPanicStack", false},
 }
 
 // alwaysSchedImportSigs are Wasm types for the always-on scheduler imports
@@ -178,7 +191,30 @@ func (g *gen) needsHostImport(irName string) bool {
 		vs := g.m.LookupFunc("syscall.js.valueToString")
 		return vs != nil && emptyPrintBody(vs) && g.callsHost("syscall.js.valueToString")
 	}
+	// stack*Bytes helpers are invoked from codegen string fills.
+	if fill := stackBytesFillFor(irName); fill != "" {
+		gs := g.m.LookupFunc(fill)
+		return gs != nil && emptyPrintBody(gs)
+	}
+	// throwPanic / gorecover fills call these when pclntab is emitted.
+	if irName == "runtime.notePanicStack" || irName == "runtime.clearPanicStack" {
+		return g.needPCLN
+	}
 	return false
+}
+
+func stackBytesFillFor(irName string) string {
+	switch irName {
+	case "runtime.stackNameBytes":
+		return "runtime.stackName"
+	case "runtime.stackFileBytes":
+		return "runtime.stackFile"
+	case "runtime.stackLookupNameBytes":
+		return "runtime.stackLookupName"
+	case "runtime.stackLookupFileBytes":
+		return "runtime.stackLookupFile"
+	}
+	return ""
 }
 
 func (g *gen) callsHost(name string) bool {
@@ -361,6 +397,7 @@ func (g *gen) emitFuncBodies() error {
 		if g.hostImported[f.Name] {
 			continue // imports have no code section entry
 		}
+		g.recordFuncEntry(f.Name, f.Pos)
 		switch {
 		case f.Name == "runtime.printstring" && g.fillPrintString:
 			g.wm.AddCode(g.bodyPrintString())
@@ -379,6 +416,18 @@ func (g *gen) emitFuncBodies() error {
 			continue
 		case f.Name == "runtime.getEnvString" && g.fillGetEnvString:
 			g.wm.AddCode(g.bodyGetEnvString())
+			continue
+		case f.Name == "runtime.stackName" && g.fillStackName:
+			g.wm.AddCode(g.bodyStackName())
+			continue
+		case f.Name == "runtime.stackFile" && g.fillStackFile:
+			g.wm.AddCode(g.bodyStackFile())
+			continue
+		case f.Name == "runtime.stackLookupName" && g.fillStackLookupName:
+			g.wm.AddCode(g.bodyStackLookupName())
+			continue
+		case f.Name == "runtime.stackLookupFile" && g.fillStackLookupFile:
+			g.wm.AddCode(g.bodyStackLookupFile())
 			continue
 		case f.Name == "runtime.HostReadFile" && g.fillHostReadFile:
 			g.wm.AddCode(g.bodyHostReadFile())
