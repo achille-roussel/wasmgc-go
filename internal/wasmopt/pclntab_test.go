@@ -45,10 +45,10 @@ func TestOptimizeRemapsPCLNTab(t *testing.T) {
 	for i, idx := range []uint32{leafIdx, rootIdx} {
 		r := ranges[idx-nImport]
 		name := []string{"main.leaf", "main.root"}[i]
-		tab.Funcs = append(tab.Funcs, pclntab.Func{Name: name, Entry: r.InstrStart, File: "a.go", Line: 10 * (i + 1), Flags: pclntab.FuncKeep})
-		tab.Ranges = append(tab.Ranges, pclntab.Range{Start: r.InstrStart, End: r.InstrEnd})
+		tab.Funcs = append(tab.Funcs, pclntab.Func{Name: name, Entry: r.InstrStart - 1, File: "a.go", Line: 10 * (i + 1), Flags: pclntab.FuncKeep})
+		tab.Ranges = append(tab.Ranges, pclntab.Range{Start: r.InstrStart - 1, End: r.InstrEnd})
 		tab.PCs = append(tab.PCs,
-			pclntab.PCEntry{Offset: r.InstrStart, Func: i, File: "a.go", Line: 10 * (i + 1)},
+			pclntab.PCEntry{Offset: r.InstrStart - 1, Func: i, File: "a.go", Line: 10 * (i + 1)},
 			pclntab.PCEntry{Offset: r.InstrStart + 1, Func: i, File: "a.go", Line: 10*(i+1) + 1})
 	}
 	in := wasm.AppendCustomSection(raw, pclntab.SectionName, pclntab.Encode(tab))

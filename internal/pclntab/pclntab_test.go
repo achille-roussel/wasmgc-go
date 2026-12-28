@@ -104,10 +104,10 @@ func TestSourceMapRemap(t *testing.T) {
 	tab := &pclntab.Table{}
 	for i, r := range ranges {
 		name := []string{"main.a", "main.b"}[i]
-		tab.Funcs = append(tab.Funcs, pclntab.Func{Name: name, Entry: r.InstrStart, File: "c:/x.go", Line: 1 + 10*i})
-		tab.Ranges = append(tab.Ranges, pclntab.Range{Start: r.InstrStart, End: r.InstrEnd})
+		tab.Funcs = append(tab.Funcs, pclntab.Func{Name: name, Entry: r.InstrStart - 1, File: "c:/x.go", Line: 1 + 10*i})
+		tab.Ranges = append(tab.Ranges, pclntab.Range{Start: r.InstrStart - 1, End: r.InstrEnd})
 		tab.PCs = append(tab.PCs,
-			pclntab.PCEntry{Offset: r.InstrStart, Func: i, File: "c:/x.go", Line: 1 + 10*i},
+			pclntab.PCEntry{Offset: r.InstrStart - 1, Func: i, File: "c:/x.go", Line: 1 + 10*i},
 			pclntab.PCEntry{Offset: r.InstrStart + 1, Func: i, File: "", Line: 5 + 10*i, Flags: pclntab.PCPanic})
 	}
 	tab.Refs = []int{1}

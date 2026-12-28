@@ -32,9 +32,17 @@ func SourceMap(t *Table) ([]byte, error) {
 	var b strings.Builder
 	var prevCol, prevSrc, prevLine int
 	first := true
-	for _, pc := range t.PCs {
+	for i, pc := range t.PCs {
 		if pc.Offset >= SyntheticBase {
 			continue
+		}
+		if pc.Offset == t.Funcs[pc.Func].Entry {
+			// Entry PCs sit on the locals declaration; mark the first
+			// instruction instead so wasm-opt carries the function identity.
+			pc.Offset++
+			if i+1 < len(t.PCs) && t.PCs[i+1].Offset == pc.Offset {
+				continue
+			}
 		}
 		k := key{pc.Func, pc.File, pc.Flags}
 		src, ok := ids[k]
@@ -146,24 +154,16 @@ func Remap(orig *Table, outMap, module []byte) (*Table, error) {
 		if start == h {
 			continue
 		}
-		t.Ranges = append(t.Ranges, Range{c.InstrStart, c.InstrEnd})
-		// The function owning most of this body gets the body's start as entry.
-		counts := map[int]int{}
+		start0 := c.InstrStart - 1
+		t.Ranges = append(t.Ranges, Range{start0, c.InstrEnd})
+		// The function that starts this body gets the body's start as entry.
 		owner := hits[start].Func
-		for _, pc := range hits[start:h] {
-			counts[pc.Func]++
-			if counts[pc.Func] > counts[owner] {
-				owner = pc.Func
-			}
-		}
 		if entry[owner] == 0 || entry[owner]&0x80000000 != 0 {
-			entry[owner] = c.InstrStart
+			entry[owner] = start0
 		}
 		last := len(t.PCs)
-		if head := hits[start]; head.Offset > c.InstrStart {
-			f := t.Funcs[head.Func]
-			t.PCs = append(t.PCs, PCEntry{Offset: c.InstrStart, Func: head.Func, File: f.File, Line: f.Line})
-		}
+		head := t.Funcs[hits[start].Func]
+		t.PCs = append(t.PCs, PCEntry{Offset: start0, Func: hits[start].Func, File: head.File, Line: head.Line})
 		for _, pc := range hits[start:h] {
 			if entry[pc.Func] == 0 {
 				entry[pc.Func] = pc.Offset | 0x80000000

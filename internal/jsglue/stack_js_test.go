@@ -38,10 +38,10 @@ func TestStackHost(t *testing.T) {
 	tab := &pclntab.Table{Refs: []int{0}}
 	for i, r := range ranges {
 		name := []string{"main.leaf", "main.main"}[i]
-		tab.Funcs = append(tab.Funcs, pclntab.Func{Name: name, Entry: r.InstrStart, File: "/src/main.go", Line: 10 * (i + 1)})
-		tab.Ranges = append(tab.Ranges, pclntab.Range{Start: r.InstrStart, End: r.InstrEnd})
+		tab.Funcs = append(tab.Funcs, pclntab.Func{Name: name, Entry: r.InstrStart - 1, File: "/src/main.go", Line: 10 * (i + 1)})
+		tab.Ranges = append(tab.Ranges, pclntab.Range{Start: r.InstrStart - 1, End: r.InstrEnd})
 		tab.PCs = append(tab.PCs,
-			pclntab.PCEntry{Offset: r.InstrStart, Func: i, File: "/src/main.go", Line: 10 * (i + 1)},
+			pclntab.PCEntry{Offset: r.InstrStart - 1, Func: i, File: "/src/main.go", Line: 10 * (i + 1)},
 			pclntab.PCEntry{Offset: r.InstrStart + 1, Func: i, File: "/src/other.go", Line: 10*(i+1) + 2})
 	}
 	tab.AddSynthetic(pclntab.Func{Name: "runtime.Callers", File: "r", Line: 1, Flags: pclntab.FuncCallers})

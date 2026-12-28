@@ -58,7 +58,7 @@ const (
 // Func is a Go function described by the table.
 type Func struct {
 	Name  string
-	Entry uint32 // entry PC
+	Entry uint32 // entry PC: the byte before the function's first instruction
 	File  string
 	Line  int
 	Flags uint32

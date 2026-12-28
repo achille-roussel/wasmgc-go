@@ -124,10 +124,6 @@ func (fe *funcEmitter) markCall(in *ir.Instr) {
 	if pos.Line <= 0 {
 		pos = fe.fn.Pos
 	}
-	if len(fe.enc.Bytes()) == 0 {
-		// Keep the entry PC mapped to the function declaration.
-		fe.enc.Nop()
-	}
 	fe.pc.marks = append(fe.pc.marks, pcMark{off: uint32(len(fe.enc.Bytes())), pos: pos, flags: flags})
 }
 
@@ -179,16 +175,12 @@ func (g *gen) appendPCLN(raw []byte) ([]byte, error) {
 			byName[pf.fn.GoName] = fi
 		}
 		pos := pf.fn.Pos
-		t.Funcs = append(t.Funcs, pclntab.Func{Name: pf.fn.GoName, Entry: r.InstrStart, File: pos.File, Line: pos.Line, Flags: flags})
-		t.Ranges = append(t.Ranges, pclntab.Range{Start: r.InstrStart, End: r.InstrEnd})
-		t.PCs = append(t.PCs, pclntab.PCEntry{Offset: r.InstrStart, Func: fi, File: pos.File, Line: pos.Line})
+		entry := r.InstrStart - 1
+		t.Funcs = append(t.Funcs, pclntab.Func{Name: pf.fn.GoName, Entry: entry, File: pos.File, Line: pos.Line, Flags: flags})
+		t.Ranges = append(t.Ranges, pclntab.Range{Start: entry, End: r.InstrEnd})
+		t.PCs = append(t.PCs, pclntab.PCEntry{Offset: entry, Func: fi, File: pos.File, Line: pos.Line})
 		for _, m := range pf.marks {
-			e := pclntab.PCEntry{Offset: r.InstrStart + m.off, Func: fi, File: m.pos.File, Line: m.pos.Line, Flags: m.flags}
-			if last := &t.PCs[len(t.PCs)-1]; last.Offset == e.Offset {
-				*last = e
-				continue
-			}
-			t.PCs = append(t.PCs, e)
+			t.PCs = append(t.PCs, pclntab.PCEntry{Offset: r.InstrStart + m.off, Func: fi, File: m.pos.File, Line: m.pos.Line, Flags: m.flags})
 		}
 	}
 
