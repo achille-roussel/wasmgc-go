@@ -1036,6 +1036,27 @@ func TestM7MutexE2E(t *testing.T) {
 	runM7(t, "m7_mutex", "1\n", "", 0)
 }
 
+func TestSemaUncontendedE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runOsProgram(t, "sema_uncontended", "ok\n", nil, nil)
+}
+
+func TestSemaContendedE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runOsProgram(t, "sema_contended", "ok\n", nil, nil)
+}
+
+func TestSemaStolenWakeupE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runOsProgram(t, "sema_stolen", "ok\n", nil, nil)
+}
+
 func TestM7DeadlockE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
