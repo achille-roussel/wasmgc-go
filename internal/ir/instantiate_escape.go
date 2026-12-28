@@ -543,7 +543,7 @@ var reflectTypeInspectMethods = []string{
 	"Kind", "String", "Name", "PkgPath", "Size", "Align", "FieldAlign",
 	"NumMethod", "NumField", "NumIn", "NumOut", "Len", "ChanDir", "Bits",
 	"Comparable", "Elem", "Key", "Field", "In", "Out", "Method",
-	"AssignableTo", "ConvertibleTo", "Implements", "equal",
+	"AssignableTo", "ConvertibleTo", "Implements", "Equal",
 }
 
 func isReflectTypeInspectMethod(name string) bool {
