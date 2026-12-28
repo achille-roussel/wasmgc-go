@@ -656,26 +656,48 @@ func fieldHelperTypeReachable(s *InstantiatedSet, enc string) bool {
 	if key := decodeFieldHelperKey(enc); typeReflectReachable(s, key) || typeForInspectedReachable(s, key) {
 		return true
 	}
-	match := func(set map[string]bool) bool {
+	return s.sanitizedFieldKeySet()[enc]
+}
+
+// sanitizedFieldKeySet returns the lazy-cached set of sanitizeTypeKey results
+// for every candidate spelling of ReflectReachable / TypeForInspectedKeys
+// (and Instantiated when ReflectReachable is nil). Same candidates as the
+// former O(H×K) scan in fieldHelperTypeReachable.
+func (s *InstantiatedSet) sanitizedFieldKeySet() map[string]bool {
+	if s == nil {
+		return nil
+	}
+	if s.sanitizedFieldKeys != nil {
+		return s.sanitizedFieldKeys
+	}
+	out := map[string]bool{}
+	addSet := func(set map[string]bool) {
 		for k := range set {
-			for _, cand := range []string{k, strings.TrimPrefix(k, "*"), normalizeTypeForKey(k), normalizeTypeForKey(strings.TrimPrefix(k, "*"))} {
+			for _, cand := range []string{
+				k,
+				strings.TrimPrefix(k, "*"),
+				normalizeTypeForKey(k),
+				normalizeTypeForKey(strings.TrimPrefix(k, "*")),
+			} {
 				if cand == "" {
 					continue
 				}
-				if sanitizeTypeKey(cand) == enc || sanitizeTypeKey(strings.TrimPrefix(cand, "*")) == enc {
-					return true
+				out[sanitizeTypeKey(cand)] = true
+				if t := strings.TrimPrefix(cand, "*"); t != cand {
+					if t != "" {
+						out[sanitizeTypeKey(t)] = true
+					}
 				}
 			}
 		}
-		return false
 	}
-	if match(s.ReflectReachable) || match(s.TypeForInspectedKeys) {
-		return true
+	addSet(s.ReflectReachable)
+	addSet(s.TypeForInspectedKeys)
+	if s.ReflectReachable == nil {
+		addSet(s.Instantiated)
 	}
-	if s.ReflectReachable == nil && match(s.Instantiated) {
-		return true
-	}
-	return false
+	s.sanitizedFieldKeys = out
+	return out
 }
 
 func typeForInspectedReachable(s *InstantiatedSet, key string) bool {
@@ -686,21 +708,55 @@ func typeForInspectedReachable(s *InstantiatedSet, key string) bool {
 }
 
 // sanitizeTypeKey mirrors desc.Sanitize for matching $go.fieldType.* suffixes.
+// Single-pass Builder matching the historical chained ReplaceAll semantics,
+// including ]-deletion creating adjacent "{}" → "empty".
 func sanitizeTypeKey(s string) string {
-	s = strings.ReplaceAll(s, "*", "ptr_")
-	s = strings.ReplaceAll(s, "[", "arr_")
-	s = strings.ReplaceAll(s, "]", "")
-	s = strings.ReplaceAll(s, ".", "_")
-	s = strings.ReplaceAll(s, "/", "_")
-	s = strings.ReplaceAll(s, " ", "_")
-	s = strings.ReplaceAll(s, "{}", "empty")
-	s = strings.ReplaceAll(s, "{", "_")
-	s = strings.ReplaceAll(s, "}", "_")
-	s = strings.ReplaceAll(s, "(", "_")
-	s = strings.ReplaceAll(s, ")", "_")
-	s = strings.ReplaceAll(s, ",", "_")
-	s = strings.ReplaceAll(s, "$", "_")
-	return s
+	if s == "" || !typeKeyNeedsSanitize(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '*':
+			b.WriteString("ptr_")
+		case '[':
+			b.WriteString("arr_")
+		case ']':
+			// deleted (same as ReplaceAll(s, "]", ""))
+		case '.', '/', ' ', '(', ')', ',', '$':
+			b.WriteByte('_')
+		case '{':
+			// Chained ReplaceAll deletes "]" before "{}" → "empty", so
+			// "{]+}" in the input becomes empty. Scan ahead over only "]".
+			j := i + 1
+			for j < len(s) && s[j] == ']' {
+				j++
+			}
+			if j < len(s) && s[j] == '}' {
+				b.WriteString("empty")
+				i = j
+			} else {
+				b.WriteByte('_')
+			}
+		case '}':
+			b.WriteByte('_')
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func typeKeyNeedsSanitize(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '*', '[', ']', '.', '/', ' ', '{', '}', '(', ')', ',', '$':
+			return true
+		}
+	}
+	return false
 }
 
 // fieldHelperTypeKey maps $go.fieldType.time_Time → time.Time.

@@ -107,6 +107,13 @@ type InstantiatedSet struct {
 	// [N]T / map[K]V — Kind folds must not blank makeArray/makeMap when live.
 	ReflectArrayOf bool
 	ReflectMapOf   bool
+
+	// sanitizedFieldKeys caches sanitizeTypeKey variants of ReflectReachable
+	// and TypeForInspectedKeys (plus Instantiated when ReflectReachable is
+	// nil) for O(1) fieldHelperTypeReachable lookups. Populated lazily on
+	// first use; those maps are not mutated after AnalyzeInstantiatedTypes
+	// returns this set.
+	sanitizedFieldKeys map[string]bool
 }
 
 // AnalyzeInstantiatedTypes computes Instantiated from export-reachable IR.
