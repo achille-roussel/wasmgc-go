@@ -551,25 +551,6 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 	}
 	// DA body + proofAddrTaken before lowering (see pkg.go).
 	child.setDABody(lit.Body)
-	traceClos := fl.pkg != nil && fl.pkg.traceCaller && child.funcBodyNeedsCallerFrame(lit.Body)
-	if traceClos {
-		// Match named funcs: seed tracking from the literal's pushFrame meta.
-		file, line := "?", 1
-		if child.fset != nil && lit.Body != nil {
-			posPos := lit.Body.Rbrace
-			if !posPos.IsValid() {
-				posPos = lit.Pos()
-			}
-			pos := child.fset.Position(posPos)
-			if pos.Filename != "" {
-				file = pos.Filename
-			}
-			if pos.Line > 0 {
-				line = pos.Line
-			}
-		}
-		child.initCallerFramePos(file, line)
-	}
 	body, err := child.stmtBlock(lit.Body)
 	if err != nil {
 		return err
@@ -656,34 +637,10 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		n := len(preamble)
 		seq.Stmts = append(seq.Stmts[:n:n], append(captureCellSyncs, seq.Stmts[n:]...)...)
 	}
-	if traceClos {
-		// Insert push AFTER preamble (recoverPrologue must capture
-		// recoverOk before any Call) but BEFORE applyDeferPass rewrites
-		// the body into try/return paths (so n stays meaningful).
-		push := child.callerPushStmtLit(lit, name)
-		n := len(preamble) + len(captureCellSyncs)
-		if n > len(seq.Stmts) {
-			n = len(seq.Stmts)
-		}
-		seq.Stmts = append(seq.Stmts[:n:n], append([]ir.Stmt{push}, seq.Stmts[n:]...)...)
-	}
 	if child.hasDefer {
 		seq, err = child.applyDeferPass(seq)
 		if err != nil {
 			return err
-		}
-	}
-	if traceClos {
-		// Push was inserted before applyDeferPass. Pop on every normal
-		// return, matching wrapCallerTrace for named functions. Without
-		// this, a traced closure leaks one caller frame per call.
-		pop := []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.popFrame"}}}
-		seq = child.rewriteReturns(seq, pop)
-		if !endsWithReturn(seq) && !endsWithUnreachable(seq) {
-			seq.Stmts = append(seq.Stmts, pop...)
-			if len(child.results) == 0 {
-				seq.Stmts = append(seq.Stmts, &ir.Return{})
-			}
 		}
 	}
 	fn := &ir.Func{
@@ -692,6 +649,7 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		Results: child.results,
 		Body:    seq,
 		Locals:  append(child.namedResults, child.extraLocals...),
+		Pos:     child.litFuncPos(lit),
 	}
 	if child.allowVar != nil {
 		fn.Locals = append(fn.Locals, child.allowVar)

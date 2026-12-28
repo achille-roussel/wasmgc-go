@@ -263,6 +263,7 @@ func (l *pkgLower) finishLowerFunc(fl *funcLower, fd *ast.FuncDecl) (*ir.Func, e
 		Results: fl.results,
 		Body:    seq,
 		Locals:  locals,
+		Pos:     fl.funcPos(fd),
 	}, nil
 }
 

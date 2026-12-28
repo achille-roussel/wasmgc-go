@@ -685,6 +685,7 @@ func (fl *funcLower) emitRangeYieldBody(name string, s *ast.RangeStmt, yieldSig 
 		Results: child.results,
 		Body:    bodySeq,
 		Locals:  append(child.namedResults, child.extraLocals...),
+		Pos:     child.goPos(s.Pos()),
 	}
 	if child.allowVar != nil {
 		fn.Locals = append(fn.Locals, child.allowVar)

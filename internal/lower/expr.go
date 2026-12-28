@@ -16,6 +16,17 @@ import (
 // expr lowers e to an IR expression. want is a hint for untyped constants.
 // stmts are preamble statements (e.g. short-circuit materialization).
 func (fl *funcLower) expr(e ast.Expr, want ir.Type) (ir.Expr, []ir.Stmt, error) {
+	ex, stmts, err := fl.exprLower(e, want)
+	if err != nil {
+		return ex, stmts, err
+	}
+	p := fl.goPos(exprAttrPos(e))
+	fl.attachPosExpr(ex, p)
+	fl.attachPosStmts(stmts, p)
+	return ex, stmts, nil
+}
+
+func (fl *funcLower) exprLower(e ast.Expr, want ir.Type) (ir.Expr, []ir.Stmt, error) {
 	switch e := e.(type) {
 	case *ast.BasicLit:
 		return fl.basicLit(e, want)

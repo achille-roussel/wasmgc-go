@@ -401,7 +401,6 @@ func (fl *funcLower) selectStmt(s *ast.SelectStmt) ([]ir.Stmt, error) {
 	defer func() {
 		fl.nonNullBranchBase = nil
 		fl.clearNonNullProofs()
-		fl.invalidateFramePos()
 	}()
 
 	var build func(i int) (ir.Region, error)
@@ -410,7 +409,6 @@ func (fl *funcLower) selectStmt(s *ast.SelectStmt) ([]ir.Stmt, error) {
 			return &ir.Seq{}, nil
 		}
 		fl.restoreNonNull(fl.nonNullBranchBase)
-		fl.invalidateFramePos()
 		meta := casesMeta[i]
 		body := &ir.Seq{}
 		// Fresh cells for DEFINE recv vars each time this case runs so
