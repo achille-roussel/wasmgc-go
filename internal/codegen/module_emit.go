@@ -52,6 +52,7 @@ var hostImportIR = []struct {
 	{"runtime.clearTimer", "runtime.clearTimer", false},
 	{"runtime.walltime", "runtime.walltime", false},
 	{"runtime.nanotime", "runtime.nanotime", false},
+	{"runtime.objId", "runtime.objId", false},
 	{"runtime.getArgc", "runtime.getArgc", false},
 	{"runtime.getArg", "runtime.getArg", false},
 	{"runtime.getEnv", "runtime.getEnv", false},
@@ -128,6 +129,9 @@ func (g *gen) emitSchedImports() error {
 			results, err := g.valTypes(f.Results)
 			if err != nil {
 				return fmt.Errorf("codegen: import %s results: %w", h.irName, err)
+			}
+			if h.irName == "runtime.objId" {
+				params = []wasm.ValType{wasm.ExternRef()}
 			}
 			ty = g.internFuncType(params, results)
 		} else if h.always {

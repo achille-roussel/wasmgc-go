@@ -652,6 +652,7 @@ func (e *Encoder) ArraySet(typeIdx uint32) *Encoder {
 	return e.gc(GCArraySet).u32(typeIdx)
 }
 func (e *Encoder) ArrayLen() *Encoder { return e.gc(GCArrayLen) }
+func (e *Encoder) ExternConvertAny() *Encoder { return e.gc(GCExternConvertAny) }
 func (e *Encoder) ArrayCopy(dstType, srcType uint32) *Encoder {
 	return e.gc(GCArrayCopy).u32(dstType).u32(srcType)
 }

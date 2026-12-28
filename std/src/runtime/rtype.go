@@ -137,7 +137,7 @@ func ReflectMapPairs(data unsafe.Pointer) (keys, vals []any) {
 	keys = make([]any, 0, n)
 	vals = make([]any, 0, n)
 	for i := 0; i < len(h.ctrl); i++ {
-		if h.ctrl[i] == ctrlFull {
+		if ctrlFull(h.ctrl[i]) {
 			keys = append(keys, h.keys[i])
 			vals = append(vals, h.vals[i])
 		}

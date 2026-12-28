@@ -175,15 +175,15 @@ func (fl *funcLower) mapIndexCommaOk(s *ast.AssignStmt, e *ast.IndexExpr, out []
 		Op:   ir.OpMapGet,
 		Type: valTy,
 		Str:  "ok",
+		I32:  1, // comma-ok
 		Args: []ir.Expr{m, key},
 	}
 	if elemT != nil {
 		in.Global = desc.TypeKey(elemT)
 		in.Field = mapElemBoxKind(elemT)
 	}
-	if keyT != nil && in.Str == "ok" {
-		// Preserve comma-ok marker; key type rides on a side channel via Field prefix.
-		_ = keyT
+	if keyT != nil {
+		in.Str = desc.TypeKey(keyT)
 	}
 	vt := fl.newTemp(valTy)
 	ot := fl.newTemp(ir.TypeI32)

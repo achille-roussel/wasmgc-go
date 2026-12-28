@@ -696,6 +696,49 @@ func TestM6MapKeysE2E(t *testing.T) {
 	runM6(t, "m6_map_keys", "1\n2\n1\n8\n1\n9\n3\n4\n1\n11\n12\n")
 }
 
+func TestM6MapHashPtrE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM6(t, "m6_map_hash_ptr", "10\n20\n30\n3\n100\n200\n300\n100\n42\n")
+}
+
+func TestM6MapHashIfaceE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM6(t, "m6_map_hash_iface", "10\n20\n30\n3\n10\n40\n70\npanic\n")
+}
+
+func TestM6MapHashUnhashableE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	const pre = "runtime error: hash of unhashable type "
+	runM6(t, "m6_map_hash_unhashable", pre+"main.T\n"+pre+"main.A\n"+pre+"[1][]int\n"+pre+"main.T\n"+pre+"main.A\n")
+}
+
+func TestM6MapHashStructE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM6(t, "m6_map_hash_struct", "1\n8\n8\n12\n1\n2\n1\n2\nnotfound\n3\n1\n6\n")
+}
+
+func TestM6MapHashTombE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM6(t, "m6_map_hash_tomb", "1000\n999500\n0\n")
+}
+
+func TestM6MapHashLargeE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	runM6(t, "m6_map_hash_large", "50000\n0\n")
+}
+
 func runM6(t *testing.T, name, wantStdout string) {
 	t.Helper()
 	runM6Exit(t, name, 0, wantStdout, "")
