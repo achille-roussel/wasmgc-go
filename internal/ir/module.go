@@ -18,6 +18,9 @@ type Module struct {
 	// desc.Populate passes. The first pass may stub them before RuntimeOps
 	// makes SliceOf/PointerTo reachable; a later pass restores the bodies.
 	DynHelperBodies map[string]*Func
+	// FuncPCRefs maps function-value PC ids (runtime.registerFuncPC) to
+	// Go function names.
+	FuncPCRefs []string
 }
 
 // Global is a module-level mutable or immutable value.
@@ -46,6 +49,10 @@ type Func struct {
 	// HasDispatch is set when Body contains a Dispatch region.
 	HasDispatch bool
 	Pos         Pos
+	// GoName is the Go-style function name reported by stack traces
+	// (e.g. "main.main.func1"). Empty for compiler-generated helpers,
+	// which are omitted from tracebacks.
+	GoName string
 
 	// Locals collected from var declarations in the body (not including params).
 	// Filled by the parser / lowerer; the verifier checks consistency.

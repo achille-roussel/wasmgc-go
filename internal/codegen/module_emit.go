@@ -31,6 +31,7 @@ func (g *gen) emitImports() error {
 	if err := g.emitSchedImports(); err != nil {
 		return err
 	}
+	g.emitStackImports()
 	return nil
 }
 
@@ -92,6 +93,10 @@ var hostImportIR = []struct {
 	{"syscall.js.jsEqual", "js.equal", false},
 	{"syscall.js.jsInstanceOf", "js.instanceOf", false},
 	{"syscall.js.jsMakeFunc", "js.makeFunc", false},
+	{"runtime.stackWalk", "runtime.stackWalk", false},
+	{"runtime.stackPC", "runtime.stackPC", false},
+	{"runtime.stackLookup", "runtime.stackLookup", false},
+	{"runtime.stackLine", "runtime.stackLine", false},
 }
 
 // alwaysSchedImportSigs are Wasm types for the always-on scheduler imports
@@ -377,6 +382,12 @@ func (g *gen) emitFuncBodies() error {
 		case f.Name == "runtime.getArgString" && g.fillGetArgString:
 			g.wm.AddCode(g.bodyGetArgString())
 			continue
+		case f.Name == "runtime.registerFuncPC" && g.pcln != nil && len(f.Params) == 1:
+			g.wm.AddCode(g.bodyRegisterFuncPC())
+			continue
+		case f.Name == "runtime.stackStr" && g.pcln != nil && g.pcln.strImport:
+			g.wm.AddCode(g.bodyHostString(g.funcs["runtime.stackStrBytes"]))
+			continue
 		case f.Name == "runtime.getEnvString" && g.fillGetEnvString:
 			g.wm.AddCode(g.bodyGetEnvString())
 			continue
@@ -557,6 +568,9 @@ func (g *gen) emitNames() {
 
 func (g *gen) emitFunc(f *ir.Func) (wasm.Code, error) {
 	fe := newFuncEmitter(g, f)
+	if g.pcln != nil {
+		fe.pc = g.pcln.begin(f)
+	}
 	if err := fe.emit(); err != nil {
 		return wasm.Code{}, fmt.Errorf("codegen: func %s: %w", f.Name, err)
 	}

@@ -123,7 +123,7 @@ func lowerLoadPackage(mod *ir.Module, md *meta, pkg *load.Package, tab *mono.Tab
 	}
 	desc.AssignVargen(nil, pkg.Syntax, pkg.Info)
 	l := &pkgLower{
-		fset:  fset, // needed for Caller frame file:line
+		fset:  fset, // needed for ir.Pos / //line
 		files: pkg.Syntax,
 		pkg:   pkg.Types,
 		info:  pkg.Info,
@@ -284,6 +284,7 @@ type meta struct {
 	finished  bool
 	closSeq   int
 	cellVars  map[types.Object]bool
+	pcRefs    map[string]int
 	needsEH     bool // set when any function uses defer/panic/recover
 	needsSched  bool // set when go / chan / select / park may be needed
 	needsMaps   bool // set when map ops may be needed (M6)

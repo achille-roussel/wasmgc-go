@@ -54,6 +54,9 @@ type funcEmitter struct {
 
 	// label stack for nested regions (innermost = depth 0)
 	labels []string
+
+	pc         *pcFunc // nil unless this function is recorded in the pclntab
+	inPanicHdl bool
 }
 
 func newFuncEmitter(g *gen, f *ir.Func) *funcEmitter {
@@ -969,11 +972,17 @@ func (fe *funcEmitter) emitInstr(in *ir.Instr) error {
 		if !ok {
 			return fmt.Errorf("call unknown function %s", in.Func)
 		}
+		if fe.pc != nil {
+			fe.markCall(in)
+		}
 		fe.enc.Call(idx)
 	case ir.OpCallRef:
 		ty, err := fe.g.typeIndexOf(in.Type)
 		if err != nil {
 			return err
+		}
+		if fe.pc != nil {
+			fe.markCall(in)
 		}
 		fe.enc.CallRef(ty)
 	case ir.OpDrop:

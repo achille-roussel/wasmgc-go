@@ -378,8 +378,10 @@ func TestM5TypeSwitchCaptureE2E(t *testing.T) {
 	runM2(t, "typeswitch_capture", "ok\n", 8192)
 }
 
-// TestFramePosLinesE2E checks exact Caller / panic line numbers after
-// setFramePos elision (same-line dedup, pure-stmt skip, loop header rebind).
+const framePosLinesWant = "same-line ok\nmulti ok\nloop ok\nbounds ok\nnil ok\niface-eq ok\nrange-expr ok\ncontinue-post ok\npromo ok\nrangefunc ok\niface-switch ok\n"
+
+// TestFramePosLinesE2E checks exact Caller / panic line numbers resolved
+// through the pclntab.
 func TestFramePosLinesE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
@@ -408,7 +410,7 @@ func TestFramePosLinesE2E(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("run: %v\nstdout=%q stderr=%q", err, stdout.String(), stderr.String())
 	}
-	want := "same-line ok\nmulti ok\nloop ok\nbounds ok\nnil ok\niface-eq ok\nrange-expr ok\ncontinue-post ok\npromo ok\nrangefunc ok\niface-switch ok\n"
+	want := framePosLinesWant
 	if stdout.String() != want {
 		t.Fatalf("stdout %q, want %q\nstderr=%q", stdout.String(), want, stderr.String())
 	}
@@ -476,11 +478,8 @@ func findBug348(t *testing.T) string {
 	return ""
 }
 
-// TestCallerFrameRingE2E: tracing every call used to append one frameTab
-// entry per call. Past 1<<26 entries, append panicked with slice bounds.
-// go/types calls runtime.Caller, so compiling with the Wasm compiler traces
-// go/types and hits that cap. The ring keeps call-frame storage bounded,
-// and a deferred closure must pop its frame.
+// TestCallerFrameRingE2E: many calls and deferred closures must leave the
+// reported call stack intact.
 func TestCallerFrameRingE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")

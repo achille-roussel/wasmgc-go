@@ -435,13 +435,7 @@ func freeVars(body *ast.BlockStmt, info *types.Info, outer map[types.Object]*ir.
 
 func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Signature, closName string, caps []captureInfo) error {
 	fl.litSeq++
-	parent := fl.callerGoName
-	if parent == "" {
-		parent = simplifyFuncName(fl.obj)
-	}
-	if parent == "" {
-		parent = "main.main"
-	}
+	parent := fl.goFuncName()
 	goName := parent + ".func" + strconv.Itoa(fl.litSeq)
 	child := &funcLower{
 		pkg:          fl.pkg,
@@ -551,25 +545,6 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 	}
 	// DA body + proofAddrTaken before lowering (see pkg.go).
 	child.setDABody(lit.Body)
-	traceClos := fl.pkg != nil && fl.pkg.traceCaller && child.funcBodyNeedsCallerFrame(lit.Body)
-	if traceClos {
-		// Match named funcs: seed tracking from the literal's pushFrame meta.
-		file, line := "?", 1
-		if child.fset != nil && lit.Body != nil {
-			posPos := lit.Body.Rbrace
-			if !posPos.IsValid() {
-				posPos = lit.Pos()
-			}
-			pos := child.fset.Position(posPos)
-			if pos.Filename != "" {
-				file = pos.Filename
-			}
-			if pos.Line > 0 {
-				line = pos.Line
-			}
-		}
-		child.initCallerFramePos(file, line)
-	}
 	body, err := child.stmtBlock(lit.Body)
 	if err != nil {
 		return err
@@ -656,34 +631,11 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		n := len(preamble)
 		seq.Stmts = append(seq.Stmts[:n:n], append(captureCellSyncs, seq.Stmts[n:]...)...)
 	}
-	if traceClos {
-		// Insert push AFTER preamble (recoverPrologue must capture
-		// recoverOk before any Call) but BEFORE applyDeferPass rewrites
-		// the body into try/return paths (so n stays meaningful).
-		push := child.callerPushStmtLit(lit, name)
-		n := len(preamble) + len(captureCellSyncs)
-		if n > len(seq.Stmts) {
-			n = len(seq.Stmts)
-		}
-		seq.Stmts = append(seq.Stmts[:n:n], append([]ir.Stmt{push}, seq.Stmts[n:]...)...)
-	}
 	if child.hasDefer {
+		child.deferPos = child.endPos(lit.Body, lit.Pos())
 		seq, err = child.applyDeferPass(seq)
 		if err != nil {
 			return err
-		}
-	}
-	if traceClos {
-		// Push was inserted before applyDeferPass. Pop on every normal
-		// return, matching wrapCallerTrace for named functions. Without
-		// this, a traced closure leaks one caller frame per call.
-		pop := []ir.Stmt{&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.popFrame"}}}
-		seq = child.rewriteReturns(seq, pop)
-		if !endsWithReturn(seq) && !endsWithUnreachable(seq) {
-			seq.Stmts = append(seq.Stmts, pop...)
-			if len(child.results) == 0 {
-				seq.Stmts = append(seq.Stmts, &ir.Return{})
-			}
 		}
 	}
 	fn := &ir.Func{
@@ -692,6 +644,8 @@ func (fl *funcLower) emitClosBody(name string, lit *ast.FuncLit, sig *types.Sign
 		Results: child.results,
 		Body:    seq,
 		Locals:  append(child.namedResults, child.extraLocals...),
+		Pos:     child.goPos(lit.Pos()),
+		GoName:  goName,
 	}
 	if child.allowVar != nil {
 		fn.Locals = append(fn.Locals, child.allowVar)
@@ -785,10 +739,7 @@ func goRuntimeFuncName(fn *types.Func) string {
 	if fn.Pkg() == nil {
 		return fn.Name()
 	}
-	if fn.Type().(*types.Signature).Recv() != nil {
-		return methodIRName(fn)
-	}
-	return fn.Pkg().Name() + "." + fn.Name()
+	return simplifyFuncName(fn)
 }
 
 // topLevelFuncValue builds an empty-capture closure for a known function.
@@ -820,11 +771,21 @@ func (fl *funcLower) topLevelFuncValue(fn *types.Func) (ir.Expr, []ir.Stmt, erro
 	}
 	fl.pkg.ensureClosNamed()
 	name := goRuntimeFuncName(fn)
+	md := fl.pkg.meta
+	if md.pcRefs == nil {
+		md.pcRefs = map[string]int{}
+	}
+	id, ok := md.pcRefs[name]
+	if !ok {
+		id = len(fl.mod.FuncPCRefs)
+		md.pcRefs[name] = id
+		fl.mod.FuncPCRefs = append(fl.mod.FuncPCRefs, name)
+	}
 	pcTmp := fl.newVar("fnpc", ir.TypeI32) // preamble VarDef via extraLocals
 	stmts := []ir.Stmt{
 		&ir.Assign{Lhs: []ir.Dest{{Name: pcTmp.Name, Var: pcTmp}}, Rhs: &ir.Instr{
 			Op: ir.OpCall, Func: "runtime.registerFuncPC",
-			Args: []ir.Expr{&ir.Instr{Op: ir.OpStringLit, Str: name}},
+			Args: []ir.Expr{fl.i32const(int64(id))},
 		}},
 	}
 	named := &ir.Instr{
@@ -1699,6 +1660,16 @@ func (l *pkgLower) emitIfaceMethodClosWrapper(wrapper string, fn *types.Func, if
 
 // callFuncValue emits call_ref through a func value.
 func (fl *funcLower) callFuncValue(e *ast.CallExpr, sig *types.Signature) (ir.Expr, []ir.Stmt, error) {
+	ex, stmts, err := fl.callFuncValueLower(e, sig)
+	if err == nil {
+		p := fl.goPos(callAttrPos(e))
+		attachPosExpr(ex, p)
+		attachPosStmts(stmts, p)
+	}
+	return ex, stmts, err
+}
+
+func (fl *funcLower) callFuncValueLower(e *ast.CallExpr, sig *types.Signature) (ir.Expr, []ir.Stmt, error) {
 	fl.pkg.ensureClosBase()
 	clos, stmts, err := fl.expr(e.Fun, &ir.Ref{Null: true, Named: closBaseName})
 	if err != nil {

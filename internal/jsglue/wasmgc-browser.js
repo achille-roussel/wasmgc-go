@@ -794,6 +794,217 @@ function copyOut(mem, bytes, outPtr, max) {
   return bytes.length | 0;
 }
 
+// Lazy Error.stack capture and wasmgc.pclntab lookup (internal/pclntab).
+const wasmFrameRE = /wasm-function\[\d+\]:0x([0-9a-fA-F]+)/;
+
+function captureWasmPCs() {
+  const prev = Error.stackTraceLimit;
+  let stack;
+  try {
+    Error.stackTraceLimit = 1000;
+    stack = new Error().stack;
+  } finally {
+    Error.stackTraceLimit = prev;
+  }
+  const pcs = [];
+  if (!stack) return pcs;
+  for (const line of String(stack).split("\n")) {
+    const m = wasmFrameRE.exec(line);
+    if (m) pcs.push(parseInt(m[1], 16) >>> 0);
+  }
+  return pcs;
+}
+
+function decodePclntab(buf) {
+  const b = new Uint8Array(buf);
+  if (b.length < 5 || b[0] !== 0x57 || b[1] !== 0x50 || b[2] !== 0x43 || b[3] !== 0x4c || b[4] !== 1) {
+    return null;
+  }
+  let p = 5;
+  const u = () => {
+    let v = 0, m = 1, c;
+    do {
+      c = b[p++];
+      v += (c & 0x7f) * m;
+      m *= 128;
+    } while (c & 0x80);
+    return v;
+  };
+  const zz = (z) => (z % 2 ? -Math.ceil(z / 2) : z / 2);
+  const dec = new TextDecoder();
+  const strs = [];
+  let prev = new Uint8Array(0);
+  for (let n = u(); n > 0; n--) {
+    const k = u(), len = u();
+    const s = new Uint8Array(k + len);
+    s.set(prev.subarray(0, k));
+    s.set(b.subarray(p, p + len), k);
+    p += len;
+    strs.push(dec.decode(s));
+    prev = s;
+  }
+  const funcs = [];
+  const synth = {};
+  let ni = 0, entry = 0, fi = 0, fl = 0;
+  for (let n = u(); n > 0; n--) {
+    ni += zz(u());
+    entry += zz(u());
+    fi += zz(u());
+    fl += zz(u());
+    const flags = u();
+    funcs.push({ name: strs[ni], entry, file: strs[fi], line: fl, flags });
+    for (let bit = 1; bit <= 8; bit <<= 1) {
+      if (flags & bit) synth[bit] = entry;
+    }
+  }
+  const refs = [];
+  for (let n = u(); n > 0; n--) refs.push(u());
+  const starts = [], ends = [];
+  let off = 0;
+  for (let n = u(); n > 0; n--) {
+    off += u();
+    starts.push(off);
+    off += u();
+    ends.push(off);
+  }
+  const offs = [], fns = [], files = [], lines = [], flags = [];
+  off = 0;
+  let fn = 0, file = 0, line = 0;
+  for (let n = u(); n > 0; n--) {
+    off += u();
+    const code = u();
+    line += zz(Math.floor(code / 16));
+    if (code & 1) fn += zz(u());
+    if (code & 2) file = u();
+    offs.push(off);
+    fns.push(fn);
+    files.push(file);
+    lines.push(line);
+    flags.push((code >> 2) & 3);
+  }
+  return { strs, funcs, synth, refs, starts, ends, offs, fns, files, lines, flags };
+}
+
+// lastLE returns the greatest index i with arr[i] <= x, or -1.
+function lastLE(arr, x) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] <= x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+function createStackHost(module, getMemory) {
+  let tab;
+  let frames = [];
+  let hit = null;
+  const panics = [];
+
+  const table = () => {
+    if (tab === undefined) {
+      const secs = WebAssembly.Module.customSections(module, "wasmgc.pclntab");
+      tab = secs.length ? decodePclntab(secs[0]) : null;
+    }
+    return tab;
+  };
+
+  const lookup = (pc) => {
+    const t = table();
+    if (!t) return null;
+    pc >>>= 0;
+    if (pc >= 0x60000000 && pc < 0x70000000) {
+      const r = t.refs[(pc - 0x60000000) >> 1];
+      if (r === undefined) return null;
+      pc = t.funcs[r].entry;
+    }
+    const ri = lastLE(t.starts, pc);
+    if (ri < 0 || pc >= t.ends[ri]) return null;
+    const i = lastLE(t.offs, pc);
+    if (i < 0 || t.offs[i] < t.starts[ri]) return null;
+    const f = t.funcs[t.fns[i]];
+    return { fn: t.fns[i], f, file: t.strs[t.files[i]], line: t.lines[i], flags: t.flags[i] };
+  };
+
+  // visible returns the Go frames of the current stack, with panic-time
+  // frames spliced back in below each panic catch handler.
+  const visible = () => {
+    const t = table();
+    const out = [];
+    if (!t) return out;
+    for (const pc of captureWasmPCs()) {
+      const h = lookup(pc);
+      if (!h || h.f.flags & 32) continue;
+      out.push({ pc, fn: h.fn, flags: h.flags });
+    }
+    for (let i = 0; i < out.length; i++) {
+      if (!(out[i].flags & 1)) continue;
+      const tail = out.length - i - 1;
+      for (let k = panics.length - 1; k >= 0; k--) {
+        const snap = panics[k];
+        const j = snap.length - tail - 1;
+        if (j < 0 || snap[j].fn !== out[i].fn) continue;
+        let same = true;
+        for (let m = 1; m <= tail; m++) {
+          if (snap[j + m].pc !== out[i + m].pc) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return out.slice(0, i).concat(snap);
+      }
+    }
+    return out;
+  };
+
+  return {
+    walk(skip, callers) {
+      const t = table();
+      frames = [];
+      if (!t) return 0;
+      const vis = visible();
+      if (callers && t.synth[1] !== undefined) frames.push(t.synth[1]);
+      for (const v of vis) frames.push(v.pc);
+      if (vis.length) {
+        const root = t.funcs[vis[vis.length - 1].fn].name;
+        if (t.synth[2] !== undefined && (root === "main.main" || /\.init(\.\d+)?$/.test(root))) {
+          frames.push(t.synth[2]);
+        }
+        if (t.synth[4] !== undefined) frames.push(t.synth[4]);
+      }
+      frames = frames.slice(Math.max(skip | 0, 0));
+      return frames.length;
+    },
+    pc(i) {
+      return frames[i] || 0;
+    },
+    lookup(pc) {
+      hit = lookup(pc);
+      return hit ? hit.f.entry : 0;
+    },
+    line() {
+      return hit ? hit.line : 0;
+    },
+    str(which, ptr, max) {
+      const s = hit ? (which ? hit.file : hit.f.name) : "";
+      const bytes = new TextEncoder().encode(s);
+      if (max >>> 0 === 0) return bytes.length;
+      return copyOut(getMemory(), bytes, ptr, max);
+    },
+    notePanic() {
+      const snap = visible();
+      if (!snap.length) return;
+      const t = table();
+      if (snap[0].flags & 2 && t.synth[8] !== undefined) {
+        snap.unshift({ pc: t.synth[8], fn: -1, flags: 0 });
+      }
+      panics.push(snap);
+      if (panics.length > 16) panics.shift();
+    },
+  };
+}
+
 function createScheduler(opts) {
   const waiters = new Map();
   const alreadyReady = new Set();
@@ -950,6 +1161,9 @@ function buildImports(module, opts) {
     }
   };
 
+  let stackHost;
+  const stack = () => stackHost || (stackHost = createStackHost(module, getMemory));
+
   for (const imp of needed) {
     const name = imp.name;
     let fn;
@@ -1012,6 +1226,24 @@ function buildImports(module, opts) {
         break;
       case "runtime.getArgc":
         fn = () => (programArgsOf(opts).length + 1) | 0;
+        break;
+      case "runtime.stackWalk":
+        fn = (skip, callers) => stack().walk(skip, callers);
+        break;
+      case "runtime.stackPC":
+        fn = (i) => stack().pc(i);
+        break;
+      case "runtime.stackLookup":
+        fn = (pc) => stack().lookup(pc);
+        break;
+      case "runtime.stackLine":
+        fn = () => stack().line();
+        break;
+      case "runtime.stackStrBytes":
+        fn = (which, ptr, max) => stack().str(which, ptr, max);
+        break;
+      case "runtime.notePanicStack":
+        fn = () => stack().notePanic();
         break;
       case "runtime.getArg":
         fn = (i, ptr, max) => {

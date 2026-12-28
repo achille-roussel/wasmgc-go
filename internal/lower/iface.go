@@ -517,6 +517,16 @@ func isTypeNameByte(c byte) bool {
 }
 
 func (fl *funcLower) ifaceCall(e *ast.CallExpr, fun *ast.SelectorExpr, sel *types.Selection) (ir.Expr, []ir.Stmt, error) {
+	ex, stmts, err := fl.ifaceCallLower(e, fun, sel)
+	if err == nil {
+		p := fl.goPos(callAttrPos(e))
+		attachPosExpr(ex, p)
+		attachPosStmts(stmts, p)
+	}
+	return ex, stmts, err
+}
+
+func (fl *funcLower) ifaceCallLower(e *ast.CallExpr, fun *ast.SelectorExpr, sel *types.Selection) (ir.Expr, []ir.Stmt, error) {
 	fn := sel.Obj().(*types.Func)
 	exprTy := fl.typeOf(fun.X)
 	ifaceType := selectionRecvType(exprTy, sel)

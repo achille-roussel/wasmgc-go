@@ -104,11 +104,20 @@ func Optimize(in []byte, opts Options) ([]byte, error) {
 
 	inPath := filepath.Join(dir, "in.wasm")
 	outPath := filepath.Join(dir, "out.wasm")
+	args := ArgsForTest(inPath, outPath, opts)
+
+	remap, err := prepareRemap(in, dir, opts)
+	if err != nil {
+		return nil, fmt.Errorf("wasm-opt pclntab: %w", err)
+	}
+	if remap != nil {
+		in = remap.input
+		n := len(featureFlags)
+		args = append(append(append([]string{}, args[:n]...), remap.args...), args[n:]...)
+	}
 	if err := os.WriteFile(inPath, in, 0o644); err != nil {
 		return nil, fmt.Errorf("wasm-opt write input: %w", err)
 	}
-
-	args := ArgsForTest(inPath, outPath, opts)
 
 	cmd := exec.Command(bin, args...)
 	var stderr strings.Builder
@@ -126,6 +135,11 @@ func Optimize(in []byte, opts Options) ([]byte, error) {
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("wasm-opt produced empty output")
+	}
+	if remap != nil {
+		if out, err = remap.finish(out); err != nil {
+			return nil, fmt.Errorf("wasm-opt pclntab: %w", err)
+		}
 	}
 	return out, nil
 }

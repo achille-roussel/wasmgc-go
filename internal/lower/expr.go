@@ -16,6 +16,23 @@ import (
 // expr lowers e to an IR expression. want is a hint for untyped constants.
 // stmts are preamble statements (e.g. short-circuit materialization).
 func (fl *funcLower) expr(e ast.Expr, want ir.Type) (ir.Expr, []ir.Stmt, error) {
+	ex, stmts, err := fl.exprLower(e, want)
+	if err != nil {
+		return ex, stmts, err
+	}
+	if _, isName := ex.(*ir.Name); isName && len(stmts) == 0 {
+		return ex, stmts, nil
+	}
+	if _, isConst := ex.(*ir.Const); isConst && len(stmts) == 0 {
+		return ex, stmts, nil
+	}
+	p := fl.goPos(exprAttrPos(e))
+	fl.attachPosExpr(ex, p)
+	fl.attachPosStmts(stmts, p)
+	return ex, stmts, nil
+}
+
+func (fl *funcLower) exprLower(e ast.Expr, want ir.Type) (ir.Expr, []ir.Stmt, error) {
 	switch e := e.(type) {
 	case *ast.BasicLit:
 		return fl.basicLit(e, want)
@@ -3104,7 +3121,15 @@ func numericConv(src, dst ir.Type, srcU, dstU bool) (ir.Op, error) {
 
 // callExpr lowers a call for side effects or to discover result types.
 // When asValue is false, emits ExprStmt/Assign for void or ignored results.
-func (fl *funcLower) callExpr(e *ast.CallExpr, asValue bool) (resultTypes []ir.Type, stmts []ir.Stmt, err error) {
+func (fl *funcLower) callExpr(e *ast.CallExpr, asValue bool) ([]ir.Type, []ir.Stmt, error) {
+	res, stmts, err := fl.callExprLower(e, asValue)
+	if err == nil {
+		attachPosStmts(stmts, fl.goPos(callAttrPos(e)))
+	}
+	return res, stmts, err
+}
+
+func (fl *funcLower) callExprLower(e *ast.CallExpr, asValue bool) (resultTypes []ir.Type, stmts []ir.Stmt, err error) {
 	if fl.isBuiltinPrint(e) {
 		st, err := fl.lowerPrint(e)
 		return nil, st, err
@@ -3238,6 +3263,14 @@ func (fl *funcLower) callExpr(e *ast.CallExpr, asValue bool) (resultTypes []ir.T
 }
 
 func (fl *funcLower) callMaterialize(e *ast.CallExpr, resultTypes []ir.Type) ([]*ir.Temp, []ir.Stmt, error) {
+	temps, stmts, err := fl.callMaterializeLower(e, resultTypes)
+	if err == nil {
+		attachPosStmts(stmts, fl.goPos(callAttrPos(e)))
+	}
+	return temps, stmts, err
+}
+
+func (fl *funcLower) callMaterializeLower(e *ast.CallExpr, resultTypes []ir.Type) ([]*ir.Temp, []ir.Stmt, error) {
 	if fl.isBuiltinPrint(e) {
 		return nil, nil, fl.errorf(e, "print used as value")
 	}

@@ -732,28 +732,16 @@ func (fl *funcLower) indexExpr(e *ast.IndexExpr, want ir.Type) (ir.Expr, []ir.St
 		ty, _ = fl.mapType(fl.typeOf(e))
 	}
 	// issue29504: bounds-check panics must report the '[' token's //line.
-	frameAtLbrack := fl.setFramePosAtCold(e.Lbrack)
 	skipBounds := fl.bceAllowsIndex(e.X, e.Index) ||
 		(xt != nil && (isArray(xt) || isPtrToArray(xt)) && constIndexInArray(fl, e.Index, xt))
 	panicIdx := func(lenEx ir.Expr) []ir.Stmt {
 		if skipBounds {
 			return nil
 		}
-		inject := func(stmts []ir.Stmt) []ir.Stmt {
-			if frameAtLbrack == nil || len(stmts) == 0 {
-				return stmts
-			}
-			out := make([]ir.Stmt, len(stmts))
-			copy(out, stmts)
-			if frameAtLbrack != nil {
-				out = append([]ir.Stmt{frameAtLbrack}, out...)
-			}
-			return out
-		}
 		if idxIsI64 {
-			return inject(fl.panicIfI64IndexOOB(idxI64, lenEx, idxUnsigned))
+			return fl.panicIfI64IndexOOB(idxI64, lenEx, idxUnsigned)
 		}
-		return inject(fl.callCheckIndex(idx, lenEx, idxUnsigned))
+		return fl.callCheckIndex(idx, lenEx, idxUnsigned)
 	}
 	if isString(xt) {
 		// Recoverable panic instead of Wasm string/array OOB trap.
@@ -1020,10 +1008,6 @@ func (fl *funcLower) sliceExpr(e *ast.SliceExpr, want ir.Type) (ir.Expr, []ir.St
 	}
 	boundV := fl.newVar("sbound", ir.TypeI32)
 	stmts = append(stmts, fl.assignVar(boundV, &ir.Instr{Op: boundOp, Args: []ir.Expr{base}}))
-	// issue29504: slice bound panics report the '[' token's //line.
-	if fr := fl.setFramePosAt(e.Lbrack); fr != nil {
-		stmts = append(stmts, fr)
-	}
 	if !hiExplicit {
 		hi32 = fl.useVar(boundV)
 		// Default hi is len (not cap) for 2-index; for 3-index without hi, also len.

@@ -109,7 +109,9 @@ The module, in order:
 
 Heap-type immediates (`ref.cast`, `ref.null`, `struct.get`'s type index, block results) are signed LEB128. A type index of 64 encoded as the single byte `0x40` is the signed value −64, and the validator reports an unknown heap type. wasm3 hit this (`docs/wasm3-study/02-runtime-and-abi.md`). The binary writer has a test that round-trips a type index above 63.
 
-The name section is a custom section and is omitted unless `-names` is set or the command is `run` or `test`. There is no pclntab and no `runtime.moduledata`. The M2 audit found file paths in the data section were most of the remaining bytes (`docs/wasm3-study/04-open-problems.md`). Source positions live in the name section and in a side file `prog.wasm.map` that `run` can print from, not in the module a browser downloads.
+The name section is a custom section and is omitted unless `-names` is set or the command is `run` or `test`. There is no `runtime.moduledata`. The M2 audit found file paths in the data section were most of the remaining bytes (`docs/wasm3-study/04-open-problems.md`).
+
+Programs that reach a stack-introspection API (`runtime.Caller`, `runtime.Callers`, `runtime.FuncForPC`, `runtime.Stack`, `runtime/debug.Stack`) carry a compact PC-to-line table in the `wasmgc.pclntab` custom section. Codegen records the module byte offset of each call site; the JS host captures `new Error().stack` on demand and decodes the table lazily. Other programs carry no table. When `-opt` runs `wasm-opt`, the table is passed through Binaryen as a source map and rebuilt for the optimized module.
 
 ### Why one module
 

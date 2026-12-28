@@ -35,7 +35,11 @@ func Module(m *ir.Module, opts Options) ([]byte, error) {
 	if err := g.build(); err != nil {
 		return nil, err
 	}
-	return g.wm.Encode()
+	raw, err := g.wm.Encode()
+	if err != nil || g.pcln == nil {
+		return raw, err
+	}
+	return g.appendPCLN(raw)
 }
 
 // TypeTable is the deterministic intern table of Wasm type indices.
@@ -120,6 +124,8 @@ type gen struct {
 	// syscall/js string bridge fills (Go string ↔ JS string via linear memory).
 	fillJSValueOfString bool
 	fillJSValueToString bool
+	// pcln records source positions when the program inspects its stack.
+	pcln *pclnState
 
 	// Slice/index panic stubs (legacy trap fill; M5 uses EH fills).
 	panicIndexIdx       uint32
@@ -160,6 +166,7 @@ func (g *gen) build() error {
 	g.hostImported = map[string]bool{}
 	g.scanNeeds()
 	g.scanEHNeeds() // before imports so exit can be imported
+	g.detectPCLN()
 	g.emitPrelude()
 	if err := g.emitProgramTypes(); err != nil {
 		return err
@@ -278,6 +285,7 @@ func (g *gen) scanNeeds() {
 		"syscall.writeHost", "runtime.getArgString", "runtime.getEnvString",
 		"runtime.HostReadFile", "runtime.HostZoneYear",
 		"syscall.js.valueOfString", "syscall.js.valueToString",
+		"runtime.stackStr",
 	} {
 		if f := g.m.LookupFunc(name); f != nil && emptyPrintBody(f) {
 			g.needsMemory = true
