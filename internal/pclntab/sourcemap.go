@@ -206,10 +206,31 @@ func Remap(orig *Table, outMap, module []byte) (*Table, error) {
 		last := len(t.PCs)
 		head := t.Funcs[hits[start].Func]
 		t.PCs = append(t.PCs, PCEntry{Offset: start0, Func: hits[start].Func, File: head.File, Line: head.Line})
-		for _, pc := range hits[start:h] {
+		body := hits[start:h]
+		for _, pc := range body {
 			if entry[pc.Func] == 0 {
 				entry[pc.Func] = pc.Offset | 0x80000000
 			}
+		}
+		// Only call instructions are observed, so keep the location in
+		// effect at each of them.
+		if calls, err := wasm.CallOffsets(module, c); err == nil {
+			sites := make([]PCEntry, 0, len(calls))
+			k := -1
+			for _, off := range calls {
+				for k+1 < len(body) && body[k+1].Offset <= off {
+					k++
+				}
+				if k < 0 {
+					continue
+				}
+				pc := body[k]
+				pc.Offset = off
+				sites = append(sites, pc)
+			}
+			body = sites
+		}
+		for _, pc := range body {
 			if n := len(t.PCs); n > last {
 				p := &t.PCs[n-1]
 				if p.Offset == pc.Offset {
@@ -228,8 +249,10 @@ func Remap(orig *Table, outMap, module []byte) (*Table, error) {
 	for i := range t.Funcs {
 		f := &t.Funcs[i]
 		if e := entry[i] &^ 0x80000000; e != 0 {
-			f.Entry = e
-			continue
+			if pc, ok := t.Lookup(e); ok && pc.Func == i {
+				f.Entry = e
+				continue
+			}
 		}
 		// Synthetic frames and functions with no remaining code keep a
 		// resolvable entry PC.
