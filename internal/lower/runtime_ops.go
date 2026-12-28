@@ -394,7 +394,12 @@ func (rt *runtimeLower) lowerStmt(s ir.Stmt, n *int) ([]ir.Stmt, error) {
 				return expandStringAssign(rt.mod, s, in.Str, n)
 			}
 			if in.Op.IsHigh() {
-				return rt.expandHighAssign(s, in, n)
+				stmts, err := rt.expandHighAssign(s, in, n)
+				if err != nil {
+					return nil, err
+				}
+				stampExpandedPos(stmts, in.Pos)
+				return stmts, nil
 			}
 		}
 		rhs, pre, err := rt.rewriteExpr(s.Rhs, n)
@@ -405,7 +410,12 @@ func (rt *runtimeLower) lowerStmt(s ir.Stmt, n *int) ([]ir.Stmt, error) {
 		return append(pre, s), nil
 	case *ir.ExprStmt:
 		if in, ok := s.X.(*ir.Instr); ok && in.Op.IsHigh() {
-			return rt.expandHighExpr(in, n)
+			stmts, err := rt.expandHighExpr(in, n)
+			if err != nil {
+				return nil, err
+			}
+			stampExpandedPos(stmts, in.Pos)
+			return stmts, nil
 		}
 		x, pre, err := rt.rewriteExpr(s.X, n)
 		if err != nil {
@@ -487,6 +497,7 @@ func (rt *runtimeLower) rewriteExpr(e ir.Expr, n *int) (ir.Expr, []ir.Stmt, erro
 			if err != nil {
 				return nil, nil, err
 			}
+			stampExpandedPos(stmts, e.Pos)
 			out := []ir.Stmt{&ir.VarDef{Var: v}}
 			out = append(out, stmts...)
 			return &ir.Name{Raw: v.Name, Var: v}, out, nil

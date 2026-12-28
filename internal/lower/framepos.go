@@ -200,7 +200,9 @@ func instrNeedsPos(in *ir.Instr) bool {
 	}
 	switch in.Op {
 	case ir.OpCall, ir.OpCallRef, ir.OpIfaceCall, ir.OpIfaceAssert,
-		ir.OpChanSend, ir.OpChanRecv, ir.OpDeref, ir.OpGo:
+		ir.OpChanSend, ir.OpChanRecv, ir.OpDeref, ir.OpGo,
+		ir.OpSliceGet, ir.OpSliceSet, ir.OpSliceSlice, ir.OpSliceAppend,
+		ir.OpMakeSlice, ir.OpStringGet, ir.OpStringSlice, ir.OpStore:
 		return true
 	case ir.OpConv:
 		return in.Str == "iface.eq"
@@ -274,4 +276,13 @@ func (fl *funcLower) attachPosStmts(stmts []ir.Stmt, pos ir.Pos) {
 	for _, s := range stmts {
 		fl.attachPosStmt(s, pos)
 	}
+}
+
+// stampExpandedPos copies a high-op source position onto calls RuntimeOps
+// emits while expanding that op (bounds checks, nil panics, iface asserts).
+func stampExpandedPos(stmts []ir.Stmt, pos ir.Pos) {
+	if !pos.IsValid() {
+		return
+	}
+	(&funcLower{}).attachPosStmts(stmts, pos)
 }

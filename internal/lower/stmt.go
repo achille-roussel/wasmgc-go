@@ -1978,21 +1978,7 @@ func (fl *funcLower) assignToCloned(lhs ast.Expr, rhs ir.Expr) ([]ir.Stmt, error
 			if err != nil {
 				return nil, err
 			}
-			// Recoverable OOB attributed to '[' (issue29504).
-			sv := fl.newVar("sl", st)
-			stmts = append(stmts, fl.assignVar(sv, base))
-			base = fl.useVar(sv)
-			lenV := fl.newVar("slen", ir.TypeI32)
-			stmts = append(stmts,
-				fl.assignVar(lenV, &ir.Instr{Op: ir.OpLen, Args: []ir.Expr{base}}),
-				&ir.If{
-					Cond: &ir.Instr{Op: ir.OpI32GeU, Args: []ir.Expr{idx, fl.useVar(lenV)}},
-					Then: &ir.Seq{Stmts: panicThen(&ir.ExprStmt{X: &ir.Instr{Op: ir.OpCall, Func: "runtime.panicIndex", Args: []ir.Expr{
-						&ir.Instr{Op: ir.OpI64ExtendI32S, Args: []ir.Expr{idx}}, fl.useVar(lenV),
-					}}})},
-				},
-				&ir.ExprStmt{X: &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}}},
-			)
+			stmts = append(stmts, &ir.ExprStmt{X: &ir.Instr{Op: ir.OpSliceSet, Type: st, Args: []ir.Expr{base, idx, rhs}}})
 			return stmts, nil
 		}
 		if isArray(xt) || isPtrToArray(xt) {

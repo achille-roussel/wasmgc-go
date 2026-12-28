@@ -122,6 +122,55 @@ func main() {
 	}
 }
 
+func TestRuntimeOpsPreservesTrapPos(t *testing.T) {
+	src := `package main
+
+func main() {
+	var p *int
+	_ = *p
+	s := []int{1}
+	s[2] = 3
+}
+`
+	m, err := lower.Compile("trap.go", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lower.RuntimeOps(m); err != nil {
+		t.Fatal(err)
+	}
+	mainFn := m.LookupFunc("main.main")
+	if mainFn == nil {
+		t.Fatal("main.main missing")
+	}
+	var nilCheck, sliceSetCheck *ir.Instr
+	walkInstrs(mainFn.Body, func(in *ir.Instr) {
+		if in.Op != ir.OpCall {
+			return
+		}
+		switch in.Func {
+		case "$go.panicIfNull":
+			nilCheck = in
+		case "$go.checkIndex", "runtime.panicIndex":
+			if sliceSetCheck == nil {
+				sliceSetCheck = in
+			}
+		}
+	})
+	if nilCheck == nil {
+		t.Fatal("missing $go.panicIfNull after RuntimeOps")
+	}
+	if nilCheck.Pos.Line != 5 {
+		t.Fatalf("nil deref Pos.Line = %d, want 5", nilCheck.Pos.Line)
+	}
+	if sliceSetCheck == nil {
+		t.Fatal("missing slice-assign bounds check after RuntimeOps")
+	}
+	if sliceSetCheck.Pos.Line != 7 {
+		t.Fatalf("slice assign Pos.Line = %d, want 7", sliceSetCheck.Pos.Line)
+	}
+}
+
 func TestLineDirectiveEmptyFile(t *testing.T) {
 	src := "package main\n" +
 		"func main() {\n" +
