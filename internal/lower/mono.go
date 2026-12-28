@@ -37,8 +37,8 @@ func (l *pkgLower) emitMonoInstances() error {
 			return nil
 		}
 		// Stable emission order: map iteration over ByName is nondeterministic
-		// and would otherwise scramble Funcs append order (Wasm indices / dedup
-		// canonical picks / LEB sizes).
+		// and would otherwise scramble Funcs append order (Wasm indices /
+		// LEB sizes).
 		sort.Slice(pending, func(i, j int) bool {
 			return pending[i].IRName < pending[j].IRName
 		})

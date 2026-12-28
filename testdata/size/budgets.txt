@@ -69,11 +69,14 @@
 # (no type-assert cascade); json_roundtrip +1.2 KiB ($go.hash.* for map[any]).
 # Active-waiters-only semaHead: semrelease1 no longer leaks entries; +~150 B
 # for unlink/re-fetch paths + SemaActiveCount test helper on fmt/json programs.
+# Removed DedupIdenticalFuncs (alloc/compile hotspot, ~0–1% size savings):
+# m8_fmt_hello +469, m8_fmt_map +529, m8_fmt_float +543, m8_fmt_quote +460,
+# json_roundtrip +6381.
 empty_main	369
 println	1542
-m8_fmt_hello	57609
-m8_fmt_map	87266
-m8_fmt_float	167344
-m8_fmt_quote	80986
-json_roundtrip	769527
+m8_fmt_hello	58078
+m8_fmt_map	87795
+m8_fmt_float	167887
+m8_fmt_quote	81446
+json_roundtrip	775908
 
