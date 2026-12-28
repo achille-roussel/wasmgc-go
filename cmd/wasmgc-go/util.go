@@ -11,7 +11,9 @@ import (
 
 	"github.com/achille-roussel/wasmgc-go/internal/check"
 	"github.com/achille-roussel/wasmgc-go/internal/jsglue"
+	"github.com/achille-roussel/wasmgc-go/internal/pclntab"
 	"github.com/achille-roussel/wasmgc-go/internal/stdlib"
+	"github.com/achille-roussel/wasmgc-go/internal/wasm"
 	"github.com/achille-roussel/wasmgc-go/internal/wasmopt"
 	"github.com/achille-roussel/wasmgc-go/testdata/gotest"
 )
@@ -103,14 +105,41 @@ func parseOptFlag(s string) (wasmopt.Level, error) {
 
 // applyWasmOpt runs the optional Binaryen post-pass. Returns the (possibly
 // unchanged) bytes, or an error suitable for printing to stderr.
+// When bin carries a wasmgc.pclntab custom section, it is converted to a
+// source map, remapped through wasm-opt, and rewritten onto the optimized
+// module (Binaryen may drop unknown custom sections).
 func applyWasmOpt(bin []byte, level wasmopt.Level, binPath string, keepDebug bool) ([]byte, error) {
-	out, err := wasmopt.Optimize(bin, wasmopt.Options{
+	var srcMap []byte
+	if payload, err := wasm.CustomSectionPayload(bin, pclntab.SectionName); err == nil && len(payload) > 0 {
+		if tab, err := pclntab.Decode(payload); err == nil && tab != nil {
+			if sm, err := pclntab.SourceMap(tab); err == nil {
+				srcMap = sm
+			}
+		}
+	}
+	out, outMap, err := wasmopt.Optimize(bin, wasmopt.Options{
 		Level:     level,
 		BinPath:   binPath,
 		KeepDebug: keepDebug,
+		SourceMap: srcMap,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("wasmgc-go: %v", err)
+	}
+	if len(srcMap) == 0 {
+		return out, nil
+	}
+	stripped, err := wasm.StripCustomSection(out, pclntab.SectionName)
+	if err != nil {
+		return nil, fmt.Errorf("wasmgc-go: strip pclntab: %v", err)
+	}
+	out = stripped
+	tab, err := pclntab.TableFromSourceMap(outMap)
+	if err != nil {
+		return nil, fmt.Errorf("wasmgc-go: rebuild pclntab from source map: %v", err)
+	}
+	if tab != nil && (len(tab.Funcs) > 0 || len(tab.PCs) > 0) {
+		out = pclntab.AppendCustomSection(out, pclntab.SectionName, pclntab.Encode(tab))
 	}
 	return out, nil
 }
