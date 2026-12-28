@@ -3,8 +3,8 @@ package runtime
 import "unsafe"
 
 // Shared open-addressed map (docs/design/03, 04) with SwissTable-style ctrl.
-// Per-type hash is computed here from the boxed key; equality uses Go's
-// interface == (NaN, ±0, structs).
+// mapKeyHash dispatches on the boxed key's type descriptor; equality uses
+// Go's interface == (NaN, ±0, structs).
 //
 // Ctrl encoding (H2 tag):
 //
@@ -24,10 +24,9 @@ const (
 	ctrlEmpty     uint8 = 0x00
 	ctrlTombstone uint8 = 0x01
 
-	mapMinCap    int32 = 8
-	mapLoadNum   int32 = 3
-	mapLoadDen   int32 = 4
-	nanHashConst uint32 = 0x7ff80000
+	mapMinCap  int32 = 8
+	mapLoadNum int32 = 3
+	mapLoadDen int32 = 4
 )
 
 // ctrlFull reports whether c is a full slot (H2-tagged).
@@ -340,140 +339,35 @@ func mapIterNext(h *hmap, it *mapIter) (key, val any, ok bool) {
 	return nil, nil, false
 }
 
-// mapKeyHash hashes a boxed key mixed with seed. Uncomparable dynamic types
-// panic directly (no defer/recover on the hot path). Per-type helpers keep
-// non-defaultable assert locals scoped to one frame (codegen rejects
-// uninitialized $go.string locals).
-func mapKeyHash(key any, seed uint32) uint32 {
-	if key == nil {
-		return seed
-	}
-	if h, ok := hashBool(key, seed); ok {
-		return h
-	}
-	if h, ok := hashInt(key, seed); ok {
-		return h
-	}
-	if h, ok := hashInt64(key, seed); ok {
-		return h
-	}
-	if h, ok := hashUint(key, seed); ok {
-		return h
-	}
-	if h, ok := hashUint64(key, seed); ok {
-		return h
-	}
-	if h, ok := hashFloat32(key, seed); ok {
-		return h
-	}
-	if h, ok := hashFloat64(key, seed); ok {
-		return h
-	}
-	if h, ok := hashComplex64(key, seed); ok {
-		return h
-	}
-	if h, ok := hashComplex128(key, seed); ok {
-		return h
-	}
-	if h, ok := hashString(key, seed); ok {
-		return h
-	}
-	return mapKeyHashSlow(key, seed)
-}
-
-// mapKeyHashSlow hashes pointers, chans, structs, arrays, and interface keys
-// (and named scalars that missed the type-assert cascade). Panics directly
-// on unhashable dynamic types — no defer/recover.
-func mapKeyHashSlow(key any, seed uint32) uint32 {
-	t := ReflectType(key)
-	if t == nil {
-		return mix32(seed, 0)
-	}
-	data := ReflectData(key)
-	switch t.Kind() {
-	case 22, 26: // Pointer, UnsafePointer
-		return hashPtrIdentity(data, seed)
-	case 18: // Chan
-		return hashObjIdentity(data, seed)
-	case 25: // Struct
-		return hashTypeValue(t.ID(), data, seed)
-	case 17: // Array
-		return hashTypeValue(t.ID(), data, seed)
-	case 20: // Interface (dynamic type is never interface for empty any;
-		// still handle nested iface fields / non-empty iface map keys).
-		return hashIfaceData(data, seed)
-	case 23, 21, 19: // Slice, Map, Func
-		panicUnhashable(t)
-	default:
-		// Named scalar kinds that failed key.(T) — hash via Reflect unbox.
-		return hashScalarByKind(t, data, seed)
-	}
-	return mix32(seed, 0) // unreachable
-}
+// mapKeyHash hashes a boxed key mixed with seed. Body-less: desc fills it
+// with a dispatch on the key descriptor's kind, emitting only the arms for
+// key types used by this module. Uncomparable dynamic types panic directly
+// through panicUnhashable (no defer/recover on the hot path).
+func mapKeyHash(key any, seed uint32) uint32
 
 func panicUnhashable(t *Rtype) {
 	name := ReflectTypeName(t)
 	if name == "" {
-		name = "<unknown>"
-	}
-	throwPanic(panicErr("runtime error: hash of unhashable type " + name))
-}
-
-// hashIfaceData hashes an interface data word (the iface itself stored as
-// a struct field or non-empty interface map key). Nil → mix(seed,0);
-// otherwise mix type id with the dynamic value hash.
-func hashIfaceData(data unsafe.Pointer, seed uint32) uint32 {
-	if data == nil {
-		return mix32(seed, 0)
-	}
-	iface := ReflectIfaceFromData(data)
-	if iface == nil {
-		return mix32(seed, 0)
-	}
-	t := ReflectType(iface)
-	if t == nil {
-		return mix32(seed, 0)
-	}
-	switch t.Kind() {
-	case 23, 21, 19: // Slice, Map, Func
-		panicUnhashable(t)
-	}
-	inner := mapKeyHash(iface, seed)
-	return mix32(inner, uint32(t.ID()))
-}
-
-func hashScalarByKind(t *Rtype, data unsafe.Pointer, seed uint32) uint32 {
-	switch t.Kind() {
-	case 1: // Bool
-		if ReflectUnboxI32(data) != 0 {
-			return mix32(seed, 1)
+		switch t.Kind() {
+		case 17:
+			name = "array"
+		case 19:
+			name = "func"
+		case 21:
+			name = "map"
+		case 23:
+			name = "slice"
+		case 25:
+			name = "struct"
+		default:
+			name = "<unknown>"
 		}
-		return mix32(seed, 0)
-	case 2, 3, 4, 5: // Int, Int8, Int16, Int32
-		return mix32(seed, uint32(ReflectUnboxI32(data)))
-	case 6: // Int64
-		x := uint64(ReflectUnboxI64(data))
-		return mix32(mix32(seed, uint32(x)), uint32(x>>32))
-	case 7, 8, 9, 10, 12: // Uint*, Uintptr
-		return mix32(seed, uint32(ReflectUnboxI32(data)))
-	case 11: // Uint64
-		x := uint64(ReflectUnboxI64(data))
-		return mix32(mix32(seed, uint32(x)), uint32(x>>32))
-	case 13: // Float32
-		return mix32(seed, f32hash(ReflectUnboxF32(data)))
-	case 14: // Float64
-		return mix32(seed, f64hash(ReflectUnboxF64(data)))
-	case 15: // Complex64
-		c := ReflectComplex64(data)
-		return mix32(seed, f32hash(float32(real(c)))) ^ (f32hash(float32(imag(c))) * 0x01000193)
-	case 16: // Complex128
-		c := ReflectComplex128(data)
-		return mix32(seed, f64hash(real(c))) ^ (f64hash(imag(c)) * 0x01000193)
-	case 24: // String
-		return strhash(ReflectString(data), seed)
 	}
-	// Unknown comparable — treat as identity of the data word.
-	return hashObjIdentity(data, seed)
+	panicUnhashableName(name)
+}
+
+func panicUnhashableName(name string) {
+	throwPanic(panicErr("runtime error: hash of unhashable type " + name))
 }
 
 // hashPtrIdentity hashes a pointer data word consistently with $go.fatPtrEq:
@@ -498,12 +392,9 @@ func hashObjIdentity(data unsafe.Pointer, seed uint32) uint32 {
 }
 
 // objId is a host import (JS WeakMap). Nil → 0; otherwise a stable i32 id.
-// Reachability-gated: only imported when map hashing of pointers is live.
+// Codegen converts the argument to externref. Reachability-gated: only
+// imported when map hashing of pointers or chans is live.
 func objId(ref unsafe.Pointer) int32
-
-// hashTypeValue hashes a struct/array data word via $go.dispatchHash(id, data, seed).
-// Body-less: desc fills when struct/array map keys (or nested fields) are live.
-func hashTypeValue(id int32, data unsafe.Pointer, seed uint32) uint32
 
 // mix32 is a Murmur3-style fmix32 avalanche of seed^x.
 func mix32(seed, x uint32) uint32 {
@@ -516,130 +407,20 @@ func mix32(seed, x uint32) uint32 {
 	return h
 }
 
-func hashBool(key any, seed uint32) (uint32, bool) {
-	x, ok := key.(bool)
-	if !ok {
-		return 0, false
-	}
-	if x {
-		return mix32(seed, 1), true
-	}
-	return mix32(seed, 0), true
+func hashI64(x uint64, seed uint32) uint32 {
+	return mix32(seed^uint32(x>>32)*0x9e3779b9, uint32(x))
 }
 
-func hashInt(key any, seed uint32) (uint32, bool) {
-	if x, ok := key.(int); ok {
-		return mix32(seed, uint32(x)), true
-	}
-	if x, ok := key.(int8); ok {
-		return mix32(seed, uint32(uint8(x))), true
-	}
-	if x, ok := key.(int16); ok {
-		return mix32(seed, uint32(uint16(x))), true
-	}
-	if x, ok := key.(int32); ok {
-		return mix32(seed, uint32(x)), true
-	}
-	t := ReflectType(key)
-	if t == nil {
-		return 0, false
-	}
-	switch t.Kind() {
-	case 2, 3, 4, 5: // Int, Int8, Int16, Int32
-		return mix32(seed, uint32(ReflectUnboxI32(ReflectData(key)))), true
-	}
-	return 0, false
+func hashF32(f float32, seed uint32) uint32 { return mix32(seed, f32hash(f)) }
+
+func hashF64(f float64, seed uint32) uint32 { return mix32(seed, f64hash(f)) }
+
+func hashC64(c complex64, seed uint32) uint32 {
+	return mix32(mix32(seed, f32hash(real(c))), f32hash(imag(c)))
 }
 
-func hashInt64(key any, seed uint32) (uint32, bool) {
-	x, ok := key.(int64)
-	if !ok {
-		return 0, false
-	}
-	u := uint64(x)
-	return mix32(mix32(seed, uint32(u)), uint32(u>>32)), true
-}
-
-func hashUint(key any, seed uint32) (uint32, bool) {
-	if x, ok := key.(uint); ok {
-		return mix32(seed, uint32(x)), true
-	}
-	if x, ok := key.(uint8); ok {
-		return mix32(seed, uint32(x)), true
-	}
-	if x, ok := key.(uint16); ok {
-		return mix32(seed, uint32(x)), true
-	}
-	if x, ok := key.(uint32); ok {
-		return mix32(seed, x), true
-	}
-	if x, ok := key.(uintptr); ok {
-		return mix32(seed, uint32(x)), true
-	}
-	// Named uint kinds (json map[u8]string) fail key.(uint8) — hash by rtype kind.
-	t := ReflectType(key)
-	if t == nil {
-		return 0, false
-	}
-	switch t.Kind() {
-	case 7, 8, 9, 10, 12: // Uint, Uint8, Uint16, Uint32, Uintptr
-		return mix32(seed, uint32(ReflectUnboxI32(ReflectData(key)))), true
-	}
-	return 0, false
-}
-
-func hashUint64(key any, seed uint32) (uint32, bool) {
-	x, ok := key.(uint64)
-	if !ok {
-		return 0, false
-	}
-	return mix32(mix32(seed, uint32(x)), uint32(x>>32)), true
-}
-
-func hashFloat32(key any, seed uint32) (uint32, bool) {
-	x, ok := key.(float32)
-	if !ok {
-		return 0, false
-	}
-	return mix32(seed, f32hash(x)), true
-}
-
-func hashFloat64(key any, seed uint32) (uint32, bool) {
-	x, ok := key.(float64)
-	if !ok {
-		return 0, false
-	}
-	return mix32(seed, f64hash(x)), true
-}
-
-func hashString(key any, seed uint32) (uint32, bool) {
-	if x, ok := key.(string); ok {
-		return strhash(x, seed), true
-	}
-	// Named string types (json stringKind map keys) fail key.(string) but
-	// still carry string data — hash by kind so MapIndex does not fall through
-	// to iface.eq's bare ref.cast $go.string (Zero may box).
-	t := ReflectType(key)
-	if t == nil || t.Kind() != 24 { // reflect.String
-		return 0, false
-	}
-	return strhash(ReflectString(ReflectData(key)), seed), true
-}
-
-func hashComplex64(key any, seed uint32) (uint32, bool) {
-	x, ok := key.(complex64)
-	if !ok {
-		return 0, false
-	}
-	return mix32(seed, f32hash(real(x))) ^ (f32hash(imag(x)) * 0x01000193), true
-}
-
-func hashComplex128(key any, seed uint32) (uint32, bool) {
-	x, ok := key.(complex128)
-	if !ok {
-		return 0, false
-	}
-	return mix32(seed, f64hash(real(x))) ^ (f64hash(imag(x)) * 0x01000193), true
+func hashC128(c complex128, seed uint32) uint32 {
+	return mix32(mix32(seed, f64hash(real(c))), f64hash(imag(c)))
 }
 
 func f32hash(f float32) uint32 {
@@ -664,7 +445,7 @@ func f64hash(f float64) uint32 {
 	if abs == 0 {
 		return 0
 	}
-	return uint32(u) ^ uint32(u>>32)
+	return uint32(u) ^ uint32(u>>32)*0x9e3779b9
 }
 
 // strhash hashes the string bytes (len from the header).
@@ -675,8 +456,7 @@ func strhash(s string, seed uint32) uint32 {
 		h ^= uint32(s[i])
 		h *= 0x01000193 // FNV-1a prime
 	}
-	h ^= uint32(n)
-	return h
+	return mix32(h, uint32(n))
 }
 
 // f32bits / f64bits are body-less; codegen fills reinterpret (design 12 nosuspend).

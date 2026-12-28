@@ -130,6 +130,9 @@ func (g *gen) emitSchedImports() error {
 			if err != nil {
 				return fmt.Errorf("codegen: import %s results: %w", h.irName, err)
 			}
+			if h.irName == "runtime.objId" {
+				params = []wasm.ValType{wasm.ExternRef()}
+			}
 			ty = g.internFuncType(params, results)
 		} else if h.always {
 			sig := alwaysSchedImportSigs[h.irName]

@@ -64,7 +64,7 @@ func (rt *runtimeLower) expandMapGet(s *ir.Assign, in *ir.Instr, n *int) ([]ir.S
 		return pre, nil
 	}
 
-	commaOK := in.Str == "ok" || len(s.Lhs) == 2
+	commaOK := in.I32 == 1 || in.Str == "ok" || len(s.Lhs) == 2
 	dstTy := in.Type
 	if dstTy == nil {
 		dstTy = typeIface

@@ -21,6 +21,19 @@ type Module struct {
 	// FuncPCRefs maps function-value PC ids (runtime.registerFuncPC) to
 	// Go function names.
 	FuncPCRefs []string
+	// MapHash records map key types across desc.Populate passes, since
+	// RuntimeOps replaces the high-level map ops that carry them.
+	MapHash *MapHashInfo
+}
+
+// MapHashInfo is the set of map key types seen in a module.
+type MapHashInfo struct {
+	// Keys holds desc.TypeKey strings of statically known map keys.
+	Keys map[string]bool
+	// Unknown is set when a map access does not name its key type.
+	Unknown bool
+	// Aggregates holds struct/array keys given a $go.dispatchHash arm.
+	Aggregates map[string]bool
 }
 
 // Global is a module-level mutable or immutable value.

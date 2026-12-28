@@ -972,6 +972,10 @@ func (fe *funcEmitter) emitInstr(in *ir.Instr) error {
 		if !ok {
 			return fmt.Errorf("call unknown function %s", in.Func)
 		}
+		if in.Func == "runtime.objId" {
+			// The host import takes externref; IR passes an anyref.
+			fe.enc.ExternConvertAny()
+		}
 		if fe.pc != nil {
 			fe.markCall(in)
 		}

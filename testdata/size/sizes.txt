@@ -1,9 +1,9 @@
-# Recorded Wasm sizes (names off). Update when intentional size changes land.
-# See budgets.txt for hard ceilings and the size-reduction changelog.
+# Recorded names-off Wasm sizes (bytes). Update when a change moves size by
+# more than ±4096 B (TestSizeCorpus slack). Budgets are the hard CI ceilings.
 empty_main	369
 println	1542
 m8_fmt_hello	57465
-m8_fmt_map	90228
+m8_fmt_map	87112
 m8_fmt_float	167190
 m8_fmt_quote	80842
-json_roundtrip	772068
+json_roundtrip	769372

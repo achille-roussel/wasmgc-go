@@ -2218,9 +2218,7 @@ func (fl *funcLower) returnStmt(s *ast.ReturnStmt) ([]ir.Stmt, error) {
 	// then the handler saw a nulled defer list and rethrew).
 	//
 	// Already-Name results (temps/vars) need no staging — re-wrapping them
-	// (%t2 = %t1; return %t2) breaks rtlink.specializeMapHashes, which rewrites
-	// `h = mapKeyHashFallthrough(...); return h` and would leave the forward
-	// assign referencing a deleted temp.
+	// (%t2 = %t1; return %t2) only adds a redundant forward assign.
 	if len(results) > 0 && !stageTemps {
 		// Stage high ops only (RuntimeOps expands OpDeref etc. as stmts before
 		// the Assign). applyDeferPass inserts runDefers immediately before

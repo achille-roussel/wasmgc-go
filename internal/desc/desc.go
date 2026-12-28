@@ -79,6 +79,7 @@ func Populate(mod *ir.Module, prog *load.Program) error {
 		g.stubUnusedDynReflect()
 	}
 	g.scanModule()
+	g.seedMapKeyTypes()
 	if prog != nil {
 		g.collectFromProgram()
 		g.collectNointerface()
@@ -1362,11 +1363,6 @@ func (g *gen) emitAll() error {
 	if err := g.emitDispatchEq(eqNeeded); err != nil {
 		return err
 	}
-	// Per-type map-key hash ($go.hash.* / $go.dispatchHash) — keeps $go.type
-	// at 4 fields; fills runtime.hashTypeValue.
-	if err := g.emitHashFuncs(); err != nil {
-		return err
-	}
 	// Group itabs by iface for Wasm type; also emit itabtypes for ifaces that
 	// are only called (OpIfaceCall) without a concrete make.
 	ifaceMethods := map[string][]*types.Func{}
@@ -1425,6 +1421,10 @@ func (g *gen) emitAll() error {
 	// (e.g. concrete embeds io.ByteWriter). Those itabtypes are not in
 	// ifaceMethods above — emit them now before RuntimeOps expands the casts.
 	if err := g.emitMissingItabTypes(); err != nil {
+		return err
+	}
+	// Map-key hashing dispatches on $go.type kind and id.
+	if err := g.emitHashFuncs(); err != nil {
 		return err
 	}
 	g.emitCyclicTypeFixups()
@@ -1958,6 +1958,11 @@ func (g *gen) structArrayEqNeeded() map[string]bool {
 	// Boxed concretes that can appear as iface.eq dynamic types.
 	for key := range g.liveAnyConcretes {
 		mark(key)
+	}
+	if g.mod.MapHash != nil {
+		for key := range g.mod.MapHash.Keys {
+			mark(key)
+		}
 	}
 	// Map keys compared via iface.eq / $go.eq.*.
 	for _, tr := range g.types {

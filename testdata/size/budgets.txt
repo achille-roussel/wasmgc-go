@@ -65,13 +65,13 @@
 # Round 12: pool + dedup all passive data into one segment with substring
 # sharing; array.new_data uses pooled byte offsets (const-folded when possible).
 # println 1544→1542; fmt/json programs down ~0.4–1.8 KiB (data headers + dups).
-# Hotspot #1 map hash / SwissTable: m8_fmt_map +~1.7 KiB, json_roundtrip +~3.8 KiB
-# from $go.hash.* / dispatchHash / objId / tombstone field (pointer/struct map keys).
+# Descriptor-dispatched map hashing + SwissTable ctrl: m8_fmt_map -1.3 KiB
+# (no type-assert cascade); json_roundtrip +1.2 KiB ($go.hash.* for map[any]).
 empty_main	369
 println	1542
 m8_fmt_hello	57465
-m8_fmt_map	90228
+m8_fmt_map	87112
 m8_fmt_float	167190
 m8_fmt_quote	80842
-json_roundtrip	772068
+json_roundtrip	769372
 

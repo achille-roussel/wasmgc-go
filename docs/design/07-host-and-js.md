@@ -52,7 +52,7 @@ All of them are in the module `go`. Names are stable. Types are Wasm types; `i32
 | `runtime.write` | no | `(fd i32, ptr i32, n i32) -> i32` | copy `n` bytes from linear memory at `ptr` to fd 1 or 2. Return bytes written. |
 | `runtime.exit` | no | `(code i32)` | Node: `process.exit`. Browser: throw `GoExit(code)` the glue catches. |
 | `runtime.walltime` | no | `() -> (i64, i32)` | seconds, nanoseconds. |
-| `runtime.objId` | no | `(ref anyref) -> i32` | returns a stable host identity for a Wasm-GC reference via WeakMap; null → 0. |
+| `runtime.objId` | no | `(ref externref) -> i32` | returns a stable host identity for a Wasm-GC reference via WeakMap; null → 0. |
 | `runtime.nanotime` | no | `() -> i64` | monotonic nanoseconds. |
 | `runtime.rand` | no | `(ptr i32, n i32)` | fill linear memory from `crypto.getRandomValues`. |
 | `runtime.park` | yes | `(id i32) -> i32` | the park in `04`. |

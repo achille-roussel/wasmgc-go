@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/achille-roussel/wasmgc-go/internal/desc"
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
 	"github.com/achille-roussel/wasmgc-go/internal/stdlib"
 )
@@ -25,16 +26,8 @@ func TestSpecializeMapHashesIntOnly(t *testing.T) {
 	if err := EnsureMaps(mod, rd); err != nil {
 		t.Fatal(err)
 	}
-	if mod.LookupFunc("runtime.hashInt") == nil {
-		t.Fatal("expected hashInt kept")
-	}
-	for _, name := range []string{
-		"runtime.hashBool", "runtime.hashString", "runtime.hashFloat64",
-		"runtime.strhash", "runtime.f32hash",
-	} {
-		if mod.LookupFunc(name) != nil {
-			t.Fatalf("expected %s dropped for int-only map", name)
-		}
+	if err := desc.Populate(mod, nil); err != nil {
+		t.Fatal(err)
 	}
 	f := mod.LookupFunc("runtime.mapKeyHash")
 	if f == nil {
@@ -42,9 +35,15 @@ func TestSpecializeMapHashesIntOnly(t *testing.T) {
 	}
 	var calls []string
 	walkCalls(f.Body, func(name string) { calls = append(calls, name) })
+	if len(calls) == 0 {
+		t.Fatal("mapKeyHash was not generated")
+	}
 	for _, c := range calls {
-		if c != "runtime.hashInt" {
+		if c != "runtime.mix32" {
 			t.Fatalf("mapKeyHash still calls %s: %v", c, calls)
 		}
+	}
+	if mod.LookupFunc("$go.dispatchHash") != nil {
+		t.Fatal("unexpected $go.dispatchHash for int-only map")
 	}
 }

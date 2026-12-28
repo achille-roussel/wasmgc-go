@@ -64,7 +64,6 @@ func EnsureReflect(mod *ir.Module, rewriteDir string) error {
 		return fmt.Errorf("rtlink: lower reflect runtime: %w", err)
 	}
 	fillFloatBits(mod)
-	specializeMapHashes(mod)
 	return nil
 }
 
@@ -131,11 +130,16 @@ func HoldMapRuntime(mod *ir.Module) *MapHold {
 	}
 	keep := map[string]bool{}
 	var queue []string
-	for _, e := range []string{
+	roots := []string{
 		"runtime.makemap", "runtime.mapAccess", "runtime.mapAssign",
 		"runtime.mapDelete", "runtime.mapClear", "runtime.mapLen",
 		"runtime.mapIterStart", "runtime.mapIterNext", "runtime.mapKeyHash",
-	} {
+		"runtime.ReflectString", "runtime.ReflectUnboxI32", "runtime.ReflectUnboxI64",
+		"runtime.ReflectUnboxF32", "runtime.ReflectUnboxF64",
+		"runtime.ReflectComplex64", "runtime.ReflectComplex128",
+	}
+	roots = append(roots, mapHashHelpers...)
+	for _, e := range roots {
 		if mod.LookupFunc(e) != nil && !keep[e] {
 			keep[e] = true
 			queue = append(queue, e)
@@ -360,7 +364,6 @@ func ensureSynthAddr(mod *ir.Module, rewriteDir string, hold *MapHold) error {
 	if err := lower.AppendFiles(mod, fset, astFiles, pkg, info); err != nil {
 		return fmt.Errorf("rtlink: lower synthaddr runtime: %w", err)
 	}
-	specializeMapHashes(mod)
 	return nil
 }
 

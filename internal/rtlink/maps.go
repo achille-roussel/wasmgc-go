@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
 	"github.com/achille-roussel/wasmgc-go/internal/lower"
@@ -22,7 +21,6 @@ func EnsureMaps(mod *ir.Module, rewriteDir string) error {
 	}
 	if mod.LookupFunc("runtime.makemap") != nil && mod.LookupFunc("runtime.mapAccess") != nil {
 		fillFloatBits(mod)
-		specializeMapHashes(mod)
 		return nil
 	}
 	if rewriteDir == "" {
@@ -100,21 +98,23 @@ func EnsureMaps(mod *ir.Module, rewriteDir string) error {
 		}
 	}
 	fillFloatBits(mod)
-	specializeMapHashes(mod)
 	return nil
 }
 
-var mapSyms = []string{
+var mapSyms = append([]string{
 	"runtime.makemap", "runtime.mapAccess", "runtime.mapAssign", "runtime.mapDelete",
 	"runtime.mapClear", "runtime.mapLen", "runtime.mapIterStart", "runtime.mapIterNext",
-	"runtime.mapKeyHash", "runtime.mapKeyHashSlow", "runtime.strhash",
-	"runtime.f32hash", "runtime.f64hash", "runtime.f32bits", "runtime.f64bits",
-	"runtime.hashBool", "runtime.hashInt", "runtime.hashInt64", "runtime.hashUint",
-	"runtime.hashUint64", "runtime.hashFloat32", "runtime.hashFloat64",
-	"runtime.hashComplex64", "runtime.hashComplex128", "runtime.hashString",
-	"runtime.mix32", "runtime.hashPtrIdentity", "runtime.hashObjIdentity",
-	"runtime.hashIfaceData", "runtime.hashScalarByKind", "runtime.panicUnhashable",
-	"runtime.hashTypeValue", "runtime.objId", "runtime.ctrlFull", "runtime.h2Tag",
+	"runtime.mapKeyHash", "runtime.ctrlFull", "runtime.h2Tag",
+}, mapHashHelpers...)
+
+// mapHashHelpers are called only from the desc-generated runtime.mapKeyHash
+// body, so HoldMapRuntime must root them explicitly.
+var mapHashHelpers = []string{
+	"runtime.mix32", "runtime.hashI64", "runtime.hashF32", "runtime.hashF64",
+	"runtime.hashC64", "runtime.hashC128", "runtime.f32hash", "runtime.f64hash",
+	"runtime.f32bits", "runtime.f64bits", "runtime.strhash",
+	"runtime.hashPtrIdentity", "runtime.hashObjIdentity", "runtime.objId",
+	"runtime.panicUnhashable", "runtime.panicUnhashableName",
 }
 
 func scanMapNeeds(mod *ir.Module) bool {
@@ -265,357 +265,4 @@ func fillFloatBits(mod *ir.Module) {
 	fillReinterpret("math.Float64bits", ir.OpI64ReinterpretF64, true)
 	fillReinterpret("math.Float32frombits", ir.OpF32ReinterpretI32, true)
 	fillReinterpret("math.Float64frombits", ir.OpF64ReinterpretI64, true)
-}
-
-// hashHelperFuncs are the per-type mapKeyHash branches (and their callees).
-var hashHelperFuncs = []string{
-	"runtime.hashBool",
-	"runtime.hashInt",
-	"runtime.hashInt64",
-	"runtime.hashUint",
-	"runtime.hashUint64",
-	"runtime.hashFloat32",
-	"runtime.hashFloat64",
-	"runtime.hashComplex64",
-	"runtime.hashComplex128",
-	"runtime.hashString",
-	"runtime.f32hash",
-	"runtime.f64hash",
-	"runtime.strhash",
-	"runtime.f32bits",
-	"runtime.f64bits",
-	"runtime.mix32",
-}
-
-// hashSlowFuncs are pointer/struct/array/iface hash paths dropped when
-// specializeMapHashes proves only scalar key types are live.
-var hashSlowFuncs = []string{
-	"runtime.mapKeyHashSlow",
-	"runtime.hashPtrIdentity",
-	"runtime.hashObjIdentity",
-	"runtime.hashIfaceData",
-	"runtime.hashScalarByKind",
-	"runtime.panicUnhashable",
-	"runtime.hashTypeValue",
-	"runtime.objId",
-	"$go.dispatchHash",
-}
-
-// specializeMapHashes keeps only hash helpers for key types actually used in
-// OpMap* (Instr.Str = desc.TypeKey). map[int] programs drop float/string/bool
-// hashers that mapKeyHash would otherwise keep live for DCE.
-func specializeMapHashes(mod *ir.Module) {
-	if mod == nil || mod.LookupFunc("runtime.mapKeyHash") == nil {
-		return
-	}
-	keep, ok := scanMapKeyHashKeep(mod)
-	if !ok {
-		return // unknown keys — leave the full cascade
-	}
-	rewriteMapKeyHash(mod, keep)
-	drop := map[string]bool{"runtime.mapKeyHashFallthrough": true}
-	for _, name := range hashSlowFuncs {
-		drop[name] = true
-	}
-	// Drop $go.hash.* when no struct/array keys survive specialization.
-	for _, f := range mod.Funcs {
-		if strings.HasPrefix(f.Name, "$go.hash.") {
-			drop[f.Name] = true
-		}
-	}
-	for _, name := range hashHelperFuncs {
-		if !keep[name] {
-			drop[name] = true
-		}
-	}
-	// Scalar hashers that remain always need mix32.
-	if keep["runtime.hashBool"] || keep["runtime.hashInt"] || keep["runtime.hashInt64"] ||
-		keep["runtime.hashUint"] || keep["runtime.hashUint64"] ||
-		keep["runtime.hashFloat32"] || keep["runtime.hashFloat64"] ||
-		keep["runtime.hashComplex64"] || keep["runtime.hashComplex128"] {
-		delete(drop, "runtime.mix32")
-		keep["runtime.mix32"] = true
-	}
-	if len(drop) == 0 {
-		return
-	}
-	out := mod.Funcs[:0]
-	for _, f := range mod.Funcs {
-		if drop[f.Name] {
-			continue
-		}
-		out = append(out, f)
-	}
-	mod.Funcs = out
-}
-
-// scanMapKeyHashKeep returns the set of runtime.hash* (and callees) to keep.
-// ok is false when no typed map op was found (keep everything).
-func scanMapKeyHashKeep(mod *ir.Module) (keep map[string]bool, ok bool) {
-	keys := map[string]bool{}
-	found := false
-	for _, f := range mod.Funcs {
-		walkExprs(f.Body, func(e ir.Expr) {
-			in, ok := e.(*ir.Instr)
-			if !ok {
-				return
-			}
-			switch in.Op {
-			case ir.OpMapMake, ir.OpMapGet, ir.OpMapSet, ir.OpMapDelete,
-				ir.OpMapLen, ir.OpMapIter, ir.OpMapNext:
-				// Str holds desc.TypeKey(key) except comma-ok ("ok") and clear.
-				if in.Str != "" && in.Str != "ok" && in.Str != "clear" {
-					keys[in.Str] = true
-					found = true
-				}
-			}
-		})
-	}
-	if !found {
-		return nil, false
-	}
-	keep = map[string]bool{}
-	for k := range keys {
-		helpers := hashHelpersForKey(k)
-		if helpers == nil {
-			// interface / struct / pointer / etc. need mapKeyHashFallthrough
-			// for unhashable panics (recover2). Do not specialize.
-			return nil, false
-		}
-		for _, h := range helpers {
-			keep[h] = true
-		}
-	}
-	return keep, true
-}
-
-func hashHelpersForKey(typeKey string) []string {
-	switch typeKey {
-	case "bool":
-		return []string{"runtime.hashBool"}
-	case "int", "int8", "int16", "int32":
-		return []string{"runtime.hashInt"}
-	case "int64":
-		return []string{"runtime.hashInt64"}
-	case "uint", "uint8", "uint16", "uint32", "uintptr", "byte", "rune":
-		return []string{"runtime.hashUint"}
-	case "uint64":
-		return []string{"runtime.hashUint64"}
-	case "float32":
-		return []string{"runtime.hashFloat32", "runtime.f32hash", "runtime.f32bits"}
-	case "float64":
-		return []string{"runtime.hashFloat64", "runtime.f64hash", "runtime.f64bits"}
-	case "complex64":
-		return []string{"runtime.hashComplex64", "runtime.f32hash", "runtime.f32bits"}
-	case "complex128":
-		return []string{"runtime.hashComplex128", "runtime.f64hash", "runtime.f64bits"}
-	case "string":
-		return []string{"runtime.hashString", "runtime.strhash"}
-	default:
-		// Pointers, structs, arrays: mapKeyHash falls through to key==key only.
-		return nil
-	}
-}
-
-// rewriteMapKeyHash drops cascade arms whose helpers are not in keep.
-func rewriteMapKeyHash(mod *ir.Module, keep map[string]bool) {
-	f := mod.LookupFunc("runtime.mapKeyHash")
-	if f == nil || f.Body == nil {
-		return
-	}
-	seq, ok := f.Body.(*ir.Seq)
-	if !ok {
-		return
-	}
-	var out []ir.Stmt
-	for i := 0; i < len(seq.Stmts); i++ {
-		s := seq.Stmts[i]
-		as, isAssign := s.(*ir.Assign)
-		if !isAssign || len(as.Lhs) != 2 {
-			out = append(out, s)
-			continue
-		}
-		in, isCall := as.Rhs.(*ir.Instr)
-		if !isCall || in.Op != ir.OpCall || !isHashHelperCall(in.Func) {
-			out = append(out, s)
-			continue
-		}
-		// Cascade arm: call hashX; h=; ok=; if ok { return h }
-		arm := []ir.Stmt{s}
-		j := i + 1
-		for j < len(seq.Stmts) && j < i+4 {
-			arm = append(arm, seq.Stmts[j])
-			if _, isIf := seq.Stmts[j].(*ir.If); isIf {
-				j++
-				break
-			}
-			j++
-		}
-		if keep[in.Func] {
-			out = append(out, arm...)
-		}
-		// Drop unused VarDefs later by rebuilding without them — keep
-		// referenced locals only via a second pass on `out`.
-		i = j - 1
-	}
-	out = replaceMapKeyHashFallthrough(out, f)
-	f.Body = &ir.Seq{Stmts: stripUnusedHashLocals(out)}
-}
-
-// replaceMapKeyHashFallthrough swaps the Go `return mapKeyHashSlow(...)`
-// (or legacy mapKeyHashFallthrough) lowering for `return mix32(seed, 0)` so
-// int-only specialization does not keep the pointer/struct hash path live.
-func replaceMapKeyHashFallthrough(stmts []ir.Stmt, f *ir.Func) []ir.Stmt {
-	var seed *ir.Var
-	for _, p := range f.Params {
-		if p != nil && p.Name == "seed" {
-			seed = p
-			break
-		}
-	}
-	if seed == nil && len(f.Params) >= 2 {
-		seed = f.Params[1]
-	}
-	if seed == nil {
-		return stmts
-	}
-	// Unreachable for specialized scalar maps; return seed (no extra call so
-	// TestSpecializeMapHashesIntOnly stays hashInt-only).
-	fallback := ir.Expr(&ir.Name{Raw: seed.Name, Var: seed})
-	isSlow := func(name string) bool {
-		return name == "runtime.mapKeyHashSlow" || name == "runtime.mapKeyHashFallthrough"
-	}
-	out := make([]ir.Stmt, 0, len(stmts))
-	for i := 0; i < len(stmts); i++ {
-		s := stmts[i]
-		// Direct return call.
-		if ret, ok := s.(*ir.Return); ok && len(ret.Results) == 1 {
-			if call, ok := ret.Results[0].(*ir.Instr); ok && call.Op == ir.OpCall && isSlow(call.Func) {
-				out = append(out, &ir.Return{Results: []ir.Expr{fallback}})
-				continue
-			}
-		}
-		// assign h = mapKeyHashSlow(...); return h
-		// (also skip temp-forwarding assigns: %t2 = %t1; return %t2)
-		if as, ok := s.(*ir.Assign); ok && len(as.Lhs) >= 1 {
-			if call, ok := as.Rhs.(*ir.Instr); ok && call.Op == ir.OpCall && isSlow(call.Func) {
-				out = append(out, &ir.Return{Results: []ir.Expr{fallback}})
-				live := map[string]bool{}
-				if d := as.Lhs[0]; d.Temp != nil {
-					live[d.Temp.Name] = true
-				} else if d.Var != nil {
-					live[d.Var.Name] = true
-				}
-				for i+1 < len(stmts) {
-					next := stmts[i+1]
-					if as2, ok := next.(*ir.Assign); ok && len(as2.Lhs) == 1 && as2.Rhs != nil {
-						if n, ok := as2.Rhs.(*ir.Name); ok {
-							src := ""
-							if n.Temp != nil {
-								src = n.Temp.Name
-							} else if n.Var != nil {
-								src = n.Var.Name
-							} else {
-								src = n.Raw
-							}
-							if live[src] {
-								if d := as2.Lhs[0]; d.Temp != nil {
-									live[d.Temp.Name] = true
-								} else if d.Var != nil {
-									live[d.Var.Name] = true
-								}
-								i++
-								continue
-							}
-						}
-					}
-					if ret, ok := next.(*ir.Return); ok {
-						if len(ret.Results) == 1 {
-							if n, ok := ret.Results[0].(*ir.Name); ok {
-								src := ""
-								if n.Temp != nil {
-									src = n.Temp.Name
-								} else if n.Var != nil {
-									src = n.Var.Name
-								} else {
-									src = n.Raw
-								}
-								if live[src] || len(live) > 0 {
-									i++
-								}
-							} else if len(live) > 0 {
-								i++
-							}
-						} else if len(live) > 0 {
-							i++
-						}
-					}
-					break
-				}
-				continue
-			}
-		}
-		out = append(out, s)
-	}
-	return out
-}
-
-func isHashHelperCall(name string) bool {
-	switch name {
-	case "runtime.hashBool", "runtime.hashInt", "runtime.hashInt64",
-		"runtime.hashUint", "runtime.hashUint64",
-		"runtime.hashFloat32", "runtime.hashFloat64",
-		"runtime.hashComplex64", "runtime.hashComplex128",
-		"runtime.hashString":
-		return true
-	}
-	return false
-}
-
-func stripUnusedHashLocals(stmts []ir.Stmt) []ir.Stmt {
-	used := map[string]bool{}
-	markExpr := func(e ir.Expr) {
-		if e == nil {
-			return
-		}
-		walkExprTree(e, func(x ir.Expr) {
-			if n, ok := x.(*ir.Name); ok && n.Var != nil {
-				used[n.Var.Name] = true
-			}
-		})
-	}
-	markDest := func(d ir.Dest) {
-		if d.Var != nil {
-			used[d.Var.Name] = true
-		}
-	}
-	for _, s := range stmts {
-		switch s := s.(type) {
-		case *ir.Assign:
-			for _, d := range s.Lhs {
-				markDest(d)
-			}
-			markExpr(s.Rhs)
-		case *ir.Return:
-			for _, e := range s.Results {
-				markExpr(e)
-			}
-		case *ir.ExprStmt:
-			markExpr(s.X)
-		case *ir.If:
-			markExpr(s.Cond)
-			walkExprs(s.Then, markExpr)
-			walkExprs(s.Else, markExpr)
-		}
-	}
-	out := stmts[:0]
-	for _, s := range stmts {
-		if vd, ok := s.(*ir.VarDef); ok {
-			if vd.Var != nil && !used[vd.Var.Name] {
-				continue
-			}
-		}
-		out = append(out, s)
-	}
-	return out
 }

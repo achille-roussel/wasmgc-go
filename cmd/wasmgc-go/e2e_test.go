@@ -710,6 +710,14 @@ func TestM6MapHashIfaceE2E(t *testing.T) {
 	runM6(t, "m6_map_hash_iface", "10\n20\n30\n3\n10\n40\n70\npanic\n")
 }
 
+func TestM6MapHashUnhashableE2E(t *testing.T) {
+	if !pipeline.Default.Real() {
+		t.Fatal("expected real lowerer")
+	}
+	const pre = "runtime error: hash of unhashable type "
+	runM6(t, "m6_map_hash_unhashable", pre+"main.T\n"+pre+"main.A\n"+pre+"[1][]int\n"+pre+"main.T\n"+pre+"main.A\n")
+}
+
 func TestM6MapHashStructE2E(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real lowerer")
