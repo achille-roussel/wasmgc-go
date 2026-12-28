@@ -159,6 +159,11 @@ type gen struct {
 
 	// Host imports (park/ready/spawn/…): IR name → already imported.
 	hostImported map[string]bool
+
+	// Lazy set of callee names X such that some f with f.Name != X contains
+	// an OpCall with Func == X. Built once on first callsHost; see callsHost.
+	hostCallees     map[string]bool
+	hostCalleesBuilt bool
 }
 
 func (g *gen) build() error {

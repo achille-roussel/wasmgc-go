@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/achille-roussel/wasmgc-go/internal/ir"
 	"github.com/achille-roussel/wasmgc-go/internal/jsglue"
 	"github.com/achille-roussel/wasmgc-go/internal/pipeline"
 	"github.com/achille-roussel/wasmgc-go/internal/wasm"
@@ -87,6 +88,9 @@ func cmdBuild(args []string) int {
 		return 1
 	}
 	fmt.Println(jsPath)
+	if os.Getenv("WASMGC_LOOKUP_STATS") == "1" {
+		fmt.Fprintln(os.Stderr, ir.FormatLookupStats())
+	}
 	return 0
 }
 

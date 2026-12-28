@@ -1,5 +1,7 @@
 package ir
 
+import "fmt"
+
 // Module is one compilation unit: types, globals, data, functions.
 type Module struct {
 	Types   []*TypeDef
@@ -24,6 +26,12 @@ type Module struct {
 	// MapHash records map key types across desc.Populate passes, since
 	// RuntimeOps replaces the high-level map ops that carry them.
 	MapHash *MapHashInfo
+
+	// Lazy name→first-index maps for LookupFunc / LookupType. Not kept in
+	// sync on writes to Funcs/Types; rebuilt when slice length or backing
+	// array pointer changes (see lookup.go).
+	funcIndex nameIndex
+	typeIndex nameIndex
 }
 
 // MapHashInfo is the set of map key types seen in a module.
@@ -73,23 +81,29 @@ type Func struct {
 }
 
 // LookupType returns the TypeDef with the given name, or nil.
+// Nil-receiver behaviour matches the historical linear scan (panics).
 func (m *Module) LookupType(name string) *TypeDef {
-	for _, t := range m.Types {
-		if t.Name == name {
-			return t
+	got := m.lookupTypeIndexed(name)
+	if LookupCheck {
+		want := lookupTypeLinear(m.Types, name)
+		if got != want {
+			panic(fmt.Sprintf("LookupType(%q) index=%v linear=%v", name, got, want))
 		}
 	}
-	return nil
+	return got
 }
 
 // LookupFunc returns the Func with the given name, or nil.
+// Nil-receiver behaviour matches the historical linear scan (panics).
 func (m *Module) LookupFunc(name string) *Func {
-	for _, f := range m.Funcs {
-		if f.Name == name {
-			return f
+	got := m.lookupFuncIndexed(name)
+	if LookupCheck {
+		want := lookupFuncLinear(m.Funcs, name)
+		if got != want {
+			panic(fmt.Sprintf("LookupFunc(%q) index=%v linear=%v", name, got, want))
 		}
 	}
-	return nil
+	return got
 }
 
 // LookupExport returns the first Func with the given Wasm export name, or nil.

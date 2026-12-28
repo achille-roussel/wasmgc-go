@@ -190,23 +190,35 @@ func (g *gen) needsHostImport(irName string) bool {
 	return false
 }
 
+// callsHost reports whether some function other than name contains an
+// OpCall to name. The callee set is built once per gen on first use.
+//
+// Safety: between the first and last callsHost in Module/build, g.m.Funcs
+// and function bodies are not mutated. emitImports runs callsHost before
+// declareFuncs; ensureEH's callsHost runs before markEHFills / wrapRun
+// (which append Funcs and rewrite Body). Nothing in between mutates IR
+// function bodies or the Funcs slice, so a one-shot set is exact.
 func (g *gen) callsHost(name string) bool {
+	g.ensureHostCallees()
+	return g.hostCallees[name]
+}
+
+func (g *gen) ensureHostCallees() {
+	if g.hostCalleesBuilt {
+		return
+	}
+	set := make(map[string]bool)
 	for _, f := range g.m.Funcs {
-		if f.Name == name {
-			continue
-		}
-		found := false
+		fname := f.Name // same nil-panic behaviour as the former linear walk
 		walkExprs(f.Body, func(e ir.Expr) {
 			in, ok := e.(*ir.Instr)
-			if ok && in.Op == ir.OpCall && in.Func == name {
-				found = true
+			if ok && in.Op == ir.OpCall && in.Func != fname {
+				set[in.Func] = true
 			}
 		})
-		if found {
-			return true
-		}
 	}
-	return false
+	g.hostCallees = set
+	g.hostCalleesBuilt = true
 }
 
 func (g *gen) emitMemory() {
