@@ -6,12 +6,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/achille-roussel/wasmgc-go/internal/ir"
+	"github.com/achille-roussel/wasmgc-go/internal/lower"
 	"github.com/achille-roussel/wasmgc-go/internal/pipeline"
 	"github.com/achille-roussel/wasmgc-go/internal/stdlib"
 )
 
-func frameposDump(t *testing.T) string {
-	t.Helper()
+func TestNoShadowStackIR(t *testing.T) {
 	if !pipeline.Default.Real() {
 		t.Fatal("expected real pipeline")
 	}
@@ -35,95 +36,172 @@ func frameposDump(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return text
-}
-
-func countCall(text, name string) int {
-	return strings.Count(text, "call "+name+"(")
-}
-
-func TestFramePosElisionIR(t *testing.T) {
-	text := frameposDump(t)
-
-	if !strings.Contains(text, "func runtime.setFrameLine(") {
-		t.Fatal("expected runtime.setFrameLine to be linked")
-	}
-
-	pure := extractFunc(text, "main.pureLeaf")
-	if pure == "" {
-		t.Fatal("main.pureLeaf missing from IR")
-	}
-	if strings.Contains(pure, "runtime.pushFrame") || strings.Contains(pure, "runtime.popFrame") {
-		t.Fatalf("pure leaf must skip push/pop:\n%s", pure)
-	}
-	if strings.Contains(pure, "setFramePos") || strings.Contains(pure, "setFrameLine") {
-		t.Fatalf("pure leaf must skip setFrame*:\n%s", pure)
-	}
-
-	multi := extractFunc(text, "main.multiStmtCaller")
-	if multi == "" {
-		t.Fatal("main.multiStmtCaller missing from IR")
-	}
-	nPos := countCall(multi, "runtime.setFramePos")
-	nLine := countCall(multi, "runtime.setFrameLine")
-	// Three pure assigns + one Caller call: only the call (and maybe println)
-	// need frame updates — far fewer than one-per-statement.
-	if nPos+nLine > 4 {
-		t.Fatalf("multiStmtCaller too many frame updates (%d+%d):\n%s", nPos, nLine, multi)
-	}
-	if nPos+nLine < 1 {
-		t.Fatalf("multiStmtCaller missing frame update for Caller:\n%s", multi)
-	}
-
-	loop := extractFunc(text, "main.loopHeaderLine")
-	if loop == "" {
-		t.Fatal("main.loopHeaderLine missing from IR")
-	}
-	loopIdx := strings.Index(loop, "loop $")
-	if loopIdx < 0 {
-		t.Fatalf("expected loop:\n%s", loop)
-	}
-	nLoop := countCall(loop[loopIdx:], "runtime.setFramePos") + countCall(loop[loopIdx:], "runtime.setFrameLine")
-	if nLoop < 2 {
-		t.Fatalf("loop needs header rebind + body Caller site (got %d):\n%s", nLoop, loop)
-	}
-
-	iface := extractFunc(text, "main.ifaceEq")
-	if iface == "" {
-		t.Fatal("main.ifaceEq missing from IR")
-	}
-	if !strings.Contains(iface, "runtime.pushFrame") {
-		t.Fatalf("interface == can panic; ifaceEq must keep a frame:\n%s", iface)
-	}
-
-	sw := extractFunc(text, "main.ifaceSwitchLeaf")
-	if sw == "" {
-		t.Fatal("main.ifaceSwitchLeaf missing from IR")
-	}
-	if !strings.Contains(sw, "runtime.pushFrame") {
-		t.Fatalf("tagged switch on interface can panic; ifaceSwitchLeaf must keep a frame:\n%s", sw)
-	}
-}
-
-func extractFunc(text, name string) string {
-	marker := "func " + name + "("
-	start := strings.Index(text, marker)
-	if start < 0 {
-		return ""
-	}
-	rest := text[start:]
-	// Next top-level func or end.
-	depth := 0
-	for i := 0; i < len(rest); i++ {
-		switch rest[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return rest[:i+1]
-			}
+	for _, name := range []string{"runtime.pushFrame", "runtime.popFrame", "runtime.setFramePos", "runtime.setFrameLine"} {
+		if strings.Contains(text, name) {
+			t.Fatalf("lower IR must not emit %s:\n%s", name, text)
 		}
 	}
-	return rest
+}
+
+func TestAttachIRPos(t *testing.T) {
+	src := `package main
+
+func add(a, b int) int { return a + b }
+
+type T struct{}
+
+func (T) A() int { return 1 }
+
+func main() {
+	_ = add(1, 2)
+	var v T
+	_ = v.
+		A()
+	s := []int{1}
+	_ = s[2]
+	panic("x")
+}
+`
+	m, err := lower.Compile("pos.go", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mainFn := m.LookupFunc("main.main")
+	if mainFn == nil {
+		t.Fatal("main.main missing")
+	}
+	if !mainFn.Pos.IsValid() || mainFn.Pos.Line <= 0 {
+		t.Fatalf("main.main Func.Pos = %+v, want a valid defer-return position", mainFn.Pos)
+	}
+
+	addFn := m.LookupFunc("main.add")
+	if addFn == nil {
+		t.Fatal("main.add missing")
+	}
+	if addFn.Pos.Line != 3 {
+		t.Fatalf("main.add Func.Pos.Line = %d, want 3 (body rbrace)", addFn.Pos.Line)
+	}
+
+	var addCall, methodCall, indexCheck, throwPanic *ir.Instr
+	walkInstrs(mainFn.Body, func(in *ir.Instr) {
+		switch {
+		case in.Op == ir.OpCall && in.Func == "main.add":
+			addCall = in
+		case in.Op == ir.OpCall && strings.HasSuffix(in.Func, ".A"):
+			methodCall = in
+		case in.Op == ir.OpCall && (in.Func == "$go.checkIndex" || in.Func == "runtime.panicIndex"):
+			indexCheck = in
+		case in.Op == ir.OpCall && in.Func == "runtime.throwPanic":
+			throwPanic = in
+		}
+	})
+	if addCall == nil {
+		t.Fatal("missing call to main.add")
+	}
+	if addCall.Pos.Line != 10 {
+		t.Fatalf("add call Pos.Line = %d, want 10", addCall.Pos.Line)
+	}
+	if methodCall == nil {
+		t.Fatal("missing method call T.A")
+	}
+	if methodCall.Pos.Line != 13 {
+		t.Fatalf("method call Pos.Line = %d, want 13 (selector A, not receiver)", methodCall.Pos.Line)
+	}
+	if indexCheck == nil {
+		t.Fatal("missing bounds-check / panicIndex call")
+	}
+	if indexCheck.Pos.Line != 15 {
+		t.Fatalf("index panic Pos.Line = %d, want 15", indexCheck.Pos.Line)
+	}
+	if throwPanic == nil {
+		t.Fatal("missing runtime.throwPanic")
+	}
+	if throwPanic.Pos.Line != 16 {
+		t.Fatalf("panic Pos.Line = %d, want 16", throwPanic.Pos.Line)
+	}
+}
+
+func TestLineDirectiveEmptyFile(t *testing.T) {
+	src := "package main\n" +
+		"func main() {\n" +
+		"//line :40\n" +
+		"	f()\n" +
+		"}\n" +
+		"func f() {}\n"
+	m, err := lower.Compile("dir.go", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainFn := m.LookupFunc("main.main")
+	if mainFn == nil {
+		t.Fatal("main.main missing")
+	}
+	var call *ir.Instr
+	walkInstrs(mainFn.Body, func(in *ir.Instr) {
+		if in.Op == ir.OpCall && in.Func == "main.f" {
+			call = in
+		}
+	})
+	if call == nil {
+		t.Fatal("missing call to main.f")
+	}
+	if call.Pos.File != "" {
+		t.Fatalf("//line :N must keep empty File, got %q", call.Pos.File)
+	}
+	if call.Pos.Line != 40 {
+		t.Fatalf("//line :N call Pos.Line = %d, want 40", call.Pos.Line)
+	}
+}
+
+func walkInstrs(n any, fn func(*ir.Instr)) {
+	switch n := n.(type) {
+	case *ir.Instr:
+		fn(n)
+		for _, a := range n.Args {
+			walkInstrs(a, fn)
+		}
+	case *ir.Assign:
+		walkInstrs(n.Rhs, fn)
+	case *ir.ExprStmt:
+		walkInstrs(n.X, fn)
+	case *ir.Return:
+		for _, r := range n.Results {
+			walkInstrs(r, fn)
+		}
+	case *ir.Br:
+		walkInstrs(n.Cond, fn)
+		for _, a := range n.Args {
+			walkInstrs(a, fn)
+		}
+	case *ir.Seq:
+		for _, s := range n.Stmts {
+			walkInstrs(s, fn)
+		}
+	case *ir.Block:
+		walkInstrs(n.Body, fn)
+	case *ir.Loop:
+		walkInstrs(n.Body, fn)
+	case *ir.If:
+		walkInstrs(n.Cond, fn)
+		walkInstrs(n.Then, fn)
+		walkInstrs(n.Else, fn)
+	case *ir.Switch:
+		walkInstrs(n.Tag, fn)
+		for _, c := range n.Cases {
+			walkInstrs(c.Body, fn)
+		}
+		walkInstrs(n.Default, fn)
+	case *ir.Try:
+		walkInstrs(n.Body, fn)
+		walkInstrs(n.Handler, fn)
+	case *ir.Dispatch:
+		for _, arm := range n.Arms {
+			walkInstrs(arm, fn)
+		}
+	case []ir.Stmt:
+		for _, s := range n {
+			walkInstrs(s, fn)
+		}
+	}
 }

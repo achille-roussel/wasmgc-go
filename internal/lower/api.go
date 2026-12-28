@@ -123,7 +123,7 @@ func lowerLoadPackage(mod *ir.Module, md *meta, pkg *load.Package, tab *mono.Tab
 	}
 	desc.AssignVargen(nil, pkg.Syntax, pkg.Info)
 	l := &pkgLower{
-		fset:  fset, // needed for Caller frame file:line
+		fset:  fset, // needed for ir.Pos / //line
 		files: pkg.Syntax,
 		pkg:   pkg.Types,
 		info:  pkg.Info,
@@ -279,11 +279,11 @@ func walkInitCalls(r ir.Region, fn func(string)) {
 
 // meta holds whole-program state shared across package lowering.
 type meta struct {
-	initOrder []string
-	hasMain   bool
-	finished  bool
-	closSeq   int
-	cellVars  map[types.Object]bool
+	initOrder   []string
+	hasMain     bool
+	finished    bool
+	closSeq     int
+	cellVars    map[types.Object]bool
 	needsEH     bool // set when any function uses defer/panic/recover
 	needsSched  bool // set when go / chan / select / park may be needed
 	needsMaps   bool // set when map ops may be needed (M6)

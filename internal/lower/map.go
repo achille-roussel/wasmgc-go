@@ -519,10 +519,6 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 	}()
 
 	bodySeq := &ir.Seq{}
-	fl.invalidateFramePos()
-	if fr := fl.loopHeaderFramePos(s); fr != nil {
-		bodySeq.Stmts = append(bodySeq.Stmts, fr)
-	}
 	next := &ir.Instr{
 		Op:   ir.OpMapNext,
 		Type: typeIface,
@@ -594,7 +590,6 @@ func (fl *funcLower) rangeMapStmt(s *ast.RangeStmt, goLabel string) ([]ir.Stmt, 
 		Name: breakL,
 		Body: &ir.Seq{Stmts: []ir.Stmt{&ir.Loop{Name: loopL, Body: bodySeq}}},
 	})
-	fl.invalidateFramePos()
 	return out, nil
 }
 
