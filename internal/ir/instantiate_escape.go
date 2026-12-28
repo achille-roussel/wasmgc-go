@@ -6,6 +6,20 @@ import "strings"
 // keys that name may hold. Sets only grow, so fixed-point analysis terminates.
 type typeForKeySet map[string]map[string]bool
 
+// typeForFuncIndex is a one-pass pre-index of TypeFor$ call sites, GlobalSet
+// writers, and GlobalGet readers. Used to drive worklist holder propagation
+// and to skip the ~99% of functions that never touch TypeFor tokens.
+type typeForFuncIndex struct {
+	// directTypeFor is true when the function body contains reflect.TypeFor$.
+	directTypeFor map[string]bool
+	// hasGlobalSet is true when the function body contains OpGlobalSet.
+	hasGlobalSet map[string]bool
+	// globalReaders[g] lists functions that OpGlobalGet g (any nesting).
+	globalReaders map[string][]*Func
+	// funcs is the eligible function list (same filter as the old full scan).
+	funcs []*Func
+}
+
 // TypeForEscapedKeys returns type keys whose reflect.TypeFor[T]() token
 // (or a token global holding it) is used other than as a copy, equality
 // comparison, or read-only Type inspection. liveFn nil / scanAll scans
@@ -15,15 +29,56 @@ func TypeForEscapedKeys(m *Module, liveFn map[string]bool, scanAll bool) map[str
 	if m == nil {
 		return escaped
 	}
-	globals := typeForGlobalHolders(m)
-	for _, f := range m.Funcs {
-		if f == nil || f.Body == nil {
-			continue
-		}
-		if strings.HasPrefix(f.Name, "reflect.TypeFor$") {
-			continue
-		}
+	// Holders are computed over the full module (historical behavior); liveFn
+	// only restricts which functions are scanned for escapes.
+	idx := buildTypeForFuncIndex(m, nil, true)
+	globals := typeForGlobalHoldersIndexed(m, idx)
+	typeForEscapedKeysWith(m, liveFn, scanAll, globals, idx, escaped)
+	return escaped
+}
+
+// TypeForInspectedKeys returns TypeFor[T] keys whose token flows into a
+// read-only Type inspection (NumField, Field, Name, String, Kind, Elem, …).
+// Pure equality comparison does not count.
+func TypeForInspectedKeys(m *Module, liveFn map[string]bool, scanAll bool) map[string]bool {
+	inspected := map[string]bool{}
+	if m == nil {
+		return inspected
+	}
+	idx := buildTypeForFuncIndex(m, nil, true)
+	globals := typeForGlobalHoldersIndexed(m, idx)
+	typeForInspectedKeysWith(m, liveFn, scanAll, globals, idx, inspected)
+	return inspected
+}
+
+// typeForEscapedAndInspectedKeys computes escaped and inspected TypeFor keys
+// sharing one typeForGlobalHolders pass (and one pre-index).
+func typeForEscapedAndInspectedKeys(m *Module, liveFn map[string]bool, scanAll bool) (escaped, inspected map[string]bool) {
+	escaped = map[string]bool{}
+	inspected = map[string]bool{}
+	if m == nil {
+		return escaped, inspected
+	}
+	idx := buildTypeForFuncIndex(m, nil, true)
+	globals := typeForGlobalHoldersIndexed(m, idx)
+	typeForEscapedKeysWith(m, liveFn, scanAll, globals, idx, escaped)
+	typeForInspectedKeysWith(m, liveFn, scanAll, globals, idx, inspected)
+	return escaped, inspected
+}
+
+func typeForEscapedKeysWith(m *Module, liveFn map[string]bool, scanAll bool, globals typeForKeySet, idx *typeForFuncIndex, escaped map[string]bool) {
+	if m == nil || escaped == nil {
+		return
+	}
+	if idx == nil {
+		idx = buildTypeForFuncIndex(m, liveFn, scanAll)
+	}
+	touch := funcsTouchingTypeForTokens(idx, globals)
+	for _, f := range idx.funcs {
 		if !scanAll && liveFn != nil && !liveFn[f.Name] {
+			continue
+		}
+		if !touch[f.Name] {
 			continue
 		}
 		collectTypeForEscapes(f.Body, globals, escaped)
@@ -34,39 +89,218 @@ func TypeForEscapedKeys(m *Module, liveFn map[string]bool, scanAll bool) map[str
 		}
 		collectTypeForEscapesExpr(g.Init, globals, escaped)
 	}
-	return escaped
 }
 
-func typeForGlobalHolders(m *Module) typeForKeySet {
-	holders := typeForKeySet{}
-	if m == nil {
-		return holders
+func typeForInspectedKeysWith(m *Module, liveFn map[string]bool, scanAll bool, globals typeForKeySet, idx *typeForFuncIndex, inspected map[string]bool) {
+	if m == nil || inspected == nil {
+		return
 	}
-	changed := true
-	for changed {
-		changed = false
-		for _, f := range m.Funcs {
-			if f == nil || f.Body == nil || strings.HasPrefix(f.Name, "reflect.TypeFor$") {
-				continue
+	if idx == nil {
+		idx = buildTypeForFuncIndex(m, liveFn, scanAll)
+	}
+	touch := funcsTouchingTypeForTokens(idx, globals)
+	for _, f := range idx.funcs {
+		if !scanAll && liveFn != nil && !liveFn[f.Name] {
+			continue
+		}
+		if !touch[f.Name] {
+			continue
+		}
+		collectTypeForInspected(f.Body, globals, inspected)
+	}
+}
+
+// funcsTouchingTypeForTokens returns functions that may hold or observe a
+// TypeFor token: direct reflect.TypeFor$ callers, or readers of a global that
+// the holder analysis found may contain a TypeFor key.
+func funcsTouchingTypeForTokens(idx *typeForFuncIndex, globals typeForKeySet) map[string]bool {
+	touch := map[string]bool{}
+	if idx == nil {
+		return touch
+	}
+	for name := range idx.directTypeFor {
+		touch[name] = true
+	}
+	for g := range globals {
+		for _, f := range idx.globalReaders[g] {
+			if f != nil {
+				touch[f.Name] = true
 			}
-			local := typeForLocalHolders(f.Body, holders)
-			walkRegionVals(f.Body, func(e Expr) {
-				in, ok := e.(*Instr)
-				if !ok || in.Op != OpGlobalSet || in.Global == "" || len(in.Args) == 0 {
+		}
+	}
+	return touch
+}
+
+// buildTypeForFuncIndex walks eligible functions once, recording TypeFor$
+// call sites, GlobalSet presence, and GlobalGet→func reverse edges.
+func buildTypeForFuncIndex(m *Module, liveFn map[string]bool, scanAll bool) *typeForFuncIndex {
+	idx := &typeForFuncIndex{
+		directTypeFor: map[string]bool{},
+		hasGlobalSet:  map[string]bool{},
+		globalReaders: map[string][]*Func{},
+	}
+	if m == nil {
+		return idx
+	}
+	seenReader := map[string]map[string]bool{} // global → func name → true
+	for _, f := range m.Funcs {
+		if f == nil || f.Body == nil {
+			continue
+		}
+		if strings.HasPrefix(f.Name, "reflect.TypeFor$") {
+			continue
+		}
+		if !scanAll && liveFn != nil && !liveFn[f.Name] {
+			continue
+		}
+		idx.funcs = append(idx.funcs, f)
+		walkRegionVals(f.Body, func(e Expr) {
+			in, ok := e.(*Instr)
+			if !ok {
+				return
+			}
+			switch in.Op {
+			case OpCall:
+				if strings.HasPrefix(in.Func, "reflect.TypeFor$") {
+					idx.directTypeFor[f.Name] = true
+				}
+			case OpGlobalSet:
+				if in.Global != "" {
+					idx.hasGlobalSet[f.Name] = true
+				}
+			case OpGlobalGet:
+				if in.Global == "" {
 					return
 				}
-				if holders.addAll(in.Global, typeForKeysHeld(in.Args[0], local, holders)) {
-					changed = true
+				seen := seenReader[in.Global]
+				if seen == nil {
+					seen = map[string]bool{}
+					seenReader[in.Global] = seen
 				}
-			})
+				if seen[f.Name] {
+					return
+				}
+				seen[f.Name] = true
+				idx.globalReaders[in.Global] = append(idx.globalReaders[in.Global], f)
+			}
+		})
+	}
+	return idx
+}
+
+// typeForGlobalHolders computes which package globals may hold TypeFor keys.
+// Scans every non-TypeFor$ function (historical behavior of the exported
+// helpers when called with scanAll / nil liveFn).
+func typeForGlobalHolders(m *Module) typeForKeySet {
+	return typeForGlobalHoldersLive(m, nil, true)
+}
+
+// typeForGlobalHoldersLive is typeForGlobalHolders restricted to liveFn when
+// !scanAll (and liveFn != nil). Used by AnalyzeInstantiatedTypes so holders
+// are computed once and shared across escape / inspect passes.
+func typeForGlobalHoldersLive(m *Module, liveFn map[string]bool, scanAll bool) typeForKeySet {
+	idx := buildTypeForFuncIndex(m, liveFn, scanAll)
+	return typeForGlobalHoldersIndexed(m, idx)
+}
+
+func typeForGlobalHoldersIndexed(m *Module, idx *typeForFuncIndex) typeForKeySet {
+	holders := typeForKeySet{}
+	if m == nil || idx == nil {
+		return holders
+	}
+
+	// Worklist seeded with functions that directly call reflect.TypeFor$.
+	// When holders[g] grows, only globalReaders[g] that also GlobalSet are
+	// re-enqueued — they may propagate keys into other globals.
+	queued := map[string]bool{}
+	var q []*Func
+	enqueue := func(f *Func) {
+		if f == nil || f.Body == nil || queued[f.Name] {
+			return
 		}
+		queued[f.Name] = true
+		q = append(q, f)
+	}
+	for _, f := range idx.funcs {
+		if idx.directTypeFor[f.Name] {
+			enqueue(f)
+		}
+	}
+
+	processInits := func() (changed bool) {
 		for _, g := range m.Globals {
 			if g == nil || g.Init == nil {
 				continue
 			}
 			if holders.addAll(g.Name, typeForKeysHeld(g.Init, nil, holders)) {
 				changed = true
+				for _, f := range idx.globalReaders[g.Name] {
+					if idx.hasGlobalSet[f.Name] {
+						enqueue(f)
+					}
+				}
 			}
+		}
+		return changed
+	}
+
+	// Inits may seed holders before any function runs (and may GlobalGet
+	// other holder globals), so process them at least once up front and
+	// again whenever the worklist drains with pending init growth.
+	processInits()
+
+	for len(q) > 0 {
+		f := q[0]
+		q = q[1:]
+		queued[f.Name] = false
+
+		local := typeForLocalHolders(f.Body, holders)
+		walkRegionVals(f.Body, func(e Expr) {
+			in, ok := e.(*Instr)
+			if !ok || in.Op != OpGlobalSet || in.Global == "" || len(in.Args) == 0 {
+				return
+			}
+			if !holders.addAll(in.Global, typeForKeysHeld(in.Args[0], local, holders)) {
+				return
+			}
+			for _, rf := range idx.globalReaders[in.Global] {
+				if idx.hasGlobalSet[rf.Name] {
+					enqueue(rf)
+				}
+			}
+		})
+	}
+
+	// Re-process inits after function propagation: an Init that GlobalGets a
+	// holder written by a function may gain keys only after the worklist.
+	// Fixed-point: alternate inits + any newly enqueued readers.
+	for {
+		grew := processInits()
+		if len(q) == 0 {
+			if !grew {
+				break
+			}
+			continue
+		}
+		for len(q) > 0 {
+			f := q[0]
+			q = q[1:]
+			queued[f.Name] = false
+			local := typeForLocalHolders(f.Body, holders)
+			walkRegionVals(f.Body, func(e Expr) {
+				in, ok := e.(*Instr)
+				if !ok || in.Op != OpGlobalSet || in.Global == "" || len(in.Args) == 0 {
+					return
+				}
+				if !holders.addAll(in.Global, typeForKeysHeld(in.Args[0], local, holders)) {
+					return
+				}
+				for _, rf := range idx.globalReaders[in.Global] {
+					if idx.hasGlobalSet[rf.Name] {
+						enqueue(rf)
+					}
+				}
+			})
 		}
 	}
 	return holders
@@ -409,21 +643,20 @@ func TypeForValueConstructedKeys(m *Module, liveFn map[string]bool, scanAll bool
 	if m == nil {
 		return out
 	}
-	globals := typeForGlobalHolders(m)
+	idx := buildTypeForFuncIndex(m, nil, true)
+	globals := typeForGlobalHoldersIndexed(m, idx)
 	testPkgs := packagesWithGoTests(m)
-	for _, f := range m.Funcs {
-		if f == nil || f.Body == nil {
-			continue
-		}
-		if strings.HasPrefix(f.Name, "reflect.TypeFor$") {
-			continue
-		}
+	touch := funcsTouchingTypeForTokens(idx, globals)
+	for _, f := range idx.funcs {
 		if !scanAll && liveFn != nil && !liveFn[f.Name] {
 			continue
 		}
-		// json/reflect internals construct map[string]any via MapOf(TypeFor[any]);
-		// seeding those TypeFor keys into VRR keeps makeInterface on json_roundtrip.
 		if skipReflectReachableSeedFunc(f.Name) || skipReflectValueSeedFunc(f.Name, testPkgs) {
+			continue
+		}
+		// Construct calls need TypeFor keys from locals/globals; skip funcs
+		// that cannot hold any TypeFor token.
+		if !touch[f.Name] {
 			continue
 		}
 		local := typeForLocalHolders(f.Body, globals)
