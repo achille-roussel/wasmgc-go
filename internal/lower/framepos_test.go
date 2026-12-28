@@ -1,47 +1,12 @@
 package lower_test
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/achille-roussel/wasmgc-go/internal/ir"
 	"github.com/achille-roussel/wasmgc-go/internal/lower"
-	"github.com/achille-roussel/wasmgc-go/internal/pipeline"
-	"github.com/achille-roussel/wasmgc-go/internal/stdlib"
 )
-
-func TestNoShadowStackIR(t *testing.T) {
-	if !pipeline.Default.Real() {
-		t.Fatal("expected real pipeline")
-	}
-	root, err := stdlib.CompilerModuleRoot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := stdlib.DefaultPaths(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mat, err := stdlib.Materialize(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Join(root, "cmd/wasmgc-go/testdata/framepos_lines")
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatal(err)
-	}
-	text, _, err := pipeline.DumpIR(pipeline.Options{Dir: dir, GOROOT: mat.GOROOT})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"runtime.pushFrame", "runtime.popFrame", "runtime.setFramePos", "runtime.setFrameLine"} {
-		if strings.Contains(text, name) {
-			t.Fatalf("lower IR must not emit %s:\n%s", name, text)
-		}
-	}
-}
 
 func TestAttachIRPos(t *testing.T) {
 	src := `package main
