@@ -5,7 +5,9 @@ package runtime
 // One activation runs at a time, so the counter load/store does not race with
 // another goroutine. Host callbacks do not preempt (07). No spin.
 //
-// Keys are a linked list (maps are M6).
+// semaHead is a linked list of addresses with active waiters only. Uncontended
+// semrelease1 never allocates or walks the list (nil check). When the last
+// waiter is dequeued, the entry is unlinked so the list cannot leak.
 
 type semaRoot struct {
 	wait waitq
@@ -24,6 +26,8 @@ var semaHead *semaEntry
 // base+index equality on $go.ptr.i32 (not object identity of the ptr itself).
 func semaPtrSame(a, b *uint32) bool
 
+// semRoot returns the waiter root for addr, inserting a fresh entry when
+// none exists. Only called from semacquire1 when a goroutine must park.
 func semRoot(s *uint32) *semaRoot {
 	for e := semaHead; e != nil; e = e.next {
 		if semaPtrSame(e.addr, s) {
@@ -35,6 +39,16 @@ func semRoot(s *uint32) *semaRoot {
 	r := &semaRoot{wait: waitq{}}
 	semaHead = &semaEntry{addr: s, root: r, next: semaHead}
 	return r
+}
+
+// SemaActiveCount returns how many addresses currently have a semaHead entry
+// (active waiters). Used by tests to prove uncontended Unlock does not leak.
+func SemaActiveCount() int {
+	n := 0
+	for e := semaHead; e != nil; e = e.next {
+		n++
+	}
+	return n
 }
 
 // semacquire waits until *addr > 0 and decrements it.
@@ -74,9 +88,12 @@ func semacquire1(addr *uint32, lifo bool) {
 			*addr--
 			return
 		}
-		// Spurious or stolen; requeue.
+		// Spurious or stolen; requeue. semrelease1 may have unlinked the
+		// old entry when this waiter was dequeued — re-fetch/re-insert so
+		// the waiter stays reachable by a future release.
 		id = mintParkID()
 		w.park = id
+		r = semRoot(addr)
 		r.wait.enqueue(w)
 	}
 }
@@ -86,12 +103,30 @@ func semrelease1(addr *uint32, handoff bool) {
 		throw("semrelease of nil")
 	}
 	*addr++
-	r := semRoot(addr)
-	w := r.wait.dequeue()
-	if w != nil {
-		goready(w.park)
-		_ = handoff
+	// Uncontended fast path: no active waiters anywhere.
+	if semaHead == nil {
+		return
 	}
+	var prev *semaEntry
+	for e := semaHead; e != nil; e = e.next {
+		if semaPtrSame(e.addr, addr) {
+			w := e.root.wait.dequeue()
+			if e.root.wait.head == nil {
+				if prev == nil {
+					semaHead = e.next
+				} else {
+					prev.next = e.next
+				}
+			}
+			if w != nil {
+				goready(w.park)
+				_ = handoff
+			}
+			return
+		}
+		prev = e
+	}
+	// No waiters for this addr — do not allocate or append.
 }
 
 // Public wrappers for sync rewrite (no linkname yet).

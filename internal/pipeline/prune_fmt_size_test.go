@@ -49,4 +49,14 @@ func TestHelloFmtFloatPruned(t *testing.T) {
 	if res.IR.LookupFunc("runtime.ReflectTypeName") == nil {
 		t.Fatal("runtime.ReflectTypeName missing")
 	}
+	// m8_fmt_hello must stay map-free: no SwissTable / objId host import.
+	if res.IR.LookupFunc("runtime.objId") != nil {
+		t.Fatal("runtime.objId must not be linked into m8_fmt_hello")
+	}
+	if res.IR.LookupFunc("runtime.makemap") != nil {
+		t.Fatal("runtime.makemap must not be linked into m8_fmt_hello")
+	}
+	if res.IR.LookupFunc("runtime.mapaccess1") != nil {
+		t.Fatal("runtime.mapaccess1 must not be linked into m8_fmt_hello")
+	}
 }
