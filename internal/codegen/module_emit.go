@@ -52,6 +52,7 @@ var hostImportIR = []struct {
 	{"runtime.clearTimer", "runtime.clearTimer", false},
 	{"runtime.walltime", "runtime.walltime", false},
 	{"runtime.nanotime", "runtime.nanotime", false},
+	{"runtime.objId", "runtime.objId", false},
 	{"runtime.getArgc", "runtime.getArgc", false},
 	{"runtime.getArg", "runtime.getArg", false},
 	{"runtime.getEnv", "runtime.getEnv", false},

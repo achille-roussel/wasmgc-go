@@ -1,9 +1,19 @@
 package runtime
 
-// Shared open-addressed map (docs/design/03, 04). Per-type hash is computed
-// here from the boxed key; equality uses Go's interface == (NaN, ±0, structs).
-// Ctrl: 0 empty, 1 full, 2 tombstone. Probe is linear from hash&mask.
-// Load factor 7/8 → grow, dropping tombstones. First insert allocates 8 slots.
+import "unsafe"
+
+// Shared open-addressed map (docs/design/03, 04) with SwissTable-style ctrl.
+// Per-type hash is computed here from the boxed key; equality uses Go's
+// interface == (NaN, ±0, structs).
+//
+// Ctrl encoding (H2 tag):
+//
+//	0x00          empty
+//	0x01          tombstone
+//	0x80|uint8(h>>25)  full with 7-bit H2 tag (0x80..0xFF)
+//
+// Probe is linear from hash&mask. Load factor 3/4 on used+tombstones → grow
+// or rehash in place when deletes dominate. First insert allocates 8 slots.
 //
 // Concurrent map write detection: writing is set for the duration of
 // assign/delete/clear. A nested or overlapping write throws. Same idea as
@@ -11,27 +21,33 @@ package runtime
 // re-entrant writes from within a range callback or after a park.
 
 const (
-	ctrlEmpty     uint8 = 0
-	ctrlFull      uint8 = 1
-	ctrlTombstone uint8 = 2
+	ctrlEmpty     uint8 = 0x00
+	ctrlTombstone uint8 = 0x01
 
 	mapMinCap    int32 = 8
-	mapLoadNum   int32 = 7
-	mapLoadDen   int32 = 8
+	mapLoadNum   int32 = 3
+	mapLoadDen   int32 = 4
 	nanHashConst uint32 = 0x7ff80000
 )
+
+// ctrlFull reports whether c is a full slot (H2-tagged).
+func ctrlFull(c uint8) bool { return c >= 0x80 }
+
+// h2Tag extracts the SwissTable H2 control byte from a hash.
+func h2Tag(h uint32) uint8 { return uint8(0x80 | (h >> 25)) }
 
 // hmap is $go.hmap (03). Keys and vals are boxed as any; typed arrays are a
 // later size win. used is field 0 so len can be a struct.get.
 type hmap struct {
-	used     int32
-	seed     uint32
-	mask     int32 // cap-1; 0 when table is nil
-	writing  int32 // 1 while a write is in progress
-	ctrl     []uint8
-	keys     []any
-	vals     []any
-	clearSeq int32 // bumped by mapClear; iterators stop when mismatched
+	used       int32
+	seed       uint32
+	mask       int32 // cap-1; 0 when table is nil
+	writing    int32 // 1 while a write is in progress
+	tombstones int32 // deleted slots still occupying the table
+	ctrl       []uint8
+	keys       []any
+	vals       []any
+	clearSeq   int32 // bumped by mapClear; iterators stop when mismatched
 }
 
 // mapIter holds a snapshot of the table arrays so growth during range is safe.
@@ -56,7 +72,7 @@ func makemap(hint int32) *hmap {
 }
 
 func mapCapForHint(hint int32) int32 {
-	// next power of two above hint/0.875
+	// next power of two above hint / load
 	need := (hint*mapLoadDen + mapLoadNum - 1) / mapLoadNum
 	if need < mapMinCap {
 		need = mapMinCap
@@ -78,12 +94,13 @@ func (h *hmap) growTo(newCap int32) {
 	h.vals = make([]any, newCap)
 	h.mask = newCap - 1
 	h.used = 0
+	h.tombstones = 0
 	if oldCtrl == nil {
 		return
 	}
 	oldCap := oldMask + 1
 	for i := int32(0); i < oldCap; i++ {
-		if oldCtrl[i] != ctrlFull {
+		if !ctrlFull(oldCtrl[i]) {
 			continue
 		}
 		k := oldKeys[i]
@@ -96,10 +113,11 @@ func (h *hmap) growTo(newCap int32) {
 func (h *hmap) insertNew(key, val any, hash uint32) {
 	mask := uint32(h.mask)
 	i := hash & mask
+	h2 := h2Tag(hash)
 	n := h.mask + 1
 	for step := int32(0); step < n; step++ {
-		if h.ctrl[i] != ctrlFull {
-			h.ctrl[i] = ctrlFull
+		if !ctrlFull(h.ctrl[i]) {
+			h.ctrl[i] = h2
 			h.keys[i] = key
 			h.vals[i] = val
 			h.used++
@@ -115,9 +133,15 @@ func (h *hmap) maybeGrow() {
 		h.growTo(mapMinCap)
 		return
 	}
-	// Count full+tombstone against load; grow when full slots would exceed 7/8.
-	if (h.used+1)*mapLoadDen > cap*mapLoadNum {
-		h.growTo(cap << 1)
+	// Count used+tombstones against load; grow or rehash when next insert
+	// would exceed 3/4 occupancy.
+	if (h.used+h.tombstones+1)*mapLoadDen > cap*mapLoadNum {
+		if h.used*2 < cap {
+			// Mostly tombstones — rehash into the same capacity.
+			h.growTo(cap)
+		} else {
+			h.growTo(cap << 1)
+		}
 	}
 }
 
@@ -134,6 +158,7 @@ func mapAccess(h *hmap, key any) (any, bool) {
 		return nil, false
 	}
 	hash := mapKeyHash(key, h.seed)
+	h2 := h2Tag(hash)
 	mask := uint32(h.mask)
 	i := hash & mask
 	n := h.mask + 1
@@ -142,7 +167,7 @@ func mapAccess(h *hmap, key any) (any, bool) {
 		if c == ctrlEmpty {
 			return nil, false
 		}
-		if c == ctrlFull && h.keys[i] == key {
+		if c == h2 && h.keys[i] == key {
 			return h.vals[i], true
 		}
 		i = (i + 1) & mask
@@ -168,6 +193,7 @@ func mapAssign(h *hmap, key, val any) {
 	for attempt := 0; attempt < 2; attempt++ {
 		h.maybeGrow()
 		hash := mapKeyHash(key, h.seed)
+		h2 := h2Tag(hash)
 		mask := uint32(h.mask)
 		i := hash & mask
 		var tomb int32 = -1
@@ -178,8 +204,9 @@ func mapAssign(h *hmap, key, val any) {
 			if c == ctrlEmpty {
 				if tomb >= 0 {
 					i = uint32(tomb)
+					h.tombstones--
 				}
-				h.ctrl[i] = ctrlFull
+				h.ctrl[i] = h2
 				h.keys[i] = key
 				h.vals[i] = val
 				h.used++
@@ -190,7 +217,7 @@ func mapAssign(h *hmap, key, val any) {
 				if tomb < 0 {
 					tomb = int32(i)
 				}
-			} else if h.keys[i] == key {
+			} else if c == h2 && h.keys[i] == key {
 				h.vals[i] = val
 				placed = true
 				break
@@ -221,6 +248,7 @@ func mapDelete(h *hmap, key any) {
 		mapKeyHash(key, h.seed)
 	} else {
 		hash := mapKeyHash(key, h.seed)
+		h2 := h2Tag(hash)
 		mask := uint32(h.mask)
 		i := hash & mask
 		n := h.mask + 1
@@ -229,11 +257,12 @@ func mapDelete(h *hmap, key any) {
 			if c == ctrlEmpty {
 				break
 			}
-			if c == ctrlFull && h.keys[i] == key {
+			if c == h2 && h.keys[i] == key {
 				h.ctrl[i] = ctrlTombstone
 				h.keys[i] = nil
 				h.vals[i] = nil
 				h.used--
+				h.tombstones++
 				break
 			}
 			i = (i + 1) & mask
@@ -258,6 +287,7 @@ func mapClear(h *hmap) {
 		h.vals[i] = nil
 	}
 	h.used = 0
+	h.tombstones = 0
 	h.clearSeq++
 	h.writing = 0
 }
@@ -303,7 +333,7 @@ func mapIterNext(h *hmap, it *mapIter) (key, val any, ok bool) {
 	for it.i < it.n {
 		idx := (it.start + it.i) % it.n
 		it.i++
-		if it.ctrl[idx] == ctrlFull {
+		if ctrlFull(it.ctrl[idx]) {
 			return it.keys[idx], it.vals[idx], true
 		}
 	}
@@ -311,8 +341,9 @@ func mapIterNext(h *hmap, it *mapIter) (key, val any, ok bool) {
 }
 
 // mapKeyHash hashes a boxed key mixed with seed. Uncomparable dynamic types
-// panic via key==key. Per-type helpers keep non-defaultable assert locals
-// scoped to one frame (codegen rejects uninitialized $go.string locals).
+// panic directly (no defer/recover on the hot path). Per-type helpers keep
+// non-defaultable assert locals scoped to one frame (codegen rejects
+// uninitialized $go.string locals).
 func mapKeyHash(key any, seed uint32) uint32 {
 	if key == nil {
 		return seed
@@ -347,23 +378,142 @@ func mapKeyHash(key any, seed uint32) uint32 {
 	if h, ok := hashString(key, seed); ok {
 		return h
 	}
-	// Comparable-but-unspecialized keys: key==key succeeds → seed mix.
-	// Uncomparable keys panic via ==; rewrite message for recover2.
-	return mapKeyHashFallthrough(key, seed)
+	return mapKeyHashSlow(key, seed)
 }
 
-func mapKeyHashFallthrough(key any, seed uint32) (h uint32) {
-	defer func() {
-		if recover() != nil {
-			name := ReflectTypeName(ReflectType(key))
-			if name == "" {
-				name = "<unknown>"
-			}
-			throwPanic(panicErr("runtime error: hash of unhashable type " + name))
+// mapKeyHashSlow hashes pointers, chans, structs, arrays, and interface keys
+// (and named scalars that missed the type-assert cascade). Panics directly
+// on unhashable dynamic types — no defer/recover.
+func mapKeyHashSlow(key any, seed uint32) uint32 {
+	t := ReflectType(key)
+	if t == nil {
+		return mix32(seed, 0)
+	}
+	data := ReflectData(key)
+	switch t.Kind() {
+	case 22, 26: // Pointer, UnsafePointer
+		return hashPtrIdentity(data, seed)
+	case 18: // Chan
+		return hashObjIdentity(data, seed)
+	case 25: // Struct
+		return hashTypeValue(t.ID(), data, seed)
+	case 17: // Array
+		return hashTypeValue(t.ID(), data, seed)
+	case 20: // Interface (dynamic type is never interface for empty any;
+		// still handle nested iface fields / non-empty iface map keys).
+		return hashIfaceData(data, seed)
+	case 23, 21, 19: // Slice, Map, Func
+		panicUnhashable(t)
+	default:
+		// Named scalar kinds that failed key.(T) — hash via Reflect unbox.
+		return hashScalarByKind(t, data, seed)
+	}
+	return mix32(seed, 0) // unreachable
+}
+
+func panicUnhashable(t *Rtype) {
+	name := ReflectTypeName(t)
+	if name == "" {
+		name = "<unknown>"
+	}
+	throwPanic(panicErr("runtime error: hash of unhashable type " + name))
+}
+
+// hashIfaceData hashes an interface data word (the iface itself stored as
+// a struct field or non-empty interface map key). Nil → mix(seed,0);
+// otherwise mix type id with the dynamic value hash.
+func hashIfaceData(data unsafe.Pointer, seed uint32) uint32 {
+	if data == nil {
+		return mix32(seed, 0)
+	}
+	iface := ReflectIfaceFromData(data)
+	if iface == nil {
+		return mix32(seed, 0)
+	}
+	t := ReflectType(iface)
+	if t == nil {
+		return mix32(seed, 0)
+	}
+	switch t.Kind() {
+	case 23, 21, 19: // Slice, Map, Func
+		panicUnhashable(t)
+	}
+	inner := mapKeyHash(iface, seed)
+	return mix32(inner, uint32(t.ID()))
+}
+
+func hashScalarByKind(t *Rtype, data unsafe.Pointer, seed uint32) uint32 {
+	switch t.Kind() {
+	case 1: // Bool
+		if ReflectUnboxI32(data) != 0 {
+			return mix32(seed, 1)
 		}
-	}()
-	_ = key == key
-	return seed ^ 0x9e3779b9
+		return mix32(seed, 0)
+	case 2, 3, 4, 5: // Int, Int8, Int16, Int32
+		return mix32(seed, uint32(ReflectUnboxI32(data)))
+	case 6: // Int64
+		x := uint64(ReflectUnboxI64(data))
+		return mix32(mix32(seed, uint32(x)), uint32(x>>32))
+	case 7, 8, 9, 10, 12: // Uint*, Uintptr
+		return mix32(seed, uint32(ReflectUnboxI32(data)))
+	case 11: // Uint64
+		x := uint64(ReflectUnboxI64(data))
+		return mix32(mix32(seed, uint32(x)), uint32(x>>32))
+	case 13: // Float32
+		return mix32(seed, f32hash(ReflectUnboxF32(data)))
+	case 14: // Float64
+		return mix32(seed, f64hash(ReflectUnboxF64(data)))
+	case 15: // Complex64
+		c := ReflectComplex64(data)
+		return mix32(seed, f32hash(float32(real(c)))) ^ (f32hash(float32(imag(c))) * 0x01000193)
+	case 16: // Complex128
+		c := ReflectComplex128(data)
+		return mix32(seed, f64hash(real(c))) ^ (f64hash(imag(c)) * 0x01000193)
+	case 24: // String
+		return strhash(ReflectString(data), seed)
+	}
+	// Unknown comparable — treat as identity of the data word.
+	return hashObjIdentity(data, seed)
+}
+
+// hashPtrIdentity hashes a pointer data word consistently with $go.fatPtrEq:
+// nil → mix(seed,0); fat $go.ptr.* → mix(seed, objId(base), index);
+// object pointer → mix(seed, objId(ptr)).
+func hashPtrIdentity(data unsafe.Pointer, seed uint32) uint32 {
+	if data == nil {
+		return mix32(seed, 0)
+	}
+	if base, index, ok := FatPtrBaseIndex(data); ok {
+		return mix32(mix32(seed, uint32(objId(base))), uint32(index))
+	}
+	return mix32(seed, uint32(objId(data)))
+}
+
+// hashObjIdentity hashes a non-fat GC reference (chan, object pointer).
+func hashObjIdentity(data unsafe.Pointer, seed uint32) uint32 {
+	if data == nil {
+		return mix32(seed, 0)
+	}
+	return mix32(seed, uint32(objId(data)))
+}
+
+// objId is a host import (JS WeakMap). Nil → 0; otherwise a stable i32 id.
+// Reachability-gated: only imported when map hashing of pointers is live.
+func objId(ref unsafe.Pointer) int32
+
+// hashTypeValue hashes a struct/array data word via $go.dispatchHash(id, data, seed).
+// Body-less: desc fills when struct/array map keys (or nested fields) are live.
+func hashTypeValue(id int32, data unsafe.Pointer, seed uint32) uint32
+
+// mix32 is a Murmur3-style fmix32 avalanche of seed^x.
+func mix32(seed, x uint32) uint32 {
+	h := seed ^ x
+	h ^= h >> 16
+	h *= 0x85ebca6b
+	h ^= h >> 13
+	h *= 0xc2b2ae35
+	h ^= h >> 16
+	return h
 }
 
 func hashBool(key any, seed uint32) (uint32, bool) {
@@ -372,23 +522,23 @@ func hashBool(key any, seed uint32) (uint32, bool) {
 		return 0, false
 	}
 	if x {
-		return seed ^ 1, true
+		return mix32(seed, 1), true
 	}
-	return seed, true
+	return mix32(seed, 0), true
 }
 
 func hashInt(key any, seed uint32) (uint32, bool) {
 	if x, ok := key.(int); ok {
-		return seed ^ uint32(x), true
+		return mix32(seed, uint32(x)), true
 	}
 	if x, ok := key.(int8); ok {
-		return seed ^ uint32(uint8(x)), true
+		return mix32(seed, uint32(uint8(x))), true
 	}
 	if x, ok := key.(int16); ok {
-		return seed ^ uint32(uint16(x)), true
+		return mix32(seed, uint32(uint16(x))), true
 	}
 	if x, ok := key.(int32); ok {
-		return seed ^ uint32(x), true
+		return mix32(seed, uint32(x)), true
 	}
 	t := ReflectType(key)
 	if t == nil {
@@ -396,7 +546,7 @@ func hashInt(key any, seed uint32) (uint32, bool) {
 	}
 	switch t.Kind() {
 	case 2, 3, 4, 5: // Int, Int8, Int16, Int32
-		return seed ^ uint32(ReflectUnboxI32(ReflectData(key))), true
+		return mix32(seed, uint32(ReflectUnboxI32(ReflectData(key)))), true
 	}
 	return 0, false
 }
@@ -406,24 +556,25 @@ func hashInt64(key any, seed uint32) (uint32, bool) {
 	if !ok {
 		return 0, false
 	}
-	return seed ^ uint32(x) ^ uint32(uint64(x)>>32), true
+	u := uint64(x)
+	return mix32(mix32(seed, uint32(u)), uint32(u>>32)), true
 }
 
 func hashUint(key any, seed uint32) (uint32, bool) {
 	if x, ok := key.(uint); ok {
-		return seed ^ uint32(x), true
+		return mix32(seed, uint32(x)), true
 	}
 	if x, ok := key.(uint8); ok {
-		return seed ^ uint32(x), true
+		return mix32(seed, uint32(x)), true
 	}
 	if x, ok := key.(uint16); ok {
-		return seed ^ uint32(x), true
+		return mix32(seed, uint32(x)), true
 	}
 	if x, ok := key.(uint32); ok {
-		return seed ^ x, true
+		return mix32(seed, x), true
 	}
 	if x, ok := key.(uintptr); ok {
-		return seed ^ uint32(x), true
+		return mix32(seed, uint32(x)), true
 	}
 	// Named uint kinds (json map[u8]string) fail key.(uint8) — hash by rtype kind.
 	t := ReflectType(key)
@@ -432,7 +583,7 @@ func hashUint(key any, seed uint32) (uint32, bool) {
 	}
 	switch t.Kind() {
 	case 7, 8, 9, 10, 12: // Uint, Uint8, Uint16, Uint32, Uintptr
-		return seed ^ uint32(ReflectUnboxI32(ReflectData(key))), true
+		return mix32(seed, uint32(ReflectUnboxI32(ReflectData(key)))), true
 	}
 	return 0, false
 }
@@ -442,7 +593,7 @@ func hashUint64(key any, seed uint32) (uint32, bool) {
 	if !ok {
 		return 0, false
 	}
-	return seed ^ uint32(x) ^ uint32(x>>32), true
+	return mix32(mix32(seed, uint32(x)), uint32(x>>32)), true
 }
 
 func hashFloat32(key any, seed uint32) (uint32, bool) {
@@ -450,7 +601,7 @@ func hashFloat32(key any, seed uint32) (uint32, bool) {
 	if !ok {
 		return 0, false
 	}
-	return seed ^ f32hash(x), true
+	return mix32(seed, f32hash(x)), true
 }
 
 func hashFloat64(key any, seed uint32) (uint32, bool) {
@@ -458,7 +609,7 @@ func hashFloat64(key any, seed uint32) (uint32, bool) {
 	if !ok {
 		return 0, false
 	}
-	return seed ^ f64hash(x), true
+	return mix32(seed, f64hash(x)), true
 }
 
 func hashString(key any, seed uint32) (uint32, bool) {
@@ -480,7 +631,7 @@ func hashComplex64(key any, seed uint32) (uint32, bool) {
 	if !ok {
 		return 0, false
 	}
-	return seed ^ f32hash(real(x)) ^ (f32hash(imag(x)) * 0x01000193), true
+	return mix32(seed, f32hash(real(x))) ^ (f32hash(imag(x)) * 0x01000193), true
 }
 
 func hashComplex128(key any, seed uint32) (uint32, bool) {
@@ -488,7 +639,7 @@ func hashComplex128(key any, seed uint32) (uint32, bool) {
 	if !ok {
 		return 0, false
 	}
-	return seed ^ f64hash(real(x)) ^ (f64hash(imag(x)) * 0x01000193), true
+	return mix32(seed, f64hash(real(x))) ^ (f64hash(imag(x)) * 0x01000193), true
 }
 
 func f32hash(f float32) uint32 {
@@ -496,7 +647,7 @@ func f32hash(f float32) uint32 {
 	// NaN: exp all 1s, mantissa nonzero. ±0 → 0. Avoids f32.eq/ne (codegen).
 	abs := u & 0x7fffffff
 	if abs > 0x7f800000 {
-		return nanHashConst
+		return fastrand()
 	}
 	if abs == 0 {
 		return 0
@@ -508,7 +659,7 @@ func f64hash(f float64) uint32 {
 	u := f64bits(f)
 	abs := u &^ (uint64(1) << 63)
 	if abs > 0x7ff0000000000000 {
-		return nanHashConst
+		return fastrand()
 	}
 	if abs == 0 {
 		return 0

@@ -1362,6 +1362,11 @@ func (g *gen) emitAll() error {
 	if err := g.emitDispatchEq(eqNeeded); err != nil {
 		return err
 	}
+	// Per-type map-key hash ($go.hash.* / $go.dispatchHash) — keeps $go.type
+	// at 4 fields; fills runtime.hashTypeValue.
+	if err := g.emitHashFuncs(); err != nil {
+		return err
+	}
 	// Group itabs by iface for Wasm type; also emit itabtypes for ifaces that
 	// are only called (OpIfaceCall) without a concrete make.
 	ifaceMethods := map[string][]*types.Func{}

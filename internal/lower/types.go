@@ -144,6 +144,7 @@ func (l *pkgLower) ensureMapBaseTypes() {
 		{Name: "seed", Type: ir.TypeI32, Mut: true},
 		{Name: "mask", Type: ir.TypeI32, Mut: true},
 		{Name: "writing", Type: ir.TypeI32, Mut: true},
+		{Name: "tombstones", Type: ir.TypeI32, Mut: true},
 		{Name: "ctrl", Type: sliceU8, Mut: true},
 		{Name: "keys", Type: sliceIface, Mut: true},
 		{Name: "vals", Type: sliceIface, Mut: true},
