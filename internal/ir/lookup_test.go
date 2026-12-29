@@ -36,13 +36,67 @@ func TestLookupFuncIndex(t *testing.T) {
 	}
 
 	// Replace element in place (same len + backing): verification fails for
-	// the old name, rebuilds, then the new name resolves.
+	// the old name; map miss + linear finds the new name and rebuilds.
 	mod.Funcs[1] = &Func{Name: "b2"}
 	if got := mod.LookupFunc("b"); got != nil {
 		t.Fatalf("LookupFunc(b) after replace=%v want nil", got)
 	}
 	if got := mod.LookupFunc("b2"); got == nil || got.Name != "b2" {
 		t.Fatalf("LookupFunc(b2)=%v", got)
+	}
+}
+
+// In-place reorder keeps len and &s[0] unchanged, so suffix sync is a no-op
+// and names move off their indexed slots. Map miss must fall back to the
+// linear scan (audit finding on PR #128).
+func TestLookupFuncInPlaceReorder(t *testing.T) {
+	mod := &Module{
+		Funcs: []*Func{
+			{Name: "keep0"},
+			{Name: "a"},
+			{Name: "b"},
+			{Name: "c"},
+			{Name: "keep4"},
+		},
+	}
+	if got := mod.LookupFunc("a"); got == nil || got != mod.Funcs[1] {
+		t.Fatalf("warm LookupFunc(a)=%v", got)
+	}
+	// Rotate middle entries in place; len and backing pointer unchanged.
+	mod.Funcs[1], mod.Funcs[2], mod.Funcs[3] = mod.Funcs[3], mod.Funcs[1], mod.Funcs[2]
+	// "c" is now at index 1; index still maps "c"→3 (wrong) and has no update.
+	// Looking up "c": map hit at 3 fails verify (now "b") → linear finds index 1.
+	if got := mod.LookupFunc("c"); got == nil || got != mod.Funcs[1] || got.Name != "c" {
+		t.Fatalf("LookupFunc(c) after reorder=%v want Funcs[1]", got)
+	}
+	// After rebuild from the miss-found path, subsequent hits use the index.
+	if got := mod.LookupFunc("a"); got == nil || got != mod.Funcs[2] {
+		t.Fatalf("LookupFunc(a) after rebuild=%v want Funcs[2]", got)
+	}
+
+	// Fresh module: reorder without looking up the moved name first, so the
+	// map has no entry for a name that only exists after the rewrite pattern
+	// that replaces slots with new objects of different names.
+	mod2 := &Module{
+		Funcs: []*Func{
+			{Name: "x"},
+			{Name: "y"},
+			{Name: "z"},
+		},
+	}
+	_ = mod2.LookupFunc("x") // warm index
+	// Bulk rewrite of slots (same len/ptr): simulate OrderFuncs-style shuffle
+	// that also renames by swapping in different Func pointers.
+	mod2.Funcs[0] = &Func{Name: "z"}
+	mod2.Funcs[1] = &Func{Name: "x"}
+	mod2.Funcs[2] = &Func{Name: "new"}
+	// "new" was never in the index; map miss must linear-find it.
+	if got := mod2.LookupFunc("new"); got == nil || got != mod2.Funcs[2] {
+		t.Fatalf("LookupFunc(new) after bulk rewrite=%v want Funcs[2]", got)
+	}
+	// First occurrence of "z" is now index 0.
+	if got := mod2.LookupFunc("z"); got == nil || got != mod2.Funcs[0] {
+		t.Fatalf("LookupFunc(z) after bulk rewrite=%v want Funcs[0]", got)
 	}
 }
 

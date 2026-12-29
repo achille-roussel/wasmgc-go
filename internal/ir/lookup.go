@@ -83,7 +83,9 @@ func FormatLookupStats() string {
 // backing-array pointer. Call sites freely reassign Module.Funcs / Types, so
 // the index is never updated on write. On use: same &s[0] with a larger len
 // indexes only the new suffix (append-heavy Populate); shrink or reallocation
-// does a full rebuild. First occurrence wins, matching the linear scan.
+// does a full rebuild. Hits are verified; map misses and verify failures fall
+// back to the linear scan (in-place reorders keep len/&s[0] unchanged). First
+// occurrence wins, matching the linear scan.
 type nameIndex struct {
 	m   map[string]int
 	len int
@@ -200,20 +202,16 @@ func (m *Module) lookupFuncIndexed(name string) *Func {
 			noteLookup(!rebuilt, rebuilt, false, false)
 			return s[i]
 		}
-		// Hit failed verification (in-place rename/clobber): linear is truth.
-		// Always rebuild — the index entry is known wrong.
-		got := lookupFuncLinear(s, name)
-		m.funcIndex = rebuildFuncIndex(s)
-		if got != nil {
-			noteLookup(false, false, true, false)
-			return got
-		}
-		noteLookup(false, false, false, true)
-		return nil
 	}
-	// Map miss on a synced index: name is absent. In-place renames that
-	// introduce a new name are repaired when the old name is looked up
-	// (verify fail → rebuild).
+	// Map miss or failed verification: linear scan is the source of truth.
+	// In-place reorders/rewrites keep len and &s[0] unchanged, so the index
+	// can be stale even after sync; never treat a map miss as definitive.
+	got := lookupFuncLinear(s, name)
+	if got != nil {
+		noteLookup(false, false, true, false)
+		m.funcIndex = rebuildFuncIndex(s)
+		return got
+	}
 	noteLookup(false, false, false, true)
 	return nil
 }
@@ -226,14 +224,12 @@ func (m *Module) lookupTypeIndexed(name string) *TypeDef {
 			noteLookup(!rebuilt, rebuilt, false, false)
 			return s[i]
 		}
-		got := lookupTypeLinear(s, name)
+	}
+	got := lookupTypeLinear(s, name)
+	if got != nil {
+		noteLookup(false, false, true, false)
 		m.typeIndex = rebuildTypeIndex(s)
-		if got != nil {
-			noteLookup(false, false, true, false)
-			return got
-		}
-		noteLookup(false, false, false, true)
-		return nil
+		return got
 	}
 	noteLookup(false, false, false, true)
 	return nil
