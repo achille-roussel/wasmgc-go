@@ -318,6 +318,9 @@ func lowerProgram(b Backends, prog *load.Program, opts Options) (*ir.Module, err
 	// (drops ~time and encoding/base64|base32|hex from json_roundtrip).
 	ir.PruneNonInstantiatedTypes(mod)
 	// Drop funcs not reachable from exports / ref.func sites.
+	// Not skippable after PruneNonInstantiatedTypes: that pass may call
+	// dropUnreferencedTypeGlobals after its last PruneUnreachable, which
+	// can expose further dead funcs/globals.
 	ir.PruneUnreachable(mod)
 	// Stub itab slots no remaining function loads so unused interface
 	// methods (reflect.Type.FieldByName, …) can DCE.

@@ -73,7 +73,7 @@ func goexitCalledFromLive(m *Module) bool {
 				if f == nil || f.Body == nil {
 					continue
 				}
-				collectRefsRegion(f.Body, mark, markGl)
+				collectRefsRegion(f.Body, &refWalker{markFn: mark, markGl: markGl})
 			}
 			for len(gq) > 0 {
 				name := gq[0]
@@ -82,7 +82,7 @@ func goexitCalledFromLive(m *Module) bool {
 				if g == nil {
 					continue
 				}
-				collectRefsExpr(g.Init, mark, markGl)
+				collectRefsExpr(g.Init, &refWalker{markFn: mark, markGl: markGl})
 			}
 		}
 	}
@@ -192,11 +192,14 @@ func goexitCalledFromLive(m *Module) bool {
 			continue
 		}
 		called := false
-		collectRefsRegion(f.Body, func(n string) {
-			if n == "runtime.Goexit" {
-				called = true
-			}
-		}, func(string) {})
+		collectRefsRegion(f.Body, &refWalker{
+			markFn: func(n string) {
+				if n == "runtime.Goexit" {
+					called = true
+				}
+			},
+			markGl: func(string) {},
+		})
 		if called {
 			return true
 		}
@@ -384,6 +387,8 @@ func reachableWalk(m *Module, skipItabFrom map[string]bool) (liveFn, liveGl map[
 		liveGl[name] = true
 		glQ = append(glQ, name)
 	}
+	// Per reachableWalk/PruneUnreachable call: memoize IsReflectCallAPI.
+	walk := &refWalker{markFn: markFn, markGl: markGl, reflectCall: map[string]bool{}}
 
 	for _, f := range m.Funcs {
 		if f.Export != "" {
@@ -409,16 +414,20 @@ func reachableWalk(m *Module, skipItabFrom map[string]bool) (liveFn, liveGl map[
 			if f == nil || f.Body == nil {
 				continue
 			}
-			markG := markGl
+			w := walk
 			if skipItabFrom[name] {
-				markG = func(g string) {
-					if strings.HasPrefix(g, "$go.itab.") {
-						return
-					}
-					markGl(g)
+				w = &refWalker{
+					markFn:      markFn,
+					reflectCall: walk.reflectCall,
+					markGl: func(g string) {
+						if strings.HasPrefix(g, "$go.itab.") {
+							return
+						}
+						markGl(g)
+					},
 				}
 			}
-			collectRefsRegion(f.Body, markFn, markG)
+			collectRefsRegion(f.Body, w)
 		}
 		for len(glQ) > 0 {
 			name := glQ[0]
@@ -427,7 +436,7 @@ func reachableWalk(m *Module, skipItabFrom map[string]bool) (liveFn, liveGl map[
 			if g == nil {
 				continue
 			}
-			collectRefsExpr(g.Init, markFn, markGl)
+			collectRefsExpr(g.Init, walk)
 		}
 		if !seedPrint {
 			for _, n := range printCluster {
@@ -540,83 +549,103 @@ func reachableWalk(m *Module, skipItabFrom map[string]bool) (liveFn, liveGl map[
 	return liveFn, liveGl
 }
 
-func collectRefsRegion(r Region, markFn, markGl func(string)) {
-	if r == nil {
+// refWalker carries mark callbacks and an optional per-PruneUnreachable
+// memo for IsReflectCallAPI (OpRefFunc is checked on every ref.func site).
+type refWalker struct {
+	markFn, markGl func(string)
+	reflectCall    map[string]bool // nil disables memoization
+}
+
+func (w *refWalker) isReflectCallAPI(name string) bool {
+	if w != nil && w.reflectCall != nil {
+		if v, ok := w.reflectCall[name]; ok {
+			return v
+		}
+	}
+	v := IsReflectCallAPI(name)
+	if w != nil && w.reflectCall != nil {
+		w.reflectCall[name] = v
+	}
+	return v
+}
+
+func collectRefsRegion(r Region, w *refWalker) {
+	if r == nil || w == nil {
 		return
 	}
 	switch r := r.(type) {
 	case *Seq:
 		for _, s := range r.Stmts {
-			collectRefsStmt(s, markFn, markGl)
+			collectRefsStmt(s, w)
 		}
 	case *Block:
-		collectRefsRegion(r.Body, markFn, markGl)
+		collectRefsRegion(r.Body, w)
 	case *Loop:
-		collectRefsRegion(r.Body, markFn, markGl)
+		collectRefsRegion(r.Body, w)
 	case *If:
-		collectRefsExpr(r.Cond, markFn, markGl)
-		collectRefsRegion(r.Then, markFn, markGl)
-		collectRefsRegion(r.Else, markFn, markGl)
+		collectRefsExpr(r.Cond, w)
+		collectRefsRegion(r.Then, w)
+		collectRefsRegion(r.Else, w)
 	case *Switch:
-		collectRefsExpr(r.Tag, markFn, markGl)
+		collectRefsExpr(r.Tag, w)
 		for _, c := range r.Cases {
-			collectRefsRegion(c.Body, markFn, markGl)
+			collectRefsRegion(c.Body, w)
 		}
-		collectRefsRegion(r.Default, markFn, markGl)
+		collectRefsRegion(r.Default, w)
 	case *Try:
-		collectRefsRegion(r.Body, markFn, markGl)
-		collectRefsRegion(r.Handler, markFn, markGl)
+		collectRefsRegion(r.Body, w)
+		collectRefsRegion(r.Handler, w)
 	case *Dispatch:
 		for _, arm := range r.Arms {
-			collectRefsRegion(arm, markFn, markGl)
+			collectRefsRegion(arm, w)
 		}
 	}
 }
 
-func collectRefsStmt(s Stmt, markFn, markGl func(string)) {
+func collectRefsStmt(s Stmt, w *refWalker) {
 	switch s := s.(type) {
 	case *ExprStmt:
-		collectRefsExpr(s.X, markFn, markGl)
+		collectRefsExpr(s.X, w)
 	case *Assign:
-		collectRefsExpr(s.Rhs, markFn, markGl)
+		collectRefsExpr(s.Rhs, w)
 	case *Return:
 		for _, e := range s.Results {
-			collectRefsExpr(e, markFn, markGl)
+			collectRefsExpr(e, w)
 		}
 	case *VarDef:
 		// no refs
 	case *Br:
-		collectRefsExpr(s.Cond, markFn, markGl)
+		collectRefsExpr(s.Cond, w)
 	case Region:
-		collectRefsRegion(s, markFn, markGl)
+		collectRefsRegion(s, w)
 	}
 }
 
-func collectRefsExpr(e Expr, markFn, markGl func(string)) {
-	if e == nil {
+func collectRefsExpr(e Expr, w *refWalker) {
+	if e == nil || w == nil {
 		return
 	}
 	switch e := e.(type) {
 	case *Instr:
 		switch e.Op {
 		case OpCall:
-			markFn(e.Func)
+			w.markFn(e.Func)
 		case OpRefFunc:
 			// Itab RefFunc alone must not keep Call alive — its concrete-func
 			// type-switch pulls many signatures into fmt hello (issue19113).
 			// Unused $go.extra.func / inType helpers are omitted at emit time
 			// (needsFuncParamAPI) rather than skipped here — live type inits
 			// that do embed ref.func $go.func.inType.* must keep them.
-			if !IsReflectCallAPI(e.Func) {
-				markFn(e.Func)
+			if !w.isReflectCallAPI(e.Func) {
+				w.markFn(e.Func)
 			}
 		case OpGlobalGet, OpGlobalSet:
 			// ScrubDeadGlobalStores removes write-only package-init stores first;
 			// remaining sets (e.g. runtime.runqTail in sched) must keep the global.
-			markGl(e.Global)
+			w.markGl(e.Global)
 		}
 		for _, a := range e.Args {
-			collectRefsExpr(a, markFn, markGl)
+			collectRefsExpr(a, w)
 		}
 	}
 }
@@ -638,13 +667,13 @@ func IsReflectCallAPI(name string) bool {
 
 // Legacy helpers kept for any external callers / tests that used the old names.
 func collectFuncRefsRegion(r Region, mark func(string)) {
-	collectRefsRegion(r, mark, func(string) {})
+	collectRefsRegion(r, &refWalker{markFn: mark, markGl: func(string) {}})
 }
 
 func collectFuncRefsStmt(s Stmt, mark func(string)) {
-	collectRefsStmt(s, mark, func(string) {})
+	collectRefsStmt(s, &refWalker{markFn: mark, markGl: func(string) {}})
 }
 
 func collectFuncRefsExpr(e Expr, mark func(string)) {
-	collectRefsExpr(e, mark, func(string) {})
+	collectRefsExpr(e, &refWalker{markFn: mark, markGl: func(string) {}})
 }
