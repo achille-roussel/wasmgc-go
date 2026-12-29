@@ -412,8 +412,10 @@ func packageGlobalsStillReadCached(m *Module, pkg string, cache *pkgGlobalReadCa
 	}
 	// Own-package inits must not keep the package "still read"; other
 	// packages' inits can (e.g. encoding/json init reading time.localLoc).
+	// Match the pre-cache scan: skip every init whose name starts with
+	// pkg+".", including subpackages (time.tzdata.init reading time.localLoc).
 	for other, gets := range cache.initByPkg {
-		if other == pkg {
+		if other == pkg || strings.HasPrefix(other, prefix) {
 			continue
 		}
 		for name := range gets {

@@ -157,8 +157,9 @@ func scrubDeadGlobalStores(m *Module) bool {
 			before := countInitStmts(f.Body)
 			dropped := false
 			f.Body = scrubRegionChanged(f.Body, read, &dropped)
+			beforeLocals := append([]*Var(nil), f.Locals...)
 			f.Locals = usedLocals(f)
-			if dropped {
+			if dropped || localsDiffer(beforeLocals, f.Locals) {
 				anyDrop = true
 				roundDrop = true
 			}
@@ -208,6 +209,18 @@ func scrubDeadGlobalStores(m *Module) bool {
 	globalsChanged := len(gout) != len(m.Globals)
 	m.Globals = gout
 	return anyDrop || globalsChanged
+}
+
+func localsDiffer(a, b []*Var) bool {
+	if len(a) != len(b) {
+		return true
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneBoolMap(m map[string]bool) map[string]bool {
