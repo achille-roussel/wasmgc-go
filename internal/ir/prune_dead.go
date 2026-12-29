@@ -97,52 +97,106 @@ func isNoopCall(e Expr) bool {
 // struct.set of a composite lit) are dropped only when they cannot panic or
 // observe/mutate live state — see deadLocalMutation / deadAllocRHS.
 func ScrubDeadGlobalStores(m *Module) {
+	_ = scrubDeadGlobalStores(m)
+}
+
+// scrubDeadGlobalStores is the changing variant of ScrubDeadGlobalStores.
+// It reports whether any package-init body or the global list was modified.
+func scrubDeadGlobalStores(m *Module) bool {
 	if m == nil {
-		return
+		return false
 	}
-	// Iterate: each round rebuilds the read set from non-init code plus
+	// Non-init bodies and global Init expressions are never mutated inside
+	// the scrub loop — only isPackageInit bodies are. Collect their gets
+	// (and non-init get+set refs) once; each round unions that base with
+	// gets from the current init bodies.
+	baseRead := map[string]bool{}
+	baseRefs := map[string]bool{}
+	for _, f := range m.Funcs {
+		if f == nil || f.Body == nil {
+			continue
+		}
+		if isPackageInit(f.Name) {
+			continue
+		}
+		collectGlobalGets(f.Body, baseRead)
+		collectGlobalRefs(f.Body, baseRefs)
+	}
+	for _, g := range m.Globals {
+		collectGlobalGetsExpr(g.Init, baseRead)
+	}
+
+	// Iterate: each round rebuilds the read set from the stable base plus
 	// whatever global.gets remain in package inits after prior scrubbing.
 	// Round 1 drops dead map global.sets and their local mapAssign chains;
 	// round 2 then drops RangeTables that were only get'd as those map values.
 	// Cross-init readers keep their globals live from round 1 (their gets are
 	// still in the init body when the read set is collected).
+	var lastRead map[string]bool
+	lastUnchanged := false
+	lastRoundDrop := false
+	anyDrop := false
 	for round := 0; round < 8; round++ {
-		read := map[string]bool{}
+		read := cloneBoolMap(baseRead)
 		for _, f := range m.Funcs {
+			if f == nil || f.Body == nil || !isPackageInit(f.Name) {
+				continue
+			}
 			collectGlobalGets(f.Body, read)
 		}
-		for _, g := range m.Globals {
-			collectGlobalGetsExpr(g.Init, read)
-		}
+		// Round continuation still keys off top-level init stmt count —
+		// same fixed-point as before (preserves scrubbing semantics).
+		// anyDrop tracks nested drops too, for callers that skip a follow-up
+		// PruneUnreachable when scrub reported no change.
 		changed := false
+		roundDrop := false
 		for _, f := range m.Funcs {
 			if f.Body == nil || !isPackageInit(f.Name) {
 				continue
 			}
 			before := countInitStmts(f.Body)
-			f.Body = scrubRegion(f.Body, read)
+			dropped := false
+			f.Body = scrubRegionChanged(f.Body, read, &dropped)
 			f.Locals = usedLocals(f)
+			if dropped {
+				anyDrop = true
+				roundDrop = true
+			}
 			if countInitStmts(f.Body) != before {
 				changed = true
 			}
 		}
+		lastRead = read
+		lastUnchanged = !changed
+		lastRoundDrop = roundDrop
 		if !changed {
 			break
 		}
 	}
 	// Drop globals that are neither read nor still written outside scrubbed inits.
-	read := map[string]bool{}
-	for _, f := range m.Funcs {
-		collectGlobalGets(f.Body, read)
+	// Reuse the final round's pre-scrub read set only when that round dropped
+	// nothing (including nested stmts): then it equals base ∪ current init gets.
+	// Nested-only drops leave lastRead as a stale superset — recompute.
+	var read map[string]bool
+	if lastUnchanged && lastRead != nil && !lastRoundDrop {
+		read = lastRead
+	} else {
+		read = cloneBoolMap(baseRead)
+		for _, f := range m.Funcs {
+			if f == nil || f.Body == nil || !isPackageInit(f.Name) {
+				continue
+			}
+			collectGlobalGets(f.Body, read)
+		}
 	}
-	for _, g := range m.Globals {
-		collectGlobalGetsExpr(g.Init, read)
-	}
-	refs := map[string]bool{}
-	for k := range read {
+	refs := cloneBoolMap(read)
+	for k := range baseRefs {
 		refs[k] = true
 	}
 	for _, f := range m.Funcs {
+		if f == nil || f.Body == nil || !isPackageInit(f.Name) {
+			continue
+		}
 		collectGlobalRefs(f.Body, refs) // get + set
 	}
 	gout := m.Globals[:0]
@@ -151,7 +205,19 @@ func ScrubDeadGlobalStores(m *Module) {
 			gout = append(gout, g)
 		}
 	}
+	globalsChanged := len(gout) != len(m.Globals)
 	m.Globals = gout
+	return anyDrop || globalsChanged
+}
+
+func cloneBoolMap(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m))
+	for k, v := range m {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 func countInitStmts(r Region) int {
@@ -313,39 +379,43 @@ func collectGlobalGetsExpr(e Expr, read map[string]bool) {
 }
 
 func scrubRegion(r Region, read map[string]bool) Region {
-	return scrubRegionMode(r, read, false)
+	return scrubRegionChanged(r, read, nil)
 }
 
-func scrubRegionMode(r Region, read map[string]bool, localsOnlyWithParentLive bool) Region {
+func scrubRegionChanged(r Region, read map[string]bool, dropped *bool) Region {
+	return scrubRegionMode(r, read, false, dropped)
+}
+
+func scrubRegionMode(r Region, read map[string]bool, localsOnlyWithParentLive bool, dropped *bool) Region {
 	if r == nil {
 		return nil
 	}
 	switch r := r.(type) {
 	case *Seq:
-		return scrubSeq(r, read, localsOnlyWithParentLive)
+		return scrubSeq(r, read, localsOnlyWithParentLive, dropped)
 	case *Block:
-		r.Body = scrubRegionMode(r.Body, read, localsOnlyWithParentLive)
+		r.Body = scrubRegionMode(r.Body, read, localsOnlyWithParentLive, dropped)
 		return r
 	case *Loop:
-		r.Body = scrubRegionMode(r.Body, read, localsOnlyWithParentLive)
+		r.Body = scrubRegionMode(r.Body, read, localsOnlyWithParentLive, dropped)
 		return r
 	case *If:
-		r.Then = scrubRegionMode(r.Then, read, localsOnlyWithParentLive)
-		r.Else = scrubRegionMode(r.Else, read, localsOnlyWithParentLive)
+		r.Then = scrubRegionMode(r.Then, read, localsOnlyWithParentLive, dropped)
+		r.Else = scrubRegionMode(r.Else, read, localsOnlyWithParentLive, dropped)
 		return r
 	case *Switch:
 		for i := range r.Cases {
-			r.Cases[i].Body = scrubRegionMode(r.Cases[i].Body, read, localsOnlyWithParentLive)
+			r.Cases[i].Body = scrubRegionMode(r.Cases[i].Body, read, localsOnlyWithParentLive, dropped)
 		}
-		r.Default = scrubRegionMode(r.Default, read, localsOnlyWithParentLive)
+		r.Default = scrubRegionMode(r.Default, read, localsOnlyWithParentLive, dropped)
 		return r
 	case *Try:
-		r.Body = scrubRegionMode(r.Body, read, localsOnlyWithParentLive)
-		r.Handler = scrubRegionMode(r.Handler, read, localsOnlyWithParentLive)
+		r.Body = scrubRegionMode(r.Body, read, localsOnlyWithParentLive, dropped)
+		r.Handler = scrubRegionMode(r.Handler, read, localsOnlyWithParentLive, dropped)
 		return r
 	case *Dispatch:
 		for i := range r.Arms {
-			r.Arms[i] = scrubRegionMode(r.Arms[i], read, localsOnlyWithParentLive)
+			r.Arms[i] = scrubRegionMode(r.Arms[i], read, localsOnlyWithParentLive, dropped)
 		}
 		return r
 	}
@@ -360,32 +430,32 @@ func scrubRegionMode(r Region, read map[string]bool, localsOnlyWithParentLive bo
 // after the If (e.g. append's ncap assigned in Then, used after). Running
 // full local DCE on Then/Else in isolation deleted those assigns and broke
 // []string append (M9 os.Args).
-func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
+func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool, dropped *bool) *Seq {
 	// Scrub nested regions for dead global.sets only (keep local assigns).
 	for i, s := range seq.Stmts {
 		switch s := s.(type) {
 		case *Seq:
 			// RuntimeOps wraps If preambles as nested Seq stmts; scrub inside.
-			seq.Stmts[i] = scrubRegionMode(s, read, true)
+			seq.Stmts[i] = scrubRegionMode(s, read, true, dropped)
 			continue
 		case *Block:
-			s.Body = scrubRegionMode(s.Body, read, true)
+			s.Body = scrubRegionMode(s.Body, read, true, dropped)
 		case *Loop:
-			s.Body = scrubRegionMode(s.Body, read, true)
+			s.Body = scrubRegionMode(s.Body, read, true, dropped)
 		case *If:
-			s.Then = scrubRegionMode(s.Then, read, true)
-			s.Else = scrubRegionMode(s.Else, read, true)
+			s.Then = scrubRegionMode(s.Then, read, true, dropped)
+			s.Else = scrubRegionMode(s.Else, read, true, dropped)
 		case *Switch:
 			for j := range s.Cases {
-				s.Cases[j].Body = scrubRegionMode(s.Cases[j].Body, read, true)
+				s.Cases[j].Body = scrubRegionMode(s.Cases[j].Body, read, true, dropped)
 			}
-			s.Default = scrubRegionMode(s.Default, read, true)
+			s.Default = scrubRegionMode(s.Default, read, true, dropped)
 		case *Try:
-			s.Body = scrubRegionMode(s.Body, read, true)
-			s.Handler = scrubRegionMode(s.Handler, read, true)
+			s.Body = scrubRegionMode(s.Body, read, true, dropped)
+			s.Handler = scrubRegionMode(s.Handler, read, true, dropped)
 		case *Dispatch:
 			for j := range s.Arms {
-				s.Arms[j] = scrubRegionMode(s.Arms[j], read, true)
+				s.Arms[j] = scrubRegionMode(s.Arms[j], read, true, dropped)
 			}
 		}
 		seq.Stmts[i] = s
@@ -400,6 +470,11 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 	live := map[string]bool{}
 	out := make([]Stmt, len(seq.Stmts))
 	n := 0
+	noteDrop := func() {
+		if dropped != nil {
+			*dropped = true
+		}
+	}
 	for i := len(seq.Stmts) - 1; i >= 0; i-- {
 		s := seq.Stmts[i]
 		switch s := s.(type) {
@@ -411,11 +486,13 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 		case *Assign:
 			if canDropDeadGlobalSet(s.Rhs, read) && len(s.Lhs) == 0 {
 				// bare global.set as assign-without-lhs — drop (RHS pure)
+				noteDrop()
 				continue
 			}
 			if in, ok := s.Rhs.(*Instr); ok && in.Op == OpGlobalSet && !read[in.Global] {
 				if canDropDeadGlobalSet(s.Rhs, read) {
 					// Drop the store; do not mark RHS names live.
+					noteDrop()
 					continue
 				}
 				// Side-effecting / trapping value of a dead global.set must stay.
@@ -452,6 +529,7 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 				}
 			}
 			if !keep {
+				noteDrop()
 				continue
 			}
 			for _, d := range s.Lhs {
@@ -465,9 +543,11 @@ func scrubSeq(seq *Seq, read map[string]bool, keepLocalAssigns bool) *Seq {
 			n++
 		case *ExprStmt:
 			if canDropDeadGlobalSet(s.X, read) {
+				noteDrop()
 				continue
 			}
 			if !keepLocalAssigns && deadLocalMutation(s.X, live, hashable, freshMaps, freshComposites) {
+				noteDrop()
 				continue
 			}
 			markExprNames(s.X, live)
@@ -1320,8 +1400,13 @@ func walkDataRefs(e Expr, used map[string]bool) {
 // body is only a return (after scrubbing). The init funcs themselves are
 // dropped by a subsequent PruneUnreachable.
 func PruneEmptyInits(m *Module) {
+	_ = pruneEmptyInits(m)
+}
+
+// pruneEmptyInits is the changing variant of PruneEmptyInits.
+func pruneEmptyInits(m *Module) bool {
 	if m == nil {
-		return
+		return false
 	}
 	empty := map[string]bool{}
 	for _, f := range m.Funcs {
@@ -1330,13 +1415,15 @@ func PruneEmptyInits(m *Module) {
 		}
 	}
 	if len(empty) == 0 {
-		return
+		return false
 	}
 	run := m.LookupExport("run")
 	if run == nil || run.Body == nil {
-		return
+		return false
 	}
-	run.Body = dropEmptyInitCalls(run.Body, empty)
+	changed := false
+	run.Body = dropEmptyInitCallsChanged(run.Body, empty, &changed)
+	return changed
 }
 
 // dropArgsPure reports whether every operand of a drop is a constant or a
@@ -1401,15 +1488,20 @@ func isEmptyInit(f *Func) bool {
 }
 
 func dropEmptyInitCalls(r Region, empty map[string]bool) Region {
+	changed := false
+	return dropEmptyInitCallsChanged(r, empty, &changed)
+}
+
+func dropEmptyInitCallsChanged(r Region, empty map[string]bool, changed *bool) Region {
 	seq, ok := r.(*Seq)
 	if !ok {
 		// EH-wrapped run: walk into try body.
 		switch r := r.(type) {
 		case *Try:
-			r.Body = dropEmptyInitCalls(r.Body, empty)
+			r.Body = dropEmptyInitCallsChanged(r.Body, empty, changed)
 			return r
 		case *Block:
-			r.Body = dropEmptyInitCalls(r.Body, empty)
+			r.Body = dropEmptyInitCallsChanged(r.Body, empty, changed)
 			return r
 		}
 		return r
@@ -1418,6 +1510,9 @@ func dropEmptyInitCalls(r Region, empty map[string]bool) Region {
 	for _, s := range seq.Stmts {
 		if es, ok := s.(*ExprStmt); ok {
 			if in, ok := es.X.(*Instr); ok && in.Op == OpCall && empty[in.Func] {
+				if changed != nil {
+					*changed = true
+				}
 				continue
 			}
 		}
@@ -1431,7 +1526,7 @@ func dropEmptyInitCalls(r Region, empty map[string]bool) Region {
 // drop unused data, drop empty package inits from main.run. Call after
 // PruneUnreachable (or after PruneDeadFmtTypeCases + a reachability pass).
 func PruneDeadInits(m *Module) {
-	ScrubDeadGlobalStores(m)
+	_ = scrubDeadGlobalStores(m)
 	PruneUnusedData(m)
-	PruneEmptyInits(m)
+	_ = pruneEmptyInits(m)
 }

@@ -44,9 +44,14 @@ func PruneNonInstantiatedTypes(m *Module) {
 			changed = true
 		}
 		PruneUnreachable(m)
-		ScrubDeadGlobalStores(m)
-		PruneEmptyInits(m)
-		PruneUnreachable(m)
+		scrubbed := scrubDeadGlobalStores(m)
+		emptied := pruneEmptyInits(m)
+		// PruneUnreachable is idempotent on an unchanged module (filters
+		// Funcs/Globals; may re-set _jsCallback Export). Skip the second
+		// pass when scrub + empty-init made no IR changes.
+		if scrubbed || emptied {
+			PruneUnreachable(m)
+		}
 		if round == 0 || changed {
 			dropUnreferencedTypeGlobals(m)
 		}

@@ -304,6 +304,9 @@ func blankDeadPackageInits(m *Module, s *InstantiatedSet) bool {
 	// are not used for alloc may drop their inits once arshaler hooks are gone.
 	deadPkgs := map[string]bool{}
 	bytesLive := s.HasUint8Elem || hasByteSliceKey(s.Instantiated)
+	// Module is unchanged across the packageGlobalsStillRead checks below;
+	// share the non-init + per-init-package get scans.
+	readCache := newPkgGlobalReadCache(m)
 	for _, pkg := range []string{
 		"encoding.base64", "encoding.base32", "encoding.hex", "time",
 	} {
@@ -323,7 +326,7 @@ func blankDeadPackageInits(m *Module, s *InstantiatedSet) bool {
 		}
 		// If any package global is still read, init must run (StdEncoding,
 		// localLoc, …).
-		if packageGlobalsStillRead(m, pkg) {
+		if packageGlobalsStillReadCached(m, pkg, readCache) {
 			continue
 		}
 		deadPkgs[pkg] = true
@@ -353,23 +356,70 @@ func blankDeadPackageInits(m *Module, s *InstantiatedSet) bool {
 // packageGlobalsStillRead reports whether any global named pkg.* is still
 // global.got somewhere in the module (excluding the package's own inits).
 func packageGlobalsStillRead(m *Module, pkg string) bool {
-	if m == nil || pkg == "" {
-		return false
+	return packageGlobalsStillReadCached(m, pkg, nil)
+}
+
+// pkgGlobalReadCache holds get sets shared across packageGlobalsStillRead
+// checks within one blankDeadPackageInits call (module unchanged between them).
+// Own-package inits are excluded per query; other inits are indexed by package.
+type pkgGlobalReadCache struct {
+	nonInitRead map[string]bool
+	initByPkg   map[string]map[string]bool // init package → globals it gets
+}
+
+func newPkgGlobalReadCache(m *Module) *pkgGlobalReadCache {
+	c := &pkgGlobalReadCache{
+		nonInitRead: map[string]bool{},
+		initByPkg:   map[string]map[string]bool{},
 	}
-	prefix := pkg + "."
-	read := map[string]bool{}
+	if m == nil {
+		return c
+	}
 	for _, f := range m.Funcs {
 		if f == nil || f.Body == nil {
 			continue
 		}
-		if isPackageInit(f.Name) && strings.HasPrefix(f.Name, prefix) {
+		if !isPackageInit(f.Name) {
+			collectGlobalGets(f.Body, c.nonInitRead)
 			continue
 		}
-		collectGlobalGets(f.Body, read)
+		pkg := initPackagePrefix(f.Name)
+		if pkg == "" {
+			pkg = f.Name
+		}
+		gets := c.initByPkg[pkg]
+		if gets == nil {
+			gets = map[string]bool{}
+			c.initByPkg[pkg] = gets
+		}
+		collectGlobalGets(f.Body, gets)
 	}
-	for name := range read {
+	return c
+}
+
+func packageGlobalsStillReadCached(m *Module, pkg string, cache *pkgGlobalReadCache) bool {
+	if m == nil || pkg == "" {
+		return false
+	}
+	prefix := pkg + "."
+	if cache == nil {
+		cache = newPkgGlobalReadCache(m)
+	}
+	for name := range cache.nonInitRead {
 		if strings.HasPrefix(name, prefix) {
 			return true
+		}
+	}
+	// Own-package inits must not keep the package "still read"; other
+	// packages' inits can (e.g. encoding/json init reading time.localLoc).
+	for other, gets := range cache.initByPkg {
+		if other == pkg {
+			continue
+		}
+		for name := range gets {
+			if strings.HasPrefix(name, prefix) {
+				return true
+			}
 		}
 	}
 	return false
