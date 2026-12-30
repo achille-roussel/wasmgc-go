@@ -35,7 +35,7 @@ func TestLookupFuncIndex(t *testing.T) {
 		t.Fatalf("LookupFunc(c) after append=%v", got)
 	}
 
-	// Replace element in place (same len + backing): verification fails for
+	// Replace element in place (same len): verification fails for
 	// the old name; map miss + linear finds the new name and rebuilds.
 	mod.Funcs[1] = &Func{Name: "b2"}
 	if got := mod.LookupFunc("b"); got != nil {
@@ -46,7 +46,7 @@ func TestLookupFuncIndex(t *testing.T) {
 	}
 }
 
-// In-place reorder keeps len and &s[0] unchanged, so suffix sync is a no-op
+// In-place reorder keeps len unchanged, so suffix sync is a no-op
 // and names move off their indexed slots. Map miss must fall back to the
 // linear scan (audit finding on PR #128).
 func TestLookupFuncInPlaceReorder(t *testing.T) {
@@ -62,7 +62,7 @@ func TestLookupFuncInPlaceReorder(t *testing.T) {
 	if got := mod.LookupFunc("a"); got == nil || got != mod.Funcs[1] {
 		t.Fatalf("warm LookupFunc(a)=%v", got)
 	}
-	// Rotate middle entries in place; len and backing pointer unchanged.
+	// Rotate middle entries in place; len unchanged.
 	mod.Funcs[1], mod.Funcs[2], mod.Funcs[3] = mod.Funcs[3], mod.Funcs[1], mod.Funcs[2]
 	// "c" is now at index 1; index still maps "c"→3 (wrong) and has no update.
 	// Looking up "c": map hit at 3 fails verify (now "b") → linear finds index 1.
@@ -85,7 +85,7 @@ func TestLookupFuncInPlaceReorder(t *testing.T) {
 		},
 	}
 	_ = mod2.LookupFunc("x") // warm index
-	// Bulk rewrite of slots (same len/ptr): simulate OrderFuncs-style shuffle
+	// Bulk rewrite of slots (same len): simulate OrderFuncs-style shuffle
 	// that also renames by swapping in different Func pointers.
 	mod2.Funcs[0] = &Func{Name: "z"}
 	mod2.Funcs[1] = &Func{Name: "x"}
@@ -97,6 +97,108 @@ func TestLookupFuncInPlaceReorder(t *testing.T) {
 	// First occurrence of "z" is now index 0.
 	if got := mod2.LookupFunc("z"); got == nil || got != mod2.Funcs[0] {
 		t.Fatalf("LookupFunc(z) after bulk rewrite=%v want Funcs[0]", got)
+	}
+}
+
+// Full slice replacement at the same length keeps the index map; verify and
+// scan-on-miss must still return correct results.
+func TestLookupFuncSameLengthReplace(t *testing.T) {
+	mod := &Module{
+		Funcs: []*Func{
+			{Name: "a"},
+			{Name: "b"},
+			{Name: "c"},
+		},
+	}
+	_ = mod.LookupFunc("a")
+	mod.Funcs = []*Func{
+		{Name: "c"},
+		{Name: "a"},
+		{Name: "d"},
+	}
+	if got := mod.LookupFunc("d"); got == nil || got != mod.Funcs[2] {
+		t.Fatalf("LookupFunc(d) after same-len replace=%v want Funcs[2]", got)
+	}
+	if got := mod.LookupFunc("c"); got == nil || got != mod.Funcs[0] {
+		t.Fatalf("LookupFunc(c) after same-len replace=%v want Funcs[0]", got)
+	}
+	if got := mod.LookupFunc("b"); got != nil {
+		t.Fatalf("LookupFunc(b) after same-len replace=%v want nil", got)
+	}
+}
+
+// Larger replacement only suffix-indexes; names that move or appear in the
+// new prefix must still be found via verify / scan-on-miss.
+func TestLookupFuncLargerReplace(t *testing.T) {
+	mod := &Module{
+		Funcs: []*Func{
+			{Name: "a"},
+			{Name: "b"},
+		},
+	}
+	_ = mod.LookupFunc("a")
+	mod.Funcs = []*Func{
+		{Name: "x"},
+		{Name: "y"},
+		{Name: "a"},
+		{Name: "z"},
+	}
+	if got := mod.LookupFunc("z"); got == nil || got != mod.Funcs[3] {
+		t.Fatalf("LookupFunc(z) after larger replace=%v want Funcs[3]", got)
+	}
+	if got := mod.LookupFunc("a"); got == nil || got != mod.Funcs[2] {
+		t.Fatalf("LookupFunc(a) after larger replace=%v want Funcs[2]", got)
+	}
+	if got := mod.LookupFunc("x"); got == nil || got != mod.Funcs[0] {
+		t.Fatalf("LookupFunc(x) after larger replace=%v want Funcs[0]", got)
+	}
+	if got := mod.LookupFunc("b"); got != nil {
+		t.Fatalf("LookupFunc(b) after larger replace=%v want nil", got)
+	}
+}
+
+func TestLookupFuncAppendAndShrink(t *testing.T) {
+	mod := &Module{
+		Funcs: []*Func{
+			{Name: "a"},
+			{Name: "b"},
+		},
+	}
+	_ = mod.LookupFunc("a")
+	mod.Funcs = append(mod.Funcs, &Func{Name: "c"}, &Func{Name: "d"})
+	if got := mod.LookupFunc("d"); got == nil || got.Name != "d" {
+		t.Fatalf("LookupFunc(d) after append=%v", got)
+	}
+	if got := mod.LookupFunc("a"); got == nil || got != mod.Funcs[0] {
+		t.Fatalf("LookupFunc(a) after append=%v want Funcs[0]", got)
+	}
+
+	mod.Funcs = mod.Funcs[:2]
+	if got := mod.LookupFunc("c"); got != nil {
+		t.Fatalf("LookupFunc(c) after shrink=%v want nil", got)
+	}
+	if got := mod.LookupFunc("b"); got == nil || got != mod.Funcs[1] {
+		t.Fatalf("LookupFunc(b) after shrink=%v want Funcs[1]", got)
+	}
+}
+
+func TestLookupFuncRename(t *testing.T) {
+	mod := &Module{
+		Funcs: []*Func{
+			{Name: "old"},
+			{Name: "keep"},
+		},
+	}
+	_ = mod.LookupFunc("old")
+	mod.Funcs[0].Name = "new"
+	if got := mod.LookupFunc("old"); got != nil {
+		t.Fatalf("LookupFunc(old) after rename=%v want nil", got)
+	}
+	if got := mod.LookupFunc("new"); got == nil || got != mod.Funcs[0] {
+		t.Fatalf("LookupFunc(new) after rename=%v want Funcs[0]", got)
+	}
+	if got := mod.LookupFunc("keep"); got == nil || got != mod.Funcs[1] {
+		t.Fatalf("LookupFunc(keep)=%v want Funcs[1]", got)
 	}
 }
 
@@ -125,6 +227,32 @@ func TestLookupTypeIndex(t *testing.T) {
 	// First $go.string is now at index 1.
 	if got := mod.LookupType("$go.string"); got == nil || got != mod.Types[1] {
 		t.Fatalf("LookupType($go.string) after prepend=%v want Types[1]", got)
+	}
+}
+
+func TestLookupTypeSameLengthReplaceAndShrink(t *testing.T) {
+	mod := &Module{
+		Types: []*TypeDef{
+			{Name: "$a"},
+			{Name: "$b"},
+			{Name: "$c"},
+		},
+	}
+	_ = mod.LookupType("$a")
+	mod.Types = []*TypeDef{
+		{Name: "$c"},
+		{Name: "$a"},
+		{Name: "$d"},
+	}
+	if got := mod.LookupType("$d"); got == nil || got != mod.Types[2] {
+		t.Fatalf("LookupType($d) after same-len replace=%v", got)
+	}
+	mod.Types = mod.Types[:1]
+	if got := mod.LookupType("$a"); got != nil {
+		t.Fatalf("LookupType($a) after shrink=%v want nil", got)
+	}
+	if got := mod.LookupType("$c"); got == nil || got != mod.Types[0] {
+		t.Fatalf("LookupType($c) after shrink=%v", got)
 	}
 }
 
@@ -162,7 +290,7 @@ func TestLookupStatsCounting(t *testing.T) {
 
 func TestLookupCheckMismatchPanics(t *testing.T) {
 	// Force a divergent indexed result by poisoning the index map after a
-	// successful build, while keeping len/ptr so it looks fresh.
+	// successful build, while keeping len so it looks fresh.
 	mod := &Module{Funcs: []*Func{{Name: "ok"}}}
 	_ = mod.LookupFunc("ok")
 	mod.funcIndex.m["ok"] = 99 // bogus index; verify fails → scan finds
@@ -175,7 +303,7 @@ func TestLookupCheckMismatchPanics(t *testing.T) {
 	// point the map at a different name's slot after renaming the only func.
 	mod2 := &Module{Funcs: []*Func{{Name: "a"}, {Name: "b"}}}
 	_ = mod2.LookupFunc("a")
-	mod2.Funcs[0].Name = "renamed" // len/ptr unchanged; verify fails for "a"
+	mod2.Funcs[0].Name = "renamed" // len unchanged; verify fails for "a"
 	LookupCheck = true
 	got := mod2.LookupFunc("a")
 	if got != nil {
