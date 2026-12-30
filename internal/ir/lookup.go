@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"sync/atomic"
-	"unsafe"
 )
 
 // LookupCheck enables a test-only cross-check: every LookupFunc / LookupType
@@ -79,34 +78,27 @@ func FormatLookupStats() string {
 		s.Hit, s.Rebuild, s.MissFound, s.TrueMiss)
 }
 
-// nameIndex is a lazy name→first-index map keyed off a slice's length and
-// backing-array pointer. Call sites freely reassign Module.Funcs / Types, so
-// the index is never updated on write. On use: same &s[0] with a larger len
-// indexes only the new suffix (append-heavy Populate); shrink or reallocation
-// does a full rebuild. Hits are verified; map misses and verify failures fall
-// back to the linear scan (in-place reorders keep len/&s[0] unchanged). First
-// occurrence wins, matching the linear scan.
+// nameIndex is a lazy name→first-index map keyed off a slice's length.
+// Call sites freely reassign Module.Funcs / Types, so the index is never
+// updated on write. On use: a larger len indexes only the new suffix
+// (append-heavy Populate); a shrink or a nil index does a full rebuild;
+// equal length leaves the map as-is. Hits are verified; map misses and
+// verify failures fall back to the linear scan (in-place reorders and
+// same-length reassignments keep len unchanged). First occurrence wins,
+// matching the linear scan. Correctness does not depend on the index
+// being fresh — only on verify-on-hit and scan-on-miss.
 type nameIndex struct {
 	m   map[string]int
 	len int
-	ptr unsafe.Pointer // &s[0], or nil when len==0
-}
-
-func sliceDataPtr[T any](s []T) unsafe.Pointer {
-	if len(s) == 0 {
-		return nil
-	}
-	return unsafe.Pointer(&s[0])
 }
 
 // syncFuncs brings the index up to date with funcs.
-// Same backing pointer with a larger len only indexes the new suffix
-// (append-heavy Populate); shrink or reallocation does a full rebuild.
+// Same length leaves the map untouched; a larger len only indexes the new
+// suffix (append-heavy Populate); shrink or a nil index does a full rebuild.
 // Returns whether a full rebuild ran (for stats).
 func (idx *nameIndex) syncFuncs(funcs []*Func) (fullRebuild bool) {
 	n := len(funcs)
-	ptr := sliceDataPtr(funcs)
-	if idx.m == nil || idx.ptr != ptr || n < idx.len {
+	if idx.m == nil || n < idx.len {
 		*idx = rebuildFuncIndex(funcs)
 		return true
 	}
@@ -128,8 +120,7 @@ func (idx *nameIndex) syncFuncs(funcs []*Func) (fullRebuild bool) {
 // syncTypes is the Types counterpart of syncFuncs.
 func (idx *nameIndex) syncTypes(types []*TypeDef) (fullRebuild bool) {
 	n := len(types)
-	ptr := sliceDataPtr(types)
-	if idx.m == nil || idx.ptr != ptr || n < idx.len {
+	if idx.m == nil || n < idx.len {
 		*idx = rebuildTypeIndex(types)
 		return true
 	}
@@ -158,7 +149,7 @@ func rebuildFuncIndex(funcs []*Func) nameIndex {
 			m[f.Name] = i
 		}
 	}
-	return nameIndex{m: m, len: len(funcs), ptr: sliceDataPtr(funcs)}
+	return nameIndex{m: m, len: len(funcs)}
 }
 
 func rebuildTypeIndex(types []*TypeDef) nameIndex {
@@ -171,7 +162,7 @@ func rebuildTypeIndex(types []*TypeDef) nameIndex {
 			m[t.Name] = i
 		}
 	}
-	return nameIndex{m: m, len: len(types), ptr: sliceDataPtr(types)}
+	return nameIndex{m: m, len: len(types)}
 }
 
 // lookupFuncLinear is the historical scan (nil elements panic on .Name).
@@ -204,8 +195,9 @@ func (m *Module) lookupFuncIndexed(name string) *Func {
 		}
 	}
 	// Map miss or failed verification: linear scan is the source of truth.
-	// In-place reorders/rewrites keep len and &s[0] unchanged, so the index
-	// can be stale even after sync; never treat a map miss as definitive.
+	// In-place reorders/rewrites and same-length slice replacements keep len
+	// unchanged, so the index can be stale even after sync; never treat a
+	// map miss as definitive.
 	got := lookupFuncLinear(s, name)
 	if got != nil {
 		noteLookup(false, false, true, false)

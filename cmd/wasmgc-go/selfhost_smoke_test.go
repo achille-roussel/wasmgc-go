@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -46,11 +48,13 @@ func TestSelfhostSmokeNode(t *testing.T) {
 	node := jspiNode(t)
 
 	for _, tc := range []struct {
-		name string
-		want string
+		name       string
+		want       string
+		checkStats bool // assert lookup hits >> rebuilds (guards unsafe.Pointer regression)
 	}{
-		{"go_types_check", "ok\n"},
-		{"println", "hello, world\n"},
+		{"m8_fmt_hello", "hello\n", true},
+		{"go_types_check", "ok\n", true},
+		{"println", "hello, world\n", false},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -65,12 +69,18 @@ func TestSelfhostSmokeNode(t *testing.T) {
 			)
 			cmd.Dir = dir
 			cmd.Env = selfhostEnv()
+			if tc.checkStats {
+				cmd.Env = append(cmd.Env, "WASMGC_LOOKUP_STATS=1")
+			}
 			start := time.Now()
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("stage1 build %s: %v\n%s", tc.name, err, out)
 			}
 			t.Logf("stage1 compiled %s in %s", tc.name, time.Since(start).Round(time.Millisecond))
+			if tc.checkStats {
+				assertLookupHitsDominate(t, string(out))
+			}
 
 			run := exec.Command(node,
 				"--experimental-wasm-growable-stacks", "--stack-size=65536",
@@ -86,6 +96,31 @@ func TestSelfhostSmokeNode(t *testing.T) {
 				t.Fatalf("%s stdout %q want %q", tc.name, got, tc.want)
 			}
 		})
+	}
+}
+
+// lookupStatsRe matches ir.FormatLookupStats output printed by wasmgc-go build.
+var lookupStatsRe = regexp.MustCompile(`lookup stats: hit=(\d+) rebuild=(\d+) miss_found=(\d+) true_miss=(\d+)`)
+
+// assertLookupHitsDominate fails when the Stage-1 compiler rebuilds the name
+// index on nearly every lookup. That is the self-hosted symptom of comparing
+// unsafe.Pointer(&s[0]) under WasmGC (fresh fat pointers → ref.eq never hits).
+func assertLookupHitsDominate(t *testing.T, combined string) {
+	t.Helper()
+	m := lookupStatsRe.FindStringSubmatch(combined)
+	if m == nil {
+		t.Fatalf("missing lookup stats in stage1 build output:\n%s", combined)
+	}
+	hit, _ := strconv.ParseUint(m[1], 10, 64)
+	rebuild, _ := strconv.ParseUint(m[2], 10, 64)
+	t.Logf("lookup stats: hit=%d rebuild=%d miss_found=%s true_miss=%s", hit, rebuild, m[3], m[4])
+	if hit == 0 {
+		t.Fatalf("lookup hit=0 rebuild=%d: index never reused (WasmGC unsafe.Pointer regression?)", rebuild)
+	}
+	// Healthy runs see hit/rebuild ≈ 10³–10⁵. Require hits to dominate rebuilds
+	// by 10× so a total collapse (hit≈0, rebuild≈all) fails loudly.
+	if rebuild > 0 && hit < rebuild*10 {
+		t.Fatalf("lookup hit=%d rebuild=%d: hits should greatly exceed rebuilds", hit, rebuild)
 	}
 }
 
